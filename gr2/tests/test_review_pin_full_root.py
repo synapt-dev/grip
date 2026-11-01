@@ -86,7 +86,7 @@ def test_full_root_one_member_ahead_names_the_other(full, monkeypatch):
     r = gr2(root, monkeypatch, "review", "pin")
     out = _out(r)
     _bound(r, out, root)
-    assert "web (checkout is at the workspace's pin)" in out, out
+    assert "web (checkout is at its remote-tracking tip refs/remotes/origin/main)" in out, out
 
 
 def test_full_root_members_flag_narrows(full, monkeypatch):
@@ -165,7 +165,8 @@ def test_full_root_checkout_not_descended_from_its_pin(full, monkeypatch):
     r = gr2(root, monkeypatch, "review", "pin")
     out = _out(r)
     _bound(r, out, root)
-    assert "api (checkout does not descend from the workspace's pin)" in out, out
+    assert ("api (its remote-tracking tip refs/remotes/origin/main is not an ancestor of its checkout: if the member "
+            "remote moved after a promote, gr2 promote api again onto the moved tip, then pin)") in out, out
     assert "pin api " not in out, out
 
 
@@ -449,16 +450,21 @@ def test_full_root_bind_event_lives_in_the_git_dir(full, monkeypatch):
     assert (events / "outbox.lock").exists()
 
 
-def test_full_root_list_and_merge_reach_their_own_checks_after_a_pin(full, monkeypatch):
+def test_full_root_list_reads_the_pin_and_merge_still_refuses_after_a_pin(full, monkeypatch):
+    """After a pin, `review list` reads it from the root's .git (spec 13.5 item 8); `review merge` waits on its own build
+    and refuses with the full-mode sentence at exit 3, nothing pushed."""
     root = full["root"]
     _ahead(root, "api")
     r = gr2(root, monkeypatch, "review", "pin")
     _bound(r, _out(r), root)
     rid = _reviews(root)[0].rsplit("/", 1)[1]
-    for args in (("review", "list"), ("review", "merge", rid)):
-        out = _out(gr2(root, monkeypatch, *args))
-        assert "has no .git/" not in out, out
-        assert "does not read a full-mode root yet" in out, out
+    listed = gr2(root, monkeypatch, "review", "list")
+    out = _out(listed)
+    assert listed.exit_code == 0 and f"gr:{rid}" in out, out
+    merged = gr2(root, monkeypatch, "review", "merge", rid)
+    out = _out(merged)
+    assert merged.exit_code == 3, out
+    assert "has no .git/" not in out and "does not read a full-mode root yet" in out, out
 
 
 def test_full_root_read_events_after_a_pin_leaves_the_work_tree_clean(full, monkeypatch):

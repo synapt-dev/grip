@@ -23,8 +23,18 @@ class _AbsentTarget(ReviewAllocationError):
 
 
 def allocation_path(workspace: Path, target: Path) -> Path:
+    """The allocation record for a lane: `.grip/state/review-allocations` at a native or spec root. At a full-mode
+    (griplink) root gr2's own working files live under the root's git dir (spec 13.5 item 8), so `review open` there
+    leaves no `.grip/` in the work tree; every writer and reader resolves through here."""
+    from .workspace_guidance import is_full_mode_root  # lazy: workspace_guidance reaches root_verbs and grip
+
     key = hashlib.sha256(str(target.resolve()).encode()).hexdigest()
-    return grip_dir(workspace.resolve()) / "state" / "review-allocations" / f"{key}.json"
+    root = workspace.resolve()
+    if is_full_mode_root(root):
+        from .griplink import _git_dir
+
+        return _git_dir(root) / "grip-state" / "review-allocations" / f"{key}.json"
+    return grip_dir(root) / "state" / "review-allocations" / f"{key}.json"
 
 
 def _physical(path: Path) -> list[int]:

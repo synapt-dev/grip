@@ -6,6 +6,7 @@ workspace state as content-addressable objects in a dedicated .grip/ repo.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -467,10 +468,11 @@ def read_project_review_commit(workspace: Path, commit: str) -> list[dict[str, s
     return decoded
 
 
-def project_review_id(workspace: Path, commit: str) -> str | None:
+def project_review_id(workspace: Path, commit: str, *, full_root_reads: bool = False) -> str | None:
     """The full id when a bound commit is project-review KIND (what `review create-project` writes), else None.
-    Reads the kind only; `read_project_review_commit` decodes the record."""
-    _validate_bind_store(workspace)
+    Reads the kind only; `read_project_review_commit` decodes the record. ``full_root_reads`` as in
+    `show_review_commit`."""
+    _validate_bind_store(workspace, full_root_reads=full_root_reads)
     full = _resolve_bound(workspace, commit)
     schema = _bind_git(workspace, "show", f"{full}:.grip/schema")
     return full if schema.returncode == 0 and schema.stdout.strip() == _PROJECT_REVIEW_SCHEMA else None
@@ -1187,13 +1189,13 @@ def env_author_name() -> str:
 def verify_review_commit(workspace: Path, commit: str) -> dict[str, object]:
     """Re-derive the review gr commit from its own objects and report what was measured (see
     `_verify_review_commit_in_store`). On a native root the id must be a bound review."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     return _verify_review_commit_in_store(workspace, _resolve_bound(workspace, commit))
 
 
 def list_review_binds(workspace: Path) -> list[tuple[str, str]]:
     """Every review bind in the workspace root's `.git` as (commit, committed-at), oldest first. Read-only."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     out = _bind_git(workspace, "for-each-ref", "--format=%(refname)\t%(committerdate:iso-strict)", _REVIEW_REF_PREFIX)
     rows: dict[str, str] = {}
     for line in gitops.for_each_ref_rows(out.stdout):
@@ -1213,13 +1215,15 @@ def list_review_binds(workspace: Path) -> list[tuple[str, str]]:
 
 
 def show_review_commit(workspace: Path, commit: str, *, migrate: bool = True,
-                       facts: BindFacts | None = None, visibility: bool = False) -> dict[str, object]:
+                       facts: BindFacts | None = None, visibility: bool = False,
+                       full_root_reads: bool = False) -> dict[str, object]:
     """What a bound review contains, read-only: per member the repository, the commit range (base and head), the
     title and body it was bound with, and the files its range changes. The id is the bind's own, as ``gr:<sha>``
     or a bare sha; a commit that is not a bind is refused the way `verify` refuses it. ``migrate=False`` is
     receive's read (see `_validate_bind_store`). ``facts`` (see `bind_facts`) skips re-reading what a caller
-    already resolved."""
-    _validate_bind_store(workspace, migrate=migrate)
+    already resolved. ``full_root_reads=True`` is `review show`'s read at a full root (spec 13.5 item 8); the other
+    callers (stamps, approvals, receive, the merge gate) keep the full-mode refusal until their own builds."""
+    _validate_bind_store(workspace, migrate=migrate, full_root_reads=full_root_reads)
     commit = facts.commit if facts is not None else _resolve_bound(workspace, commit)
     if _is_field_tree_bind(workspace, commit, facts):
         view = _field_tree_view(workspace, commit, facts)
@@ -1763,7 +1767,7 @@ def _row_ref(workspace: Path, commit: str, key: str) -> str:
 def review_row_keys(workspace: Path, commit: str) -> list[str]:
     """The repository keys bound in a review gr commit, sorted. Cheap: reads the
     repos/ subtree only (no tree recomputation)."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     commit = _resolve_bound(workspace, commit)
     return sorted(_read_repo_state(workspace, commit, bind=True).keys())
 
@@ -1822,7 +1826,7 @@ def reconstruct_review_lane(
     head. Without that object (a range-1-era commit) it falls back to a plain
     ``git am``: tree-faithful, committer re-stamped, so the returned reconstructed_head
     differs from the bound head by design."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     commit = facts.commit if facts is not None else _resolve_bound(workspace, commit)
     if not _carries_objects(workspace, commit, key, facts):
         raise GripReviewRefused("row_carries_no_objects", key, "reconstruction needs a carried range")
@@ -1955,8 +1959,8 @@ def _bind_commit_tree(workspace: Path, tree_sha: str, *, parent: str | None = No
     return proc.stdout.strip()
 
 
-def _validate_bind_store(workspace: Path, *, create: bool = False,
-                         migrate: bool = True) -> tuple[list[str], str] | None:
+def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool = True,
+                         full_root_reads: bool = False) -> tuple[list[str], str] | None:
     """A native root needs nothing but its own `.git` (a bind creates a ref, never a store), after
     any review binds an older gr2 left in `.grip/.git` have moved into refs (see
     `_migrate_legacy_binds`).
@@ -1981,16 +1985,19 @@ def _validate_bind_store(workspace: Path, *, create: bool = False,
     grip.toml, which would turn the root native for every later verb). One that still holds binds an older
     gr2 left in `.grip/.git` (any ref, or a HEAD that resolves) is refused naming both stores: gr2 reads
     neither alone, and binding in the root's `.git` beside them would split the record. The old store stays compat
-    until it retires and is never moved (its binds are the only copy); new reviews start on a new full root. A read
-    at a full root refuses
-    with the full-mode sentence after `workspace init` too, as it does before: the spec moves none of its pins."""
-    if create and is_full_mode_root(workspace):
+    until it retires and is never moved (its binds are the only copy); new reviews start on a new full root.
+
+    ``full_root_reads=True`` is the reader's side of the same store (spec 13.5 item 8): the binds a full root holds
+    are read from its own `.git`, before or after `workspace init`, with the same refusal when an older `.grip/.git`
+    still holds binds. A reader that does not pass it still refuses at a full root with the full-mode sentence."""
+    if (create or full_root_reads) and is_full_mode_root(workspace):
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _store_holds_anything(legacy):
             raise LegacyBindsLeftBehind(
                 f"legacy_binds_left_behind: {legacy} still holds review binds, and this full-mode root's binds live in "
-                f"{workspace / '.git'}; gr2 reads neither alone, so nothing was bound. Those binds stay where they are "
-                "(they are the only copy); start new reviews on a new full root: `gr2 store init <new dir> --mode full`."
+                f"{workspace / '.git'}; gr2 reads neither alone, so nothing was {'bound' if create else 'read'}. Those "
+                "binds stay where they are (they are the only copy); start new reviews on a new full root: "
+                "`gr2 store init <new dir> --mode full`."
             )
         return None
     if not _is_native_workspace(workspace):
@@ -2209,6 +2216,7 @@ def _member_preflight(workspace: Path, full: str, *, for_push: bool) -> list[dic
         roots = entered_member_roots(root)
     except LaneAmbiguous as exc:
         raise GripReviewRefused(exc.refusal, "one entered lane", str(exc)) from None
+    full_root = for_push and is_full_mode_root(root)
     rows: list[dict[str, object]] = []
     for key, fields in sorted(_read_repo_state(workspace, full, bind=True).items()):
         _refuse_remote_credentials(key, fields["remote"])
@@ -2234,8 +2242,21 @@ def _member_preflight(workspace: Path, full: str, *, for_push: bool) -> list[dic
             at = git(clone, "rev-parse", "HEAD").stdout.strip()
             if at != fields["commit"]:
                 raise GripReviewRefused("head_moved_since_pin", key, f"pinned {fields['commit']}, clone {at}")
+            if full_root and _member_carried(root, key, clone, at):
+                # Spec 13.5 item 10(c): publish sends member commits only; a change `gr2 commit` carried on the root
+                # since the pin is not in the pinned head, so publishing would send the review without it.
+                raise GripReviewRefused("member_carried", key, f"`gr2 promote {shlex.quote(key)}` writes the carried change into "
+                                        "the member; the review pinned before it does not carry it")
         rows.append(row)
     return rows
+
+
+def _member_carried(root: Path, key: str, clone: Path, head: str) -> bool:
+    """True when a full root carries a change for member ``key`` that the pinned head in its clone does not hold
+    (griplink.carried: the STOOK chain of spec 13.1, read path by path)."""
+    from . import griplink
+
+    return griplink.carried(root, key, clone, head)
 
 
 def publish_review_commit(workspace: Path, commit: str, remote: str,
@@ -2243,7 +2264,7 @@ def publish_review_commit(workspace: Path, commit: str, remote: str,
     """Publish one existing native review ref, without approval or branch publication."""
     full, canonical = _review_transport_identity(commit, ref)
     destination = _review_transport_remote(remote)
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     _resolve_bound(workspace, full)
     if ref is None:
         # Publish the spelling this bind has here, newest first; publishing never renames a bind.
@@ -2343,7 +2364,7 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
     published, 3 a failure that landed nothing, 4 partial. A rerun resumes: what is already there is not pushed again."""
     from .review import ReviewError, canonical_source_identity
     full, canonical = _review_transport_identity(commit, ref)
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     _resolve_bound(workspace, full)
     if ref is None:
         canonical = next(r for r in _review_refs_for(full)

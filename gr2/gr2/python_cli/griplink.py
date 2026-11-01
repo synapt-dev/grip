@@ -661,6 +661,24 @@ def _would_overwrite(mrepo: Path, tree: str, extra: list[str] = ()) -> list[str]
         w.startswith(fold(u) + "/") or fold(u).startswith(w + "/") for w in wanted)]
 
 
+def carried(root: Path, m: str, checkout: Path, head: str) -> bool:
+    """True when member m's change is carried on the root and not held by ``head`` in its checkout: m's STOOK chain
+    exists (13.1) and some path of the change HEAD's shadow applies to m differs at ``head`` (a blob or mode not there,
+    or a deleted path still present). A change already committed in the member, then recorded by a root commit, is
+    held, so it is not carried; review pin binds that member commit as before."""
+    if _cur(root, member_ref(m)) is None:
+        return False
+    overlay, deleted = _change_in(root, "HEAD", m)
+    # Each path is read literally: as a pathspec, `:/x` (a directory named `:`) is the top-level x, which could answer
+    # for an absent path and read a carried change as held.
+    for p, mode, blob in overlay:
+        got = gitops.git(checkout, "--literal-pathspecs", "ls-tree", head, "--", p)
+        row = got.stdout.split("\t", 1)[0].split() if got.returncode == 0 else []
+        if len(row) != 3 or row[0] != mode or row[2] != blob:
+            return True
+    return any(gitops.git(checkout, "--literal-pathspecs", "ls-tree", head, "--", p).stdout.strip() for p in deleted)
+
+
 def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple]:
     """Read and check what a checkout of shadow `rev` would write, writing nothing: each name, each url, each path and
     mode of each workspace change (the root's remote wrote them), and each member checkout that already exists, which

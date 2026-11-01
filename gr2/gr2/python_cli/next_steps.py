@@ -117,6 +117,7 @@ PUBLISH_REFUSED_NEXT = {
         f"gr2 review pin {_shown(ws)}   # pins the clones' current heads as a new review; publish that gr: id. "
         f"To publish {_shown(rid)} instead, move {_shown(clone)} back to the pinned commit"),
     "member_clone_missing": None,
+    "member_carried": None,
     "review_remote_required": None,
     "feature_moved": lambda ws, rid, key, clone, remote, seen: _publish_feature_moved(ws, clone, remote, seen),
     "remote_unreadable": None,
@@ -134,6 +135,9 @@ PUBLISH_REFUSED_CHECK = {
     "member_clone_missing": ("check: the clone named in refused: is gone, and with it any head not yet pushed; restore "
                              "it at that path with the pinned head (gr2 review show prints it) on a branch, then "
                              "rerun gr2 review publish"),
+    "member_carried": ("check: the member named in refused: carries a change on the full root that is not yet a member "
+                       "commit (gr2 status shows it); gr2 promote <member> writes it into the member, and a review "
+                       "pinned before that does not carry it"),
     "review_remote_required": ("check: pass --remote <https url of the review remote>; the member's recorded remote "
                                "is neither HTTPS nor an absolute path, and --remote sends the review ref only"),
     "remote_unreadable": "check: the member's recorded remote URL, the network, and your access to it; then rerun",

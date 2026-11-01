@@ -241,7 +241,7 @@ def test_s3_a_review_lane_clone_failure_names_the_remote_without_its_token(monke
     from gr2.python_cli import grip
 
     record = {"k": {"remote": USERINFO_URL, "base": "0" * 40, "commit": "1" * 40}}
-    monkeypatch.setattr(grip, "_validate_bind_store", lambda ws: None)
+    monkeypatch.setattr(grip, "_validate_bind_store", lambda ws, **kw: None)
     monkeypatch.setattr(grip, "_resolve_bound", lambda ws, c: c)
     monkeypatch.setattr(grip, "_carries_objects", lambda ws, c, k, facts=None: True)
     monkeypatch.setattr(grip, "_read_repo_state", lambda ws, c, bind=False, facts=None: record)

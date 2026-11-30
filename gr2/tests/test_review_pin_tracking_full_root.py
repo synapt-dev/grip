@@ -16,6 +16,7 @@ Written by the author of the change (not by an independent reader). Each row nam
   * a lookalike ref answers for a missing tracking ref                     -> the lookalike-tag row
   * the printed fetch step drops the quote on the branch                   -> the shell-text branch row
   * a carried path is read as a pathspec, so another file answers for it -> the pathspec-magic row
+  * a change that only deletes a member file is read as not carried       -> the deletion-only row
   * the stale-tip step drops the quote on the branch                      -> the stale-tip shell-text row
   * the printed promote-again step does not complete                      -> the two walk rows
 """
@@ -69,6 +70,22 @@ def test_carried_member_is_refused_by_name_with_promote_and_nothing_is_bound(ful
     assert "nothing to pin: api carries a change on the root that is not yet a member commit" in out, out
     assert "Run `gr2 promote api`, then pin again" in out, out
     assert "Commit in a member's checkout" not in out, out
+    assert _reviews(root) == []
+
+
+def test_a_carried_change_that_only_deletes_a_file_is_refused_with_promote(full, monkeypatch):
+    """carried()'s deleted-path branch: a change carried on the root that only deletes api.txt has an empty overlay,
+    so only the deleted-path read can name it carried. Without it pin still binds nothing, but loses the promote step."""
+    root = full["root"]
+    (_checkout(root, "api") / "api.txt").unlink()
+    r = gr2(root, monkeypatch, "commit", "-a", "-m", "carry a deletion")
+    assert r.exit_code == 0, _out(r)
+    assert git(root, "rev-parse", "-q", "--verify", CHAIN), "control: the chain exists after commit -a"
+    r = gr2(root, monkeypatch, "review", "pin")
+    out = _out(r)
+    assert r.exit_code != 0, out
+    assert "nothing to pin: api carries a change on the root that is not yet a member commit" in out, out
+    assert "Run `gr2 promote api`, then pin again" in out, out
     assert _reviews(root) == []
 
 

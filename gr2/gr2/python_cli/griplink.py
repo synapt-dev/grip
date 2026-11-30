@@ -206,7 +206,23 @@ def member_branch(root: Path, m: str, done: str = "pushed") -> str:
 
 
 def _links(root: Path, tree: str) -> dict[str, str]:
-    return {n[: -len(".griplink")]: s for n, (_, _, s) in _ls_tree(root, tree).items() if n.endswith(".griplink")}
+    """{member: its griplink tree}, read from a root tree. The names come from the tree itself, which a commit written
+    by hand can fill with any name git takes (a tab, a newline, a leading '-'), so each is checked here, at the one
+    place every verb reads members through, and a bad one refuses the WHOLE read before it reaches a path, a config
+    key or a ref (spec item 9, applied to the names the tree carries)."""
+    out = {}
+    for n, (_, _, s) in _ls_tree(root, tree).items():
+        if not n.endswith(".griplink"):
+            continue
+        m = n[: -len(".griplink")]
+        if not is_member_name(m):
+            raise GriplinkRefusal(
+                f"{m!r}: the root holds a member entry {n!r} whose name gr2 does not take (letters, digits, '.', '_' "
+                "and '-', starting with a letter or digit, no '..'); nothing was changed. next: take the entry out "
+                f"of the root with git (git rm -r --cached -- {shlex.quote(n)}, then git commit), then run gr2 "
+                "again", 3)
+        out[m] = s
+    return out
 
 
 def _is_field(path: str) -> bool:

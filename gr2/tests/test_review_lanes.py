@@ -266,6 +266,24 @@ def test_r13_a_target_under_a_symlink_loop_lists_and_the_others_still_list(tmp_p
     assert len(rows) == 3
 
 
+@pytest.mark.skipif(sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="mode 000 does not refuse a read on Windows or to root")
+@pytest.mark.parametrize("shut", ["review-allocations", "state", "grip"])
+def test_r14_an_allocation_directory_the_user_cannot_read_refuses_rc_2(tmp_path: Path, shut: str) -> None:
+    ws = tmp_path / "w"
+    alloc = ws / ".grip" / "state" / "review-allocations"
+    alloc.mkdir(parents=True)
+    (alloc / ("0" * 64 + ".json")).write_text("{}")
+    closed = {"review-allocations": alloc, "state": alloc.parent, "grip": alloc.parent.parent}[shut]
+    os.chmod(closed, 0)
+    try:
+        res = RUNNER.invoke(gr2_app.app, ["review", "lanes", str(ws)])
+    finally:
+        os.chmod(closed, 0o700)
+    assert res.exit_code == 2, res.output
+    assert "cannot read review allocation directory" in res.output, res.output
+
+
 def test_r9_lanes_is_hidden_plumbing(tmp_path: Path) -> None:
     plain = RUNNER.invoke(gr2_app.app, ["review", "--help"])
     assert plain.exit_code == 0

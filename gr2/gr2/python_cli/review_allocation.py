@@ -257,7 +257,7 @@ def list_allocations(workspace: Path) -> list[dict]:
     ``reason`` when it does not or when the target cannot be stat'ed or read (the OS error is the reason), and
     UNREADABLE with its ``record`` file name when the record cannot be parsed or its target path is unusable.
     One bad row never stops the listing. The caller checks that ``.grip`` exists; a review-allocations path that
-    is not a directory raises NotADirectoryError.
+    is not a directory raises NotADirectoryError, and one that cannot be read raises its OSError.
     ``age_seconds`` is the RECORD's age (its mtime), not the lane's. ``gr`` and ``bound_heads`` come from the
     lane's marker when the target holds one. Takes no lock and writes nothing."""
     from . import review_run  # lazy: review_run is the marker's home and imports more of gr2 than this module

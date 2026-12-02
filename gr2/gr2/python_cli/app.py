@@ -6540,6 +6540,8 @@ def _list_review_lanes(workspace: Path) -> list[dict]:
         return review_allocation.list_allocations(workspace)
     except NotADirectoryError as exc:
         raise grip.GripCorruptError(f"review allocation path is not a directory: {exc.filename}") from exc
+    except OSError as exc:  # e.g. a .grip/state left by a sudo run, owned by root
+        raise grip.GripCorruptError(f"cannot read review allocation directory: {exc}") from exc
 
 
 @review_app.command("lanes", hidden=True, cls=json_refusing(RootOptionalCommand))
@@ -6554,7 +6556,7 @@ def review_lanes(
     UNREADABLE (the record cannot be parsed). AGE is the record's age, not the lane's. A directory holding a review
     marker but no record is not listed: a marker is not an allocation. A lane the listing cannot stat or read lists
     with that error as its reason; the other rows still list. Takes no lock, writes nothing; exit 0, or 2 (as
-    `review list`) when the path holds no .grip or its allocation directory is not a directory."""
+    `review list`) when the path holds no .grip or its allocation directory is not a directory or cannot be read."""
     rows = _review_call(_list_review_lanes, workspace_root.resolve())
     if json_output:
         typer.echo(json.dumps(rows, indent=2))

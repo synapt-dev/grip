@@ -182,6 +182,90 @@ def test_r8_listing_does_not_wait_on_a_held_lock(tmp_path: Path) -> None:
         holder.wait()
 
 
+def _foreign_record(ws: Path, like: Path, target: str) -> Path:
+    """A copy of ``like``'s allocation record re-pointed at ``target``, filed under the name the listing expects
+    when the target resolves, else under a fixed name."""
+    doc = json.loads(review_allocation.allocation_path(ws, like).read_text())
+    doc["target"] = target
+    try:
+        record = review_allocation.allocation_path(ws, Path(target))
+    except (ValueError, RuntimeError):  # a NUL; a symlink loop before 3.13
+        record = _alloc_dir(ws) / ("f" * 64 + ".json")
+    record.write_text(json.dumps(doc))
+    return record
+
+
+@pytest.mark.skipif(sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="mode 000 does not refuse a stat on Windows or to root")
+@pytest.mark.parametrize("locked", ["parent", "lane"])
+def test_r10_a_lane_the_listing_cannot_stat_lists_its_error_and_the_others_still_list(tmp_path: Path,
+                                                                                       locked: str) -> None:
+    ws, _, _, lane1, lane2 = _open_two(tmp_path)
+    shut = tmp_path / "shut"
+    lane = shut / "lane"
+    shutil.copytree(lane1, lane, symlinks=True)
+    _foreign_record(ws, lane1, str(lane.resolve()))
+    closed = shut if locked == "parent" else lane
+    os.chmod(closed, 0)
+    try:
+        rows = _rows(ws)
+    finally:
+        os.chmod(closed, 0o700)
+    by = _by_target(rows)
+    row = by[str(lane.resolve())]
+    if locked == "parent":  # the target cannot even be stat'ed: the OS error is the reason
+        assert row["status"] == "CHANGED" and "[Errno 13]" in row["reason"], row
+    else:  # the copy reads CHANGED by identity; the shut directory hides its marker, which is named, not raised
+        assert row["status"] == "CHANGED" and "[Errno 13]" in row.get("marker_unreadable", ""), row
+    assert {by[str(lane1.resolve())]["status"], by[str(lane2.resolve())]["status"]} == {"LIVE"}
+    assert len(rows) == 3
+
+
+def test_r11_a_record_whose_target_holds_a_nul_reads_unreadable_and_the_others_still_list(tmp_path: Path) -> None:
+    ws, _, _, lane1, lane2 = _open_two(tmp_path)
+    record = _foreign_record(ws, lane1, "/a\u0000b")
+    rows = _rows(ws)
+    bad = [r for r in rows if r["record"] == record.name]
+    assert len(bad) == 1 and bad[0]["status"] == "UNREADABLE", rows
+    assert bad[0]["reason"].startswith("target: ValueError"), bad
+    by = _by_target(rows)
+    assert {by[str(lane1.resolve())]["status"], by[str(lane2.resolve())]["status"]} == {"LIVE"}
+    assert len(rows) == 3
+
+
+@pytest.mark.parametrize("case", ["missing", "no-grip", "a-file", "allocations-a-file"])
+def test_r12_a_path_that_is_not_a_workspace_refuses_rc_2_as_review_list_does(tmp_path: Path, case: str) -> None:
+    path = tmp_path / "w"
+    refusal = "not_initialized"
+    if case == "no-grip":
+        path.mkdir()
+    elif case == "a-file":
+        path.write_text("x")
+    elif case == "allocations-a-file":
+        (path / ".grip" / "state").mkdir(parents=True)
+        (path / ".grip" / "state" / "review-allocations").write_text("x")
+        refusal = "review allocation path is not a directory"
+    res = RUNNER.invoke(gr2_app.app, ["review", "lanes", str(path)])
+    assert res.exit_code == 2, res.output
+    assert refusal in res.output, res.output
+    if case != "allocations-a-file":
+        listed = RUNNER.invoke(gr2_app.app, ["review", "list", str(path)])
+        assert listed.exit_code == 2 and refusal in listed.output, listed.output
+
+
+def test_r13_a_target_under_a_symlink_loop_lists_and_the_others_still_list(tmp_path: Path) -> None:
+    """On 3.11 and 3.12 resolve() raises RuntimeError on a loop (3.13 raises nothing); CI runs gr2 on 3.11."""
+    ws, _, _, lane1, lane2 = _open_two(tmp_path)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    record = _foreign_record(ws, lane1, str(loop / "lane"))
+    rows = _rows(ws)
+    assert [r["record"] for r in rows].count(record.name) == 1, rows
+    by = _by_target(rows)
+    assert {by[str(lane1.resolve())]["status"], by[str(lane2.resolve())]["status"]} == {"LIVE"}
+    assert len(rows) == 3
+
+
 def test_r9_lanes_is_hidden_plumbing(tmp_path: Path) -> None:
     plain = RUNNER.invoke(gr2_app.app, ["review", "--help"])
     assert plain.exit_code == 0

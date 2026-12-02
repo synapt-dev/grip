@@ -6529,6 +6529,19 @@ def _lane_age(seconds: int) -> str:
     return f"{seconds // 86400}d" if seconds >= 86400 else f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"
 
 
+def _list_review_lanes(workspace: Path) -> list[dict]:
+    """`review lanes`' engine call, refusing where `review list` refuses: no .grip means the wrong path, not
+    "no lanes"."""
+    from . import review_allocation
+
+    if not grip_dir(workspace).is_dir():
+        raise grip.GripStoreMissing(f"No .grip/ directory at {workspace}. {grip._store_init_advice(workspace)}")
+    try:
+        return review_allocation.list_allocations(workspace)
+    except NotADirectoryError as exc:
+        raise grip.GripCorruptError(f"review allocation path is not a directory: {exc.filename}") from exc
+
+
 @review_app.command("lanes", hidden=True, cls=json_refusing(RootOptionalCommand))
 def review_lanes(
     workspace_root: Path,
@@ -6539,10 +6552,10 @@ def review_lanes(
     you opened can be found and closed. Status per row: LIVE (the record validates), CHANGED (it does not; the
     reason is named), ABSENT (the lane directory is gone; the record is kept because a moved lane may hold work),
     UNREADABLE (the record cannot be parsed). AGE is the record's age, not the lane's. A directory holding a review
-    marker but no record is not listed: a marker is not an allocation. Takes no lock, writes nothing; exit 0."""
-    from . import review_allocation
-
-    rows = review_allocation.list_allocations(workspace_root)
+    marker but no record is not listed: a marker is not an allocation. A lane the listing cannot stat or read lists
+    with that error as its reason; the other rows still list. Takes no lock, writes nothing; exit 0, or 2 (as
+    `review list`) when the path holds no .grip or its allocation directory is not a directory."""
+    rows = _review_call(_list_review_lanes, workspace_root.resolve())
     if json_output:
         typer.echo(json.dumps(rows, indent=2))
         return

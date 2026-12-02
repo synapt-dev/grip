@@ -86,8 +86,10 @@ MIN_ARGS = 95
 # --json. The shape table is the store group's, so this review verb joins the residual as `lane push` did.
 # 57 -> 58: `footprint --json` emits `{kind: gr2-footprint, workspace, complete, rows, totals}`; the shape table is the store
 # group's, so this top-level verb joins the residual.
+# 58 -> 59: `review lanes --json` prints one row per allocation record, `[{record, age_seconds, status, ...}]`. The
+# shape table is the store group's, so this review verb joins the residual as `review list` did.
 
-JSON_VERBS_PENDING = 58
+JSON_VERBS_PENDING = 59
 
 # The kinds a stranger BUILDS ON INDEPENDENTLY: a verb, a flag, a positional
 # and an exit code are each actionable on their own -- a caller writes

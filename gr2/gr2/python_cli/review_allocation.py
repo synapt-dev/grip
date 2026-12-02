@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -245,3 +246,66 @@ def adopt_legacy_project_allocation(workspace: Path, owner_unit: str, lane_name:
         return doc
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ReviewAllocationError(f"legacy adoption refused: {exc}; preserve evidence for operator recovery") from exc
+
+
+def list_allocations(workspace: Path) -> list[dict]:
+    """Read-only: one row per allocation record under the workspace, oldest record first.
+
+    A record is the workspace's own account of a lane it opened, so a lane removed by hand still has one; a
+    marker walk could not see it. ``status`` is ABSENT when the target is gone (the record is kept on purpose:
+    a moved lane may hold work), LIVE when the record validates (member HEADs are not checked), CHANGED with its
+    ``reason`` when it does not, and UNREADABLE with its ``record`` file name when the record cannot be parsed.
+    ``age_seconds`` is the RECORD's age (its mtime), not the lane's. ``gr`` and ``bound_heads`` come from the
+    lane's marker when the target holds one. Takes no lock and writes nothing."""
+    from . import review_run  # lazy: review_run is the marker's home and imports more of gr2 than this module
+
+    workspace = workspace.resolve()
+    directory = grip_dir(workspace) / "state" / "review-allocations"
+    try:
+        records = [p for p in directory.iterdir() if p.suffix == ".json" and not p.name.startswith(".")]
+    except FileNotFoundError:
+        return []
+    now = time.time()
+    rows = []
+    for record in records:
+        try:
+            mtime = record.lstat().st_mtime
+        except OSError:
+            continue  # gone between the listing and the read: a close finished, nothing to report
+        row: dict = {"record": record.name, "age_seconds": max(0, int(now - mtime)), "_mtime": mtime}
+        try:
+            if record.is_symlink():
+                raise ValueError("record is a symlink")
+            doc = json.loads(record.read_text())
+            target = Path(doc["target"])
+            row.update(lane_name=doc["lane_name"], target=str(target), owner_unit=doc["owner_unit"],
+                       state=doc["state"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            row.update(status="UNREADABLE", reason=f"{type(exc).__name__}: {exc}")
+            rows.append(row)
+            continue
+        if allocation_path(workspace, target).name != record.name:
+            row.update(status="CHANGED", reason="record file name does not match its target")
+        elif not target.exists() and not target.is_symlink():
+            row["status"] = "ABSENT"
+        else:
+            try:
+                _read_allocation(workspace, target, owner_unit=None, check_head=False)
+                row["status"] = "LIVE"
+            except ReviewAllocationError as exc:
+                # The wrapped cause is the measured fact; the wrapper's recovery text belongs to the refusing verbs.
+                row.update(status="CHANGED", reason=str(exc.__cause__ or exc))
+            marker = review_run.find_marker(target) if target.is_dir() else None
+            if marker is not None:
+                try:
+                    data = json.loads(marker.read_text())
+                    commit = str(data["gr_commit"]).removeprefix("gr:")
+                    row["gr"] = f"gr:{commit}"
+                    row["bound_heads"] = {str(r["key"]): r.get("bound_head") for r in data.get("repos", [])}
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    row["marker_unreadable"] = f"{type(exc).__name__}: {exc}"
+        rows.append(row)
+    rows.sort(key=lambda r: (r["_mtime"], r["record"]))
+    for row in rows:
+        del row["_mtime"]
+    return rows

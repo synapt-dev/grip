@@ -6525,6 +6525,43 @@ def review_list(
     typer.echo(json.dumps([{"id": f"gr:{commit}", "pinned_at": when} for commit, when in binds], indent=2))
 
 
+def _lane_age(seconds: int) -> str:
+    return f"{seconds // 86400}d" if seconds >= 86400 else f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"
+
+
+@review_app.command("lanes", hidden=True, cls=json_refusing(RootOptionalCommand))
+def review_lanes(
+    workspace_root: Path,
+    json_output: bool = typer.Option(False, "--json", help="The rows as one JSON list"),
+    root: Optional[Path] = ROOT_OPTION,
+) -> None:
+    """Read-only: every review lane this workspace has an allocation record for, oldest record first, so the lanes
+    you opened can be found and closed. Status per row: LIVE (the record validates), CHANGED (it does not; the
+    reason is named), ABSENT (the lane directory is gone; the record is kept because a moved lane may hold work),
+    UNREADABLE (the record cannot be parsed). AGE is the record's age, not the lane's. A directory holding a review
+    marker but no record is not listed: a marker is not an allocation. Takes no lock, writes nothing; exit 0."""
+    from . import review_allocation
+
+    rows = review_allocation.list_allocations(workspace_root)
+    if json_output:
+        typer.echo(json.dumps(rows, indent=2))
+        return
+    for row in rows:
+        gr_id = row.get("gr", "-")
+        shown = gr_id[:15] if gr_id != "-" else gr_id
+        line = (f"{row['status']:<10} {row.get('lane_name', '-')}  age {_lane_age(row['age_seconds'])} (record)  "
+                f"{shown}  {row.get('target', row['record'])}")
+        if "reason" in row:
+            line += f"  ({row['reason']})"
+        typer.echo(line)
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    summary = ", ".join(f"{status} {counts[status]}" for status in ("LIVE", "CHANGED", "ABSENT", "UNREADABLE")
+                        if status in counts)
+    typer.echo(f"{len(rows)} lane record(s){': ' + summary if summary else ''}")
+
+
 @review_app.command("verify", hidden=True, cls=json_refusing(ReviewTargetCommand))
 def review_verify(
     workspace_root: Path,

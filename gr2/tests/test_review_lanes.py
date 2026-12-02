@@ -268,14 +268,16 @@ def test_r13_a_target_under_a_symlink_loop_lists_and_the_others_still_list(tmp_p
 
 @pytest.mark.skipif(sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                     reason="mode 000 does not refuse a read on Windows or to root")
-@pytest.mark.parametrize("shut", ["review-allocations", "state", "grip"])
+@pytest.mark.parametrize("shut", ["review-allocations", "state", "grip", "review-allocations-readable"])
 def test_r14_an_allocation_directory_the_user_cannot_read_refuses_rc_2(tmp_path: Path, shut: str) -> None:
     ws = tmp_path / "w"
     alloc = ws / ".grip" / "state" / "review-allocations"
     alloc.mkdir(parents=True)
     (alloc / ("0" * 64 + ".json")).write_text("{}")
-    closed = {"review-allocations": alloc, "state": alloc.parent, "grip": alloc.parent.parent}[shut]
-    os.chmod(closed, 0)
+    closed = {"review-allocations": alloc, "state": alloc.parent, "grip": alloc.parent.parent,
+              "review-allocations-readable": alloc}[shut]
+    # readable but not searchable: the names list, but no record can be stat'ed, so it must not read as no lanes
+    os.chmod(closed, 0o400 if shut == "review-allocations-readable" else 0)
     try:
         res = RUNNER.invoke(gr2_app.app, ["review", "lanes", str(ws)])
     finally:

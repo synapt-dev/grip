@@ -273,8 +273,10 @@ def list_allocations(workspace: Path) -> list[dict]:
     for record in records:
         try:
             mtime = record.lstat().st_mtime
-        except OSError:
+        except FileNotFoundError:
             continue  # gone between the listing and the read: a close finished, nothing to report
+        # Any other error here (EACCES on a directory readable but not searchable) is the directory's, not this
+        # record's, so it propagates and the caller refuses; skipping it would list a workspace's lanes as none.
         row: dict = {"record": record.name, "age_seconds": max(0, int(now - mtime)), "_mtime": mtime}
         try:
             if record.is_symlink():

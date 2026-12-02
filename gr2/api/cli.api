@@ -623,6 +623,11 @@ flag  review exit-gr --adopt-legacy (hidden)                          stable
 flag  review exit-gr --json (hidden)                                  stable
 flag  review exit-gr --root/-C <str> (hidden)                         stable
 verb  review exit-gr (hidden)                                         stable
+# review lanes
+arg   review lanes workspace_root <str> (hidden)                      stable
+flag  review lanes --json (hidden)                                    stable
+flag  review lanes --root/-C <str> (hidden)                           stable
+verb  review lanes (hidden)                                           stable
 # review list
 arg   review list workspace_root <str> (hidden)                       stable
 flag  review list --json (hidden)                                     stable

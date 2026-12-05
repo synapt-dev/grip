@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from gr2.python_cli import griplink
+from gr2.python_cli import gitops, griplink
 from gr2.python_cli.griplink import GriplinkRefusal
 
 from tests.test_griplink_step1 import _edits, git, world  # noqa: F401  (api and web, pushed once)
@@ -134,7 +134,7 @@ def _plant_remote(w: dict, name: str) -> str:
 
 def _local_state(ws: Path) -> tuple:
     """Every ref outside refs/remotes/, HEAD (symbolic and resolved), and every path in the workspace outside .git."""
-    refs = [ln for ln in git(ws, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+    refs = [ln for ln in gitops.for_each_ref_rows(git(ws, "for-each-ref", "--format=%(refname) %(objectname)"))
             if not ln.startswith("refs/remotes/")]
     head = (git(ws, "symbolic-ref", "-q", "HEAD"), git(ws, "rev-parse", "HEAD"))
     files = sorted(str(p.relative_to(ws)) for p in ws.rglob("*") if ".git" not in p.relative_to(ws).parts)

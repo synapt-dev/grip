@@ -4950,7 +4950,7 @@ def _the_one_review_bind(workspace_root: Path, verb: str = "open", pr_verb: bool
         message = f"this workspace has no pinned review to {verb}; make one with `review pin` first, or name the target"
         if pr_verb:
             message += (f". For a PR opened outside gr2 (with gh, or from a bare branch): fetch its commits into each "
-                        f"member, pin a review of them with `gr2 review pin`, then rerun `gr2 pr {verb}`; "
+                        f"member, pin a review of them with `gr2 review pin`, then rerun `gr2 pr {shlex.quote(verb)}`; "
                         f"`pr merge` adopts the one open PR whose head is the reviewed commit")
         raise _ReviewSelectRefused(message, "no_pinned_review")
     if len(binds) > 1:

@@ -943,7 +943,7 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
     checkout must be at its reviewed commit, and the branch the PR opens from must be at that commit ON
     THE REMOTE, since the remote branch, not the checkout, is what the PR carries. The base is --base or
     the member's tracked branch. A second group for one review is refused."""
-    target, members = resolve_review_subject(workspace_root, review)
+    target, members = resolve_review_subject(workspace_root, review, verb="create")
     adapter = platform_ops.get_platform_adapter(platform)
     existing = pr_ops.review_pr_groups(workspace_root, target)
     if any(len(pr_ops.closed_members(adapter, group)) < len(group.get("prs", [])) for _, group in existing):
@@ -4938,15 +4938,21 @@ class _ReviewSelectRefused(typer.BadParameter):
         self.refusal = refusal
 
 
-def _the_one_review_bind(workspace_root: Path, verb: str = "open") -> str:
+def _the_one_review_bind(workspace_root: Path, verb: str = "open", pr_verb: bool = False) -> str:
     """Select the workspace's sole pinned review, announced on stderr. Refuse zero or
-    several binds and name the invoking reader in the remedy."""
+    several binds and name the invoking reader in the remedy.
+
+    A `pr` verb (pr_verb=True) also names the route for a PR opened outside gr2 (with gh, or from a bare
+    branch): `pr merge` adopts such a PR once a review of its commits is pinned.
+    The remedy is part of the refusal's message, so the text and --json paths both carry it."""
     binds = _review_call(grip.list_review_binds, workspace_root)
     if not binds:
-        raise _ReviewSelectRefused(
-            f"this workspace has no pinned review to {verb}; make one with `review pin` first, or name the target",
-            "no_pinned_review",
-        )
+        message = f"this workspace has no pinned review to {verb}; make one with `review pin` first, or name the target"
+        if pr_verb:
+            message += (f". For a PR opened outside gr2 (with gh, or from a bare branch): fetch its commits into each "
+                        f"member, pin a review of them with `gr2 review pin`, then rerun `gr2 pr {verb}`; "
+                        f"`pr merge` adopts the one open PR whose head is the reviewed commit")
+        raise _ReviewSelectRefused(message, "no_pinned_review")
     if len(binds) > 1:
         listing = "; ".join(f"gr:{c} ({when})" for c, when in binds)
         raise _ReviewSelectRefused(
@@ -5489,8 +5495,11 @@ def _strip_gr_prefix(commit: str) -> str:
     return commit[3:] if commit.startswith("gr:") else commit
 
 
+_PR_VERBS = frozenset({"create", "status", "checks", "view", "merge"})
+
+
 def resolve_review_subject(
-    root: Path, explicit_target: Optional[str] = None,
+    root: Path, explicit_target: Optional[str] = None, verb: str = "show",
 ) -> tuple[str, list[dict[str, str]]]:
     """Read canonical member facts from an explicit or sole current bind.
 
@@ -5498,7 +5507,8 @@ def resolve_review_subject(
     creates a lane nor derives branch names from commit identity.
     """
     workspace = root.resolve()
-    target = explicit_target if explicit_target is not None else _the_one_review_bind(workspace, "show")
+    target = explicit_target if explicit_target is not None else _the_one_review_bind(
+        workspace, verb, pr_verb=verb in _PR_VERBS)
     record = _review_call(grip.show_review_commit, workspace, _strip_gr_prefix(target))
     members = [
         {
@@ -7046,7 +7056,7 @@ def pr_status(
     workspace_root = workspace_root.resolve()
     _refuse_review_beside_unit(owner_unit, review)
     if owner_unit is None:
-        target, _ = resolve_review_subject(workspace_root, review)
+        target, _ = resolve_review_subject(workspace_root, review, verb="status")
         group_path, group = _find_review_pr_group(workspace_root, target)
         owner_unit, resolved_lane = str(group.get("owner_unit")), str(group.get("lane_name"))
     else:
@@ -7092,7 +7102,7 @@ def pr_checks(
     workspace_root = workspace_root.resolve()
     _refuse_review_beside_unit(owner_unit, review)
     if owner_unit is None:
-        target, _ = resolve_review_subject(workspace_root, review)
+        target, _ = resolve_review_subject(workspace_root, review, verb="checks")
         group_path, group = _find_review_pr_group(workspace_root, target)
         owner_unit, resolved_lane = str(group.get("owner_unit")), str(group.get("lane_name"))
     else:
@@ -7259,7 +7269,7 @@ def pr_view(
             "members": [{"repo": repo_filter, "number": pr_number, "branch": None, "remote": repo_filter, "target": None}],
         }
     elif owner_unit is None:
-        target, _ = resolve_review_subject(workspace_root, review)
+        target, _ = resolve_review_subject(workspace_root, review, verb="view")
         _, group = _find_review_pr_group(workspace_root, target)
         owner_unit, resolved_lane = str(group.get("owner_unit")), str(group.get("lane_name"))
         source = {
@@ -7429,7 +7439,7 @@ def pr_merge(
                 "a replacement PR is matched by the review's reviewed head commit")
     subject_targets = None
     if owner_unit is None:
-        target, members = resolve_review_subject(workspace_root, review)
+        target, members = resolve_review_subject(workspace_root, review, verb="merge")
         on_host = _review_members_on_host(workspace_root, members)
         if pr_ops.review_pr_groups(workspace_root, target):
             group_path, group = _find_review_pr_group(workspace_root, target)

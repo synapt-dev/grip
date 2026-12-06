@@ -102,7 +102,7 @@ def test_review_creation_refuses_credential_remote_before_adapter_or_state(revie
     remote = "https://user:fixture-private-token@github.com/o/alpha.git"
     # Inject a credentialed resolved subject at the reader seam, bypassing bind's
     # existing writer refusal to exercise PR creation's own host validation.
-    monkeypatch.setattr(app_mod, "resolve_review_subject", lambda *args: (
+    monkeypatch.setattr(app_mod, "resolve_review_subject", lambda *args, **_: (
         reviewed["target"], [dict(key="alpha", remote=remote, path="alpha",
                                   commit=reviewed["heads"]["alpha"])],
     ))

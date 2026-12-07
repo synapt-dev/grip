@@ -92,16 +92,39 @@ def test_b1_shadow_pins_tree_holds_a_newline_in_a_pin_path(tmp_path):
                                                     f"160000 commit {one}\t{sh.PINS}/d/g"])
 
 
+def _refused_by_the_filesystem(raw):
+    """True for a ref name that is not UTF-8. macOS APFS refuses such a directory name, so `update-ref`
+    cannot write it loose; git still reads the same name from a packed-refs line, so _bare packs it there.
+    This checks the name only, not why update-ref refused it. A filesystem that accepts the bytes (Linux
+    ext4) never reaches this branch: update-ref writes the name loose."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
 def _bare(tmp_path, *names):
-    """A bare remote whose refs `names` (str or bytes) all point at one commit; and an empty local repo."""
+    """A bare remote whose refs `names` (str or bytes) all point at one commit; and an empty local repo.
+    A non-UTF-8 name that update-ref refuses goes to packed-refs instead (no header); a refusal of a name
+    that decodes as UTF-8 still raises."""
     origin = tmp_path / "o.git"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
     blob = _mk(origin, b"x", "hash-object", "-w", "--stdin")
     tree = _mk(origin, f"100644 blob {blob}\tf\n".encode(), "mktree")
     commit = _mk(origin, None, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "c")
+    packed = []
     for name in names:
-        subprocess.run([b"git", b"-C", str(origin).encode(), b"update-ref",
-                        name if isinstance(name, bytes) else name.encode(), commit.encode()], check=True)
+        raw = name if isinstance(name, bytes) else name.encode()
+        done = subprocess.run([b"git", b"-C", str(origin).encode(), b"update-ref", raw, commit.encode()],
+                              capture_output=True)
+        if done.returncode != 0 and _refused_by_the_filesystem(raw):
+            packed.append(raw)
+        elif done.returncode != 0:
+            raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+    if packed:
+        (origin / "packed-refs").write_bytes(b"".join(commit.encode() + b" " + raw + b"\n"
+                                                      for raw in packed))
     repo = tmp_path / "r"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     return origin, repo, commit
@@ -172,6 +195,24 @@ def test_c1_snapshot_refuses_a_lookalike_check_ref(tmp_path, name):
     origin, repo, _ = _bare(tmp_path, *_check_ref(name))
     with pytest.raises(check_records.CheckRefused, match="cannot_measure_check_ref"):
         check_records._snapshot(repo, str(origin))
+
+
+def test_bare_packs_nothing_when_update_ref_takes_every_name(tmp_path):
+    origin, _, _ = _bare(tmp_path, "refs/heads/main", "refs/x /y")
+    assert not (origin / "packed-refs").exists()
+
+
+def test_bare_raises_on_a_refusal_that_is_not_the_filesystem(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        _bare(tmp_path, "refs/heads/a..b")
+    assert not (tmp_path / "o.git" / "packed-refs").exists()
+
+
+def test_bare_lists_a_loose_ref_beside_a_packed_one(tmp_path):
+    origin, _, commit = _bare(tmp_path, "refs/heads/main", b"refs/\xff/x")
+    out = subprocess.run(["git", "ls-remote", "--refs", str(origin)], capture_output=True, check=True).stdout
+    assert sorted(out.splitlines()) == sorted([commit.encode() + b"\trefs/\xff/x",
+                                               commit.encode() + b"\trefs/heads/main"])
 
 
 def test_c1_snapshot_reads_the_one_true_check_ref(tmp_path):

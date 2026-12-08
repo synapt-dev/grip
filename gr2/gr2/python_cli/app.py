@@ -2625,10 +2625,36 @@ def _griplink_root_or_refuse(verb: str, git_word: str):
         typer.echo(f"gr2 {verb}: no workspace root at or above {Path.cwd()}", err=True)
         raise typer.Exit(code=2)
     if root.shape != root_verbs.GRIPLINK:
-        typer.echo(f"gr2 {verb}: this workspace is in an older shape; {verb} needs the full-mode shape, which "
-                   "migrate brings (migrate is not built yet)", err=True)
+        typer.echo(f"gr2 {verb}: this workspace is in an older shape; {verb} needs the full-mode shape; next: "
+                   "gr2 migrate, then gr2 " + verb + " again", err=True)
         raise typer.Exit(code=4)
     return root
+
+
+@app.command("migrate", hidden=True)
+def migrate_cmd() -> None:
+    """Move this store root to the full-mode (griplink) shape, in place, in one root commit. Refuses, changing
+    nothing, when anything is not committed or a member's fact has no home in the new shape. No network, no push."""
+    from . import griplink, griplink_migrate, root_verbs
+
+    root = root_verbs.find()
+    if root is None:
+        typer.echo(f"gr2 migrate: no workspace root at or above {Path.cwd()}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        done = griplink_migrate.migrate(root.path)
+    except griplink.GriplinkRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code) from exc
+    except gitops.GitError as exc:
+        first = next((ln for ln in str(exc).splitlines() if ln.strip()), "").strip()
+        typer.echo(f"gr2 migrate: git failed: {first}", err=True)
+        raise typer.Exit(code=3) from exc
+    if not done["migrated"]:
+        typer.echo("gr2 migrate: already in the full-mode shape; nothing to do")
+        return
+    typer.echo(f"migrated {len(done['members'])} member(s) to the full-mode shape: {done['shadow']} "
+               f"(from {done['from']})")
 
 
 def _member_name_from_url(url: str) -> str:

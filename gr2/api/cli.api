@@ -420,6 +420,8 @@ flag  lane show --json (hidden)                                       stable
 flag  lane show --root/-C <str> (hidden)                              stable
 flag  lane show --unit <str> (hidden)                                 stable
 verb  lane show (hidden)                                              stable
+# migrate
+verb  migrate (hidden)                                                stable
 # pin
 arg   pin member <str> (hidden)                                       stable
 flag  pin --record <str> (hidden)                                     stable

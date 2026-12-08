@@ -161,6 +161,43 @@ def test_m4_a_root_with_changes_not_committed_refuses(store, monkeypatch):
     _assert_refused(store, monkeypatch, "the root has changes not committed")
 
 
+def test_m4_a_grip_dir_in_the_work_tree_refuses(store, monkeypatch):
+    (store["root"] / ".grip").mkdir()
+    (store["root"] / ".grip" / "x").write_text("x\n")
+    _assert_refused(store, monkeypatch, "is in the work tree, and a griplink root keeps gr2's files under its git dir")
+
+
+def _set_member_key(root: Path, name: str, key: str, value: str, *, no_verify: bool = False) -> None:
+    """Set one key in member `name`'s table in grip.toml (replace its line, or add it) and commit with plain git.
+
+    no_verify skips the store hook, which refuses a hand-edited pin: the only way such a pin reaches HEAD."""
+    lines = (root / "grip.toml").read_text().splitlines(keepends=True)
+    start = lines.index(f'name = "{name}"\n')
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+    hits = [i for i in range(start, end) if lines[i].startswith(f"{key} = ")]
+    assert len(hits) <= 1, lines[start:end]
+    if hits:
+        lines[hits[0]] = f'{key} = "{value}"\n'
+    else:
+        lines.insert(start + 1, f'{key} = "{value}"\n')
+    (root / "grip.toml").write_text("".join(lines))
+    r = subprocess.run(["git", "-C", str(root), "commit", "-q", *(["--no-verify"] if no_verify else []), "-am", f"set {name}.{key}"], capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+def test_m4_a_member_whose_path_is_not_its_name_refuses_by_member(store, monkeypatch):
+    _set_member_key(store["root"], "web", "path", "elsewhere")
+    _assert_refused(store, monkeypatch, "web: its path is 'elsewhere', not its name")
+
+
+def test_m4_a_grip_toml_pin_that_differs_from_the_gitlink_refuses_by_member(store, monkeypatch):
+    root = store["root"]
+    gitlink = git(root, "ls-tree", "HEAD", "web").split()[2]
+    other = "0" * 40
+    _set_member_key(root, "web", "pin", other, no_verify=True)
+    _assert_refused(store, monkeypatch, f"web: grip.toml pins {other} and HEAD's gitlink is {gitlink}")
+
+
 def test_m4_a_root_on_another_branch_refuses(store, monkeypatch):
     git(store["root"], "switch", "-q", "-c", "side")
     root = store["root"]

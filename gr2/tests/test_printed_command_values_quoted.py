@@ -35,7 +35,7 @@ _QUOTERS = {"_shown", "shown", "quote"}
 ALLOWLIST: dict[tuple[str, str], str] = {
     ('gr2/python_cli/app.py', 'typer.echo(f"gr2 {verb}: no workspace root at or above {Path.cwd()}", err=True)'):
         'placeholder: verb is a literal root verb name from the caller (app.py root verbs)',
-    ('gr2/python_cli/app.py', 'typer.echo(f"gr2 {verb}: this workspace is in an older shape; {verb} needs the full-mode shape, which "'):
+    ('gr2/python_cli/app.py', 'typer.echo(f"gr2 {verb}: this workspace is in an older shape; {verb} needs the full-mode shape; next: "'):
         'placeholder: verb is a literal root verb name from the caller (app.py root verbs)',
     ('gr2/python_cli/app.py', 'typer.echo(f"gr2 push at a workspace root is not available yet{hint}", err=True)'):
         'hint is one of two string constants in _root_push, no outside value',

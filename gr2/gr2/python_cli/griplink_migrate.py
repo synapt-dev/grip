@@ -16,6 +16,7 @@ shadow's first parent is the store-shape HEAD, so every older pin still resolves
 from __future__ import annotations
 
 import os
+import shlex
 import tomllib
 from pathlib import Path
 
@@ -123,7 +124,7 @@ def migrate(root: Path) -> dict:
         if left:
             raise GriplinkRefusal(f"gr2 migrate: stopped part way ({exc}) and could not put back: {'; '.join(left)}. "
                                   f"The store-shape commit is {before}; next: move each <m>.griplink/{PIN} back to "
-                                  f"<m>, then git reset --hard {before}", 3) from exc
+                                  f"<m>, then git reset --hard {shlex.quote(before)}", 3) from exc
         if isinstance(exc, (GriplinkRefusal, gitops.GitError, OSError)):
             raise GriplinkRefusal(f"gr2 migrate: stopped part way ({exc}); everything was put back as it was, at "
                                   f"{before}", 3) from exc

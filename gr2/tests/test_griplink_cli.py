@@ -181,7 +181,7 @@ def test_a_store_root_runs_the_store_engine_and_refuses_full_mode_only_verbs(tmp
     assert r.exit_code == 2 and "use git commit here" in r.stderr
     r = gr2(store, monkeypatch, "promote", "api")
     assert r.exit_code == 4
-    assert "migrate is not built yet" in r.stderr
+    assert "next: gr2 migrate, then gr2 promote again" in r.stderr
     assert "#" not in r.stderr and "m_" not in r.stderr  # no card number or post id in public text
     r = gr2(store, monkeypatch, "push")
     assert r.exit_code == 4 and "gr2 store push" in r.stderr

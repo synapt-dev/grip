@@ -181,7 +181,9 @@ def _set_member_key(root: Path, name: str, key: str, value: str, *, no_verify: b
     else:
         lines.insert(start + 1, f'{key} = "{value}"\n')
     (root / "grip.toml").write_text("".join(lines))
-    r = subprocess.run(["git", "-C", str(root), "commit", "-q", *(["--no-verify"] if no_verify else []), "-am", f"set {name}.{key}"], capture_output=True, text=True)
+    verify = ["--no-verify"] if no_verify else []
+    r = subprocess.run(["git", "-C", str(root), "commit", "-q", *verify, "-am", f"set {name}.{key}"],
+                       capture_output=True, text=True)
     assert r.returncode == 0, (r.stdout, r.stderr)
 
 
@@ -233,7 +235,11 @@ def _store_state(root: Path) -> tuple:
     files, refs, head, index = _snapshot(root)
     cfg = subprocess.run(["git", "-C", str(root), "config", "--local", "--list"], capture_output=True, text=True).stdout
     members = {m: git(root / m, "rev-parse", "HEAD") for m in MEMBERS}
-    return files, refs, head, index, cfg, members, (root / "grip.toml").read_text(), (root / ".gitmodules").read_text()
+    return files, refs, head, index, cfg, members, (root / "grip.toml").read_text(), _text_or_none(root / ".gitmodules")
+
+
+def _text_or_none(path: Path) -> str | None:
+    return path.read_text() if path.exists() else None
 
 
 def _failing_git(root: Path):
@@ -256,6 +262,29 @@ def test_m7_a_git_failure_at_the_last_step_puts_everything_back(store, monkeypat
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
     assert gr2(root, monkeypatch, "migrate").exit_code == 0  # and a later migrate still works
+
+
+def test_m7_a_root_with_no_gitmodules_is_put_back_when_migrate_stops(store, monkeypatch):
+    from gr2.python_cli import griplink_migrate
+    root = store["root"]
+    git(root, "rm", "-q", ".gitmodules")
+    r = subprocess.run(["git", "-C", str(root), "commit", "-q", "--no-verify", "-m", "no .gitmodules"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert not (root / ".gitmodules").exists()
+    before = _store_state(root)
+    fail = _failing_git(root)
+    monkeypatch.setattr(griplink_migrate.griplink, "_cut", lambda *a, **k: fail())
+    r = gr2(root, monkeypatch, "migrate")
+    assert r.exit_code == 3, (r.stdout, r.stderr)
+    assert "everything was put back as it was" in r.stderr, r.stderr
+    assert _store_state(root) == before
+    assert not (root / ".gitmodules").exists()
+    monkeypatch.undo()
+    for k, v in ENV.items():
+        monkeypatch.setenv(k, v)
+    assert gr2(root, monkeypatch, "migrate").exit_code == 0  # and a later migrate still works
+    assert git(root, "ls-files", ".gitmodules") == ".gitmodules"
 
 
 def test_m7_a_git_failure_between_members_puts_everything_back(store, monkeypatch):

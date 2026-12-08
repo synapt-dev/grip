@@ -10,6 +10,8 @@ Every refusal is checked before anything is written, so a refused migrate leaves
 A migrate that stops part way (a git failure, a move that fails) puts the refs, the checkouts, the index, grip.toml,
 .gitmodules and the root config back as they were; whatever it cannot put back it names, with the commands that finish
 the job.
+LIMITS: the put-back runs inside this process, so a migrate killed outright (SIGKILL, power loss) part way is not
+rolled back, and nothing names what it left out of place.
 No member moves: each pin after is the pin before. No network, no push. The root's history is kept: the first
 shadow's first parent is the store-shape HEAD, so every older pin still resolves.
 """

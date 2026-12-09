@@ -10,6 +10,8 @@ Every refusal is checked before anything is written, so a refused migrate leaves
 A migrate that stops part way (a git failure, a move that fails) puts the refs, the checkouts, the index, grip.toml,
 .gitmodules and the root config back as they were; whatever it cannot put back it names, with the commands that finish
 the job.
+LIMITS: the put-back runs inside this process, so a migrate killed outright (SIGKILL, power loss) part way is not
+rolled back, and nothing names what it left out of place.
 No member moves: each pin after is the pin before. No network, no push. The root's history is kept: the first
 shadow's first parent is the store-shape HEAD, so every older pin still resolves.
 """
@@ -179,7 +181,14 @@ def _roll_back(root: Path, members: list[dict], before: str, moved: list[str], k
     else:
         step("fetch.recurseSubmodules", lambda: gitops.run(root, "config", "--unset", "fetch.recurseSubmodules"))
     step("the index", lambda: _git(root, "read-tree", before))
-    step("grip.toml and .gitmodules", lambda: _git(root, "checkout", before, "--", "grip.toml", ".gitmodules"))
+    def files_back() -> None:  # only what `before` held: a root with no .gitmodules gets none back
+        held = [f for f in ("grip.toml", ".gitmodules")
+                if gitops.run(root, "cat-file", "-e", f"{before}:{f}").returncode == 0]
+        if ".gitmodules" not in held:
+            (root / ".gitmodules").unlink(missing_ok=True)
+        if held:
+            _git(root, "checkout", before, "--", *held)
+    step("grip.toml and .gitmodules", files_back)
     return left
 
 
@@ -207,7 +216,9 @@ def _write(root: Path, members: list[dict], before: str, moved: list[str]) -> di
     # 12-08: "please stage your changes to .gitmodules"), which would stop the migrate half-written
     _git(root, "update-index", "--force-remove", "grip.toml", *[mm["name"] for mm in members])
     (root / "grip.toml").unlink()
-    _git(root, "add", ".gitmodules", *[mm["name"] for mm in members])
+    # -f: a store root's generated .gitignore ignores everything it does not declare, and a store with no members
+    # keeps .gitmodules out of the index (grip_cli's store writer adds it with -f for the same reason)
+    _git(root, "add", "-f", ".gitmodules", *[mm["name"] for mm in members])
     for mm in members:
         m = mm["name"]
         _git(root, "update-index", "--add", "--cacheinfo", f"160000,{mm['pin']},{m}.griplink/{PIN}")

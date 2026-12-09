@@ -161,6 +161,45 @@ def test_m4_a_root_with_changes_not_committed_refuses(store, monkeypatch):
     _assert_refused(store, monkeypatch, "the root has changes not committed")
 
 
+def test_m4_a_grip_dir_in_the_work_tree_refuses(store, monkeypatch):
+    (store["root"] / ".grip").mkdir()
+    (store["root"] / ".grip" / "x").write_text("x\n")
+    _assert_refused(store, monkeypatch, "is in the work tree, and a griplink root keeps gr2's files under its git dir")
+
+
+def _set_member_key(root: Path, name: str, key: str, value: str, *, no_verify: bool = False) -> None:
+    """Set one key in member `name`'s table in grip.toml (replace its line, or add it) and commit with plain git.
+
+    no_verify skips the store hook, which refuses a hand-edited pin: the only way such a pin reaches HEAD."""
+    lines = (root / "grip.toml").read_text().splitlines(keepends=True)
+    start = lines.index(f'name = "{name}"\n')
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+    hits = [i for i in range(start, end) if lines[i].startswith(f"{key} = ")]
+    assert len(hits) <= 1, lines[start:end]
+    if hits:
+        lines[hits[0]] = f'{key} = "{value}"\n'
+    else:
+        lines.insert(start + 1, f'{key} = "{value}"\n')
+    (root / "grip.toml").write_text("".join(lines))
+    verify = ["--no-verify"] if no_verify else []
+    r = subprocess.run(["git", "-C", str(root), "commit", "-q", *verify, "-am", f"set {name}.{key}"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+def test_m4_a_member_whose_path_is_not_its_name_refuses_by_member(store, monkeypatch):
+    _set_member_key(store["root"], "web", "path", "elsewhere")
+    _assert_refused(store, monkeypatch, "web: its path is 'elsewhere', not its name")
+
+
+def test_m4_a_grip_toml_pin_that_differs_from_the_gitlink_refuses_by_member(store, monkeypatch):
+    root = store["root"]
+    gitlink = git(root, "ls-tree", "HEAD", "web").split()[2]
+    other = "0" * 40
+    _set_member_key(root, "web", "pin", other, no_verify=True)
+    _assert_refused(store, monkeypatch, f"web: grip.toml pins {other} and HEAD's gitlink is {gitlink}")
+
+
 def test_m4_a_root_on_another_branch_refuses(store, monkeypatch):
     git(store["root"], "switch", "-q", "-c", "side")
     root = store["root"]
@@ -196,7 +235,11 @@ def _store_state(root: Path) -> tuple:
     files, refs, head, index = _snapshot(root)
     cfg = subprocess.run(["git", "-C", str(root), "config", "--local", "--list"], capture_output=True, text=True).stdout
     members = {m: git(root / m, "rev-parse", "HEAD") for m in MEMBERS}
-    return files, refs, head, index, cfg, members, (root / "grip.toml").read_text(), (root / ".gitmodules").read_text()
+    return files, refs, head, index, cfg, members, (root / "grip.toml").read_text(), _text_or_none(root / ".gitmodules")
+
+
+def _text_or_none(path: Path) -> str | None:
+    return path.read_text() if path.exists() else None
 
 
 def _failing_git(root: Path):
@@ -219,6 +262,29 @@ def test_m7_a_git_failure_at_the_last_step_puts_everything_back(store, monkeypat
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
     assert gr2(root, monkeypatch, "migrate").exit_code == 0  # and a later migrate still works
+
+
+def test_m7_a_root_with_no_gitmodules_is_put_back_when_migrate_stops(store, monkeypatch):
+    from gr2.python_cli import griplink_migrate
+    root = store["root"]
+    git(root, "rm", "-q", ".gitmodules")
+    r = subprocess.run(["git", "-C", str(root), "commit", "-q", "--no-verify", "-m", "no .gitmodules"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert not (root / ".gitmodules").exists()
+    before = _store_state(root)
+    fail = _failing_git(root)
+    monkeypatch.setattr(griplink_migrate.griplink, "_cut", lambda *a, **k: fail())
+    r = gr2(root, monkeypatch, "migrate")
+    assert r.exit_code == 3, (r.stdout, r.stderr)
+    assert "everything was put back as it was" in r.stderr, r.stderr
+    assert _store_state(root) == before
+    assert not (root / ".gitmodules").exists()
+    monkeypatch.undo()
+    for k, v in ENV.items():
+        monkeypatch.setenv(k, v)
+    assert gr2(root, monkeypatch, "migrate").exit_code == 0  # and a later migrate still works
+    assert git(root, "ls-files", ".gitmodules") == ".gitmodules"
 
 
 def test_m7_a_git_failure_between_members_puts_everything_back(store, monkeypatch):

@@ -46,8 +46,9 @@ dev = [
     # accident is one a future pytest could take away.
     "packaging>=22",
     # `tests/test_version_build_stamp.py` builds real wheels through the stock backend to
-    # witness what an installed (non-editable) build says it is.
-    "setuptools>=68.0",
+    # witness what an installed (non-editable) build says it is. It builds with THIS interpreter's
+    # setuptools, so the floor matches [build-system] above: the string `license` is read from 77.
+    "setuptools>=77.0",
 ]
 
 [tool.setuptools]

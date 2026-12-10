@@ -36,3 +36,17 @@ def test_the_gr2_licence_is_a_byte_copy_of_the_repo_root() -> None:
 def test_the_build_requires_a_setuptools_that_reads_pep_639() -> None:
     requires = _project()["build-system"]["requires"]
     assert "setuptools>=77.0" in requires, requires
+
+
+def _setuptools_requirement(requirements: list[str]) -> list[str]:
+    return [r for r in requirements if r.replace(" ", "").startswith("setuptools")]
+
+
+def test_the_dev_extra_floor_matches_the_build_floor() -> None:
+    # test_version_build_stamp.py builds wheels with the test interpreter's own setuptools, so a dev
+    # environment below the build-system floor cannot build this pyproject (76.1.0 refuses the string
+    # `license`). The two floors must be one number.
+    project = _project()
+    build = _setuptools_requirement(project["build-system"]["requires"])
+    dev = _setuptools_requirement(project["project"]["optional-dependencies"]["dev"])
+    assert build and dev and build == dev, (build, dev)

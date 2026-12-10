@@ -37,7 +37,7 @@ def _source(tmp_path: Path) -> Path:
     """A committed copy of the distribution's sources in its own git repo."""
     src = tmp_path / "src"
     src.mkdir()
-    for name in ("pyproject.toml", "setup.py", "README.md"):
+    for name in ("pyproject.toml", "setup.py", "README.md", "LICENSE"):
         if (_GR2 / name).exists():
             shutil.copy2(_GR2 / name, src / name)
     skip = shutil.ignore_patterns("__pycache__", "tests", "*.egg-info")

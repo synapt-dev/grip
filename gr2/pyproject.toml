@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -14,6 +14,11 @@ name = "gitgrip"
 version = "2.0.0a12"
 description = "Workspace layer for multi-repo work: workspaces, isolated lanes, and one grouped review per slice"
 readme = "README.md"
+# PEP 639: the SPDX expression and the licence file land in the wheel METADATA (License-Expression,
+# License-File), so the PyPI page shows the licence. gr2/LICENSE is a byte copy of the repo root's;
+# setuptools refuses a license-files path outside this directory (tests/test_gr2_licence_metadata.py pins the copy).
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.9,<0.30",
@@ -41,8 +46,9 @@ dev = [
     # accident is one a future pytest could take away.
     "packaging>=22",
     # `tests/test_version_build_stamp.py` builds real wheels through the stock backend to
-    # witness what an installed (non-editable) build says it is.
-    "setuptools>=68.0",
+    # witness what an installed (non-editable) build says it is. It builds with THIS interpreter's
+    # setuptools, so the floor matches [build-system] above: the string `license` is read from 77.
+    "setuptools>=77.0",
 ]
 
 [tool.setuptools]

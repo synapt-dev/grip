@@ -676,7 +676,13 @@ def carried(root: Path, m: str, checkout: Path, head: str) -> bool:
         row = got.stdout.split("\t", 1)[0].split() if got.returncode == 0 else []
         if len(row) != 3 or row[0] != mode or row[2] != blob:
             return True
-    return any(gitops.git(checkout, "--literal-pathspecs", "ls-tree", head, "--", p).stdout.strip() for p in deleted)
+    for p in deleted:
+        got = gitops.git(checkout, "--literal-pathspecs", "ls-tree", head, "--", p)
+        # A read that gave no answer (a failed ls-tree, or the bound's rc 124 with empty stdout) is not "the path is
+        # gone": it reads as carried, as the loop above does, so a publish never goes without the change.
+        if got.returncode != 0 or got.stdout.strip():
+            return True
+    return False
 
 
 def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple]:

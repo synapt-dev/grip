@@ -17,6 +17,7 @@ Written by the author of the change (not by an independent reader). Each row nam
   * the printed fetch step drops the quote on the branch                   -> the shell-text branch row
   * a carried path is read as a pathspec, so another file answers for it -> the pathspec-magic row
   * a change that only deletes a member file is read as not carried       -> the deletion-only row
+  * a deleted path's failed or expired ls-tree is read as "gone"         -> the no-answer row
   * the stale-tip step drops the quote on the branch                      -> the stale-tip shell-text row
   * the printed promote-again step does not complete                      -> the two walk rows
 """
@@ -31,6 +32,7 @@ from tests.test_review_pin_full_root import _ahead, _checkout, _out, _reviews
 
 CHAIN = "refs/dev.synapt.grip/__members__/api/STOOK"
 TRACK = "refs/remotes/origin/main"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's empty tree, which every repository holds
 
 
 def _carry(root: Path, monkeypatch, text: str) -> None:
@@ -87,6 +89,33 @@ def test_a_carried_change_that_only_deletes_a_file_is_refused_with_promote(full,
     assert "nothing to pin: api carries a change on the root that is not yet a member commit" in out, out
     assert "Run `gr2 promote api`, then pin again" in out, out
     assert _reviews(root) == []
+
+
+def test_a_deleted_path_whose_ls_tree_gives_no_answer_reads_as_carried(full, monkeypatch):
+    """carried()'s deleted-path arm answers "carried" when git gives no answer, as its changed-path arm does. The
+    head here holds no api.txt, so where git answers the deletion is held; a bounded read that expired (rc 124, empty
+    stdout) or failed is not "the path is gone", and reading it so would let a publish go without the change."""
+    from gr2.python_cli import gitops, griplink
+
+    root = full["root"]
+    checkout = _checkout(root, "api")
+    (checkout / "api.txt").unlink()
+    r = gr2(root, monkeypatch, "commit", "-a", "-m", "carry a deletion")
+    assert r.exit_code == 0, _out(r)
+    assert git(root, "rev-parse", "-q", "--verify", CHAIN), "control: the chain exists after commit -a"
+    gone = git(checkout, "-c", "user.email=f@example.com", "-c", "user.name=F", "commit-tree", EMPTY_TREE, "-m", "no api.txt")
+    assert git(checkout, "ls-tree", gone, "--", "api.txt") == "", "control: the head holds no api.txt"
+    assert griplink.carried(root, "api", checkout, gone) is False, "control: git answers and the path is absent"
+
+    real = gitops.git
+
+    def no_answer(cwd, *args, **kw):
+        if args[:2] == ("--literal-pathspecs", "ls-tree") and gone in args:
+            return subprocess.CompletedProcess(args, 124, "", "")
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(gitops, "git", no_answer)
+    assert griplink.carried(root, "api", checkout, gone) is True
 
 
 def test_edits_only_with_no_chain_keep_the_commit_in_the_checkout_text(full, monkeypatch):

@@ -93,7 +93,7 @@ def test_recipe_1_runs_as_written_and_commits_in_each_member(tmp_path: Path, mod
 
 def test_member_rows_of_the_verb_map_name_git_not_gr2():
     rows = member_rows(INTRO.read_text(encoding="utf-8"))
-    assert len(rows) == 2, rows
+    assert len(rows) == 3, rows
     for row in rows:
         assert not MEMBER_VERB.search(row), row
         assert "`git " in row, row

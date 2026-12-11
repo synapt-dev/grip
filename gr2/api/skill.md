@@ -16,6 +16,7 @@ Everything an operator needs for the jobs below is on this page, and the referen
 | Job | Command (run where) |
 |---|---|
 | move a member to its remote's main | `git fetch -q origin && git switch -C main origin/main` (member checkout) |
+| start a branch for a change | `git switch -c <name>` (member checkout) |
 | stage and commit in one member | `git add <paths>`, `git commit -m "<msg>"` (member checkout; inside a member you use git) |
 | record the whole workspace | `gr2 store commit -m "<msg>"` (workspace root) |
 | confirm the record carries every pin | `gr2 store check` (workspace root) |
@@ -139,7 +140,7 @@ What these recipes do not need: `--help` on any of the verbs above, `git log` or
 The order matters, because each step refuses until the one before it is done:
 
 1. `gr2 store init` once per workspace.
-2. Commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused.
+2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused.
 3. `git push` each member's branch, inside that member.
 4. `gr2 review publish` the review to each member remote.
 5. Each reviewer runs `gr2 review receive` in their own workspace, then `gr2 review stamp`. The author cannot approve their own review.

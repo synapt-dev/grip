@@ -132,6 +132,21 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   `not_initialized`, `review stamp` as `not_received`); a caller that reads "nothing pinned" as an empty state
   (`pr create --repo-path`, `store commit`) goes on as before. A workspace with a spec that is not a full-mode root
   still refuses `not_bound` and writes nothing.
+- **`gr2`: the review verbs work at a full-mode root.** `review open`, `list`, `show` and `publish` read the root's
+  pinned reviews from its own `.git`, as `review pin` already did, instead of refusing with "does not read a full-mode
+  root yet" (this replaces the refusal described in the entry above for those four verbs; `receive`, `verify` and
+  `review stamp` are unchanged). `open` keeps its lane allocation in the root's git dir, so it writes nothing into the
+  work tree. `review merge` there refuses at its start with the full-mode sentence (exit 3). At a full-mode root `pin`
+  takes each member's base from its remote-tracking branch (the `.gitmodules` `branch`, else `main`) instead of the
+  root's pin, so a change `gr2 promote` wrote into a member can be pinned; a member with no such ref refuses by name with
+  the fetch to run. A member whose change is still committed only at the root (not promoted) is refused by name: `pin`
+  says to run `gr2 promote <member>` first, and `publish` refuses a review with `member_carried` (exit 2) instead of
+  publishing the pinned heads without that change. When the member's remote has moved past its remote-tracking branch,
+  `pin` still refuses `base_not_live_head` and now names the step: fetch the member, then promote it again onto the
+  moved tip, then pin again.
+  At a full-mode root `pin` reads each member's branch through the same reader promote and push use: `.` is the root's
+  own branch, and a branch line that starts with `-` or is not a valid branch name is refused by name, with no step
+  carrying that line printed.
 
 - **`gr2` review pin binds at a full-mode root.** At a root made by `store init --mode full`, `review pin` now binds its rows (exit 0) where it refused with "does not read a full-mode root yet": the root's own `.git` is the review store, so the bind adds one review ref and writes no `grip.toml`. The event outbox, its lock and the event cursors at such a root live under the root's git dir (`<git-dir>/grip-events/`), so no verb leaves a `.grip/` in its work tree; a native root keeps `.grip/events/`. A full-mode root that `workspace init` was also run at, and whose `.grip/events/` still holds files, refuses to read or write its events with `events_left_behind`, naming both dirs, rather than read the git dir's alone.
 - **`gr2`: a member path that leaves the root is refused when sets are read.** A hand-written `.gitmodules` or

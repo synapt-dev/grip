@@ -6,6 +6,7 @@ checkout. Nothing here binds anything; it only chooses rows, and the caller prin
 """
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import NamedTuple
 
@@ -28,6 +29,11 @@ class Choice(NamedTuple):
     refused: tuple[str, ...] = ()
     # names of the members whose base is the live remote head of their ref (the workspace records no pin for them)
     live: frozenset[str] = frozenset()
+    # names of the full root's members whose change is still carried on the root (their STOOK chain exists): a pin
+    # needs a member commit, so the caller names each with `gr2 promote <m>` as the step (spec 13.5 item 10(c))
+    carried: tuple[str, ...] = ()
+    # names of the full root's members whose base is their remote-tracking tip (spec 13.5 item 10(c)), not the pin
+    tracking: frozenset[str] = frozenset()
 
 
 def _text(value: object) -> str | None:
@@ -50,6 +56,8 @@ def _full_root_members(workspace_root: Path) -> tuple[list[Member], dict[str, st
 
     declaration = read(workspace_root, "HEAD")
     pins, missing = gitlinks(workspace_root, "HEAD", declaration, DeclaredSet("", tuple(sorted(declaration.members))))
+    # ref stays None here: the member's branch is read per member in changed_member_rows through griplink.member_branch,
+    # the one reader push uses too, so a line it refuses names that member instead of failing the whole read.
     members = [Member(name, declaration.members[name]["path"], _text(declaration.members[name].get("remote")), None,
                       pins[name]) for name in sorted(pins)]
     return members, {name: f"{name} (no gitlink at {declaration.members[name]['path']} in HEAD)" for name in missing}
@@ -68,7 +76,8 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
     from .workspace_guidance import is_full_mode_root
 
     unpinned: dict[str, str] = {}
-    if lane_downstream.load_members(workspace_root) is None and is_full_mode_root(workspace_root):
+    full = lane_downstream.load_members(workspace_root) is None and is_full_mode_root(workspace_root)
+    if full:
         members, unpinned = _full_root_members(workspace_root)
     else:
         members = workspace_members(workspace_root)
@@ -76,6 +85,8 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
     declared = {m.name for m in members} | set(unpinned)
     rows: list[dict] = []
     refused: list[str] = []
+    carried: list[str] = []
+    tracking: set[str] = set()
     branches: dict[str, str] = {}  # member -> branch, for the members whose base came from the live head
     skipped: list[str] = [f"{n} (not a member of this workspace)" for n in (only or []) if n not in declared] + [
         why for n, why in unpinned.items() if only is None or n in only]
@@ -92,6 +103,13 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
             skipped.append(f"{m.name} (no checkout at {checkout})")
             continue
         sha = head.stdout.strip()
+        if full and _carried(workspace_root, m.name, checkout, sha):
+            # Read from the member's STOOK chain on the root (13.1), never from "no member commit": the chain holds a
+            # change the checkout's head does not, and only `gr2 promote` turns it into a member commit a pin binds.
+            carried.append(m.name)
+            skipped.append(f"{m.name} (carries a change on the root, not yet a member commit; "
+                           f"`gr2 promote {shlex.quote(m.name)}`)")
+            continue
         ref = m.ref if m.ref and m.ref.startswith("refs/") else f"refs/heads/{m.ref or 'main'}"
         if m.pin is None:
             # No pin recorded (no `store init`): the base is the live remote head of the member's ref, the one base
@@ -117,6 +135,51 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
             branches[m.name] = branch.stdout.strip()
             rows.append(_row(m, ref, sha, live, checkout))
             continue
+        if full:
+            # Spec 13.5 item 10(c): at a full root the base is the member's remote-tracking tip on its
+            # branch, read with no network, never the root's pin; promote lands on that tip and moves the pin, so the
+            # commits between them are what push will send. The branch comes from griplink.member_branch, the reader
+            # promote and push use (13.8 q3): "." is the root's own branch, and a line starting with "-" or one git
+            # rejects as a branch name refuses by member, so it never reaches a step printed below.
+            from . import griplink
+
+            try:
+                branch = griplink.member_branch(workspace_root, m.name, done="pinned")
+            except griplink.GriplinkRefusal as exc:
+                refused.append(f"{m.name} ({str(exc).removeprefix(f'{m.name}: ')})")
+                continue
+            ref = f"refs/heads/{branch}"
+            track = f"refs/remotes/origin/{branch}"
+            # The exact ref only: rev-parse resolves a name by git's dwim rules, so with the tracking ref absent a tag or
+            # branch spelled refs/remotes/origin/<b> (refs/tags/refs/remotes/...) would answer for it. show-ref
+            # --verify takes the full name and nothing else.
+            exact = gitops.git(checkout, "show-ref", "--verify", "--hash", track)
+            tip = (gitops.git(checkout, "rev-parse", "-q", "--verify", f"{exact.stdout.strip()}^{{commit}}")
+                   if exact.returncode == 0 and exact.stdout.strip() else exact)
+            if exact.returncode != 0 or tip.returncode != 0:
+                refused.append(f"{m.name} (no remote-tracking ref {track} in its checkout; git -C {shlex.quote(str(checkout))} "
+                               f"fetch origin {shlex.quote(branch)}, then pin again)")
+                continue
+            base = tip.stdout.strip()
+            if sha == base:
+                skipped.append(f"{m.name} (checkout is at its remote-tracking tip {track})")
+                continue
+            ancestry = gitops.ancestry_proc(checkout, base, sha, via_cwd=True)
+            if ancestry.returncode == 1:
+                # Neither behind nor "not ahead": the remote moved after promote; the step is the one push prints for
+                # the same state.
+                skipped.append(f"{m.name} (its remote-tracking tip {track} is not an ancestor of its checkout: if the "
+                               f"member remote moved after a promote, gr2 promote {shlex.quote(m.name)} again onto the "
+                               "moved tip, then pin)")
+                continue
+            if ancestry.returncode != 0:
+                detail = (ancestry.stderr or ancestry.stdout or "").strip().splitlines()
+                refused.append(f"{m.name} (ancestry could not be read): {track} {base[:12]}, checkout {sha[:12]}"
+                               + (f", git said: {detail[0]}" if detail else ""))
+                continue
+            tracking.add(m.name)
+            rows.append(_row(m, ref, sha, base, checkout))
+            continue
         if sha == m.pin:
             skipped.append(f"{m.name} (checkout is at the workspace's pin)")
             continue
@@ -134,7 +197,15 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
         # One review is one change set; with no pin to say which commits belong to it, the branch is the only claim.
         refused.append("members on different branches and no workspace pin: "
                        + ", ".join(f"{n} on {b}" for n, b in branches.items()))
-    return Choice(rows, skipped, tuple(refused), frozenset(branches))
+    return Choice(rows, skipped, tuple(refused), frozenset(branches), tuple(carried), frozenset(tracking))
+
+
+def _carried(workspace_root: Path, name: str, checkout: Path, head: str) -> bool:
+    """True when the full root carries a change for member ``name`` that its checkout's ``head`` does not hold
+    (griplink.carried: the STOOK chain of spec 13.1, read path by path)."""
+    from . import griplink
+
+    return griplink.carried(workspace_root, name, checkout, head)
 
 
 def _row(m: Member, ref: str, head: str, base: str, checkout: Path) -> dict:

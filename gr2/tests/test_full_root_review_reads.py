@@ -1,13 +1,12 @@
-"""`review list` and `review show` at a full-mode root refuse with the full-mode sentence after `workspace init` too.
-
-A full-mode root keeps its pins in its own .git, and these two verbs do not read it yet; before `workspace init` they
-say so. `workspace init` writes `.grip/workspace_spec.toml`, and the read then fell through to "No review is pinned",
-which is false while a pin's ref is there. A spec workspace that is not a full root keeps that refusal and writes
+"""`review list` and `review show` at a full-mode root read its binds from the root's own .git (spec 13.5 item 8),
+before `workspace init` and after it, and leave nothing in the work tree. The other bind readers (receive, stamp) still
+refuse there until their own builds. A spec workspace that is not a full root keeps its not_bound refusal and writes
 nothing. Each row names what must make it go red:
-  * the full-root check before the spec workspace's refusal is dropped -> the after-init row
-  * the spec workspace's refusal is dropped (a read sets up a store)   -> the spec-workspace row
-  * the refusal is a GripInitError, not a ReviewStoreAbsent            -> the callers row
-  * the CLI maps it to not_bound, not the full-mode sentence           -> the receive row and the after-init row
+  * review list/show stop passing full_root_reads (the full-mode sentence returns) -> the before-init and after-init rows
+  * the full-root branch reads only before workspace init                          -> the after-init row
+  * the spec workspace's refusal is dropped (a read sets up a store)               -> the spec-workspace row
+  * the refusal is a GripInitError, not a ReviewStoreAbsent                        -> the callers row
+  * receive starts reading a full root before its build                            -> the receive row
 """
 from __future__ import annotations
 
@@ -73,27 +72,28 @@ def _reads(rid: str) -> list[tuple[str, ...]]:
     return [("review", "list"), ("review", "show"), ("review", "show", rid)]
 
 
-def test_full_root_reads_before_workspace_init_refuse_with_the_full_mode_sentence(pinned, monkeypatch):
+def _assert_reads(root: Path, rid: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    for argv in _reads(rid):
+        rc, out = _run(root, monkeypatch, *argv)
+        assert rc == 0, (argv, out)
+        assert f"gr:{rid}" in out, (argv, out)
+        assert "does not read a full-mode root yet" not in out and "not_bound" not in out, (argv, out)
+
+
+def test_full_root_reads_before_workspace_init_read_the_bind(pinned, monkeypatch):
     root, rid = pinned
     assert not (root / ".grip").exists()
-    for argv in _reads(rid):
-        rc, out = _run(root, monkeypatch, *argv)
-        assert rc == 2, (argv, out)
-        assert "not_initialized" in out and _sentence(root) in out, (argv, out)
-        assert "not_bound" not in out and "No review is pinned" not in out, (argv, out)
+    _assert_reads(root, rid, monkeypatch)
+    assert not (root / ".grip").exists()
+    assert _git("-C", str(root), "status", "--porcelain", "--ignored", "-uall", "--ignore-submodules=all") == ""
 
 
-def test_full_root_reads_after_workspace_init_refuse_as_before_never_not_bound(pinned, monkeypatch):
+def test_full_root_reads_after_workspace_init_read_the_bind_never_not_bound(pinned, monkeypatch):
     root, rid = pinned
-    before = {argv: _run(root, monkeypatch, *argv) for argv in _reads(rid)}
     rc, out = _run(root, monkeypatch, "workspace", "init")
     assert rc == 0, out
-    assert (root / ".grip" / "workspace_spec.toml").is_file()  # control: the spec that turned the refusal false
-    for argv in _reads(rid):
-        rc, out = _run(root, monkeypatch, *argv)
-        assert rc == before[argv][0] == 2, (argv, out)
-        assert "not_initialized" in out and _sentence(root) in out, (argv, out)
-        assert "not_bound" not in out and "No review is pinned" not in out, (argv, out)
+    assert (root / ".grip" / "workspace_spec.toml").is_file()  # control: the spec that once made the read say not_bound
+    _assert_reads(root, rid, monkeypatch)
     assert _reviews(root) == [f"refs/dev.synapt.grip/__reviews__/v1/{rid}"]
 
 

@@ -774,6 +774,17 @@ def _refuse(message: str) -> NoReturn:
 
 # Set while a json_refusing command runs with --json: _refuse and _review_call then leave the printing to it.
 _JSON_REFUSALS: contextvars.ContextVar[bool] = contextvars.ContextVar("_JSON_REFUSALS", default=False)
+# A full root's inferred pin rows based on a member's remote-tracking tip, by base: {base: row}. A bind that refuses
+# one of these bases as base_not_live_head names the member's step (spec 13.5 item 10(c)).
+_TRACKING_BASES: contextvars.ContextVar[dict] = contextvars.ContextVar("_TRACKING_BASES", default={})
+
+
+def _stale_tracking_step(source: str, branch: str, member: str) -> str:
+    """The step a full-root pin prints when the member remote moved past the tracking tip it pinned from: every value
+    from the member's checkout or .gitmodules is quoted, so pasting the step through sh runs only the fetch."""
+    return (f"next: the member remote moved past {member}'s remote-tracking tip; git -C {shlex.quote(source)} fetch "
+            f"origin {shlex.quote(branch)}, then gr2 promote {shlex.quote(member)} again onto the moved tip, then pin "
+            "again")
 
 
 def _refusal_from_message(message: str) -> tuple[str, str]:
@@ -5531,6 +5542,10 @@ def _review_refusal(exc: BaseException) -> tuple[str, str, list[str]]:
             extra = [next_steps.at_base_tip_unfetchable()]
         elif exc.refusal == "pushed_branch_ambiguous":  # observed is the branches that hold the head
             extra = next_steps._pushed_branch_ambiguous(str(exc.observed))
+        elif exc.refusal == "base_not_live_head" and exc.expected in _TRACKING_BASES.get():
+            row = _TRACKING_BASES.get()[exc.expected]  # expected is the base, observed the remote's live tip
+            branch = str(row["ref"]).removeprefix("refs/heads/")
+            extra = [_stale_tracking_step(str(row["source"]), branch, str(row["key"]))]
         if exc.refusal == "unresolved_merge":  # a member and its unmerged paths, not two values that disagreed
             return exc.refusal, f"{exc.expected}: {exc.observed}", extra
         return exc.refusal, f"expected {exc.expected!r}, observed {exc.observed!r}", extra
@@ -5801,12 +5816,21 @@ def review_bind(
                     "in a full root's .gitmodules at HEAD); give the row with --repo/--remote/--base/--head or --rows-json"
                 )
             why = "; ".join(choice.skipped)
+            if choice.carried:
+                steps = " and ".join(f"`gr2 promote {shlex.quote(m)}`" for m in choice.carried)
+                others = [s for s in choice.skipped if s.split(" ", 1)[0] not in choice.carried]
+                raise typer.BadParameter(
+                    f"nothing to pin: {', '.join(choice.carried)} carries a change on the root that is not yet a member "
+                    f"commit, and a pin binds member commits. Run {steps}, then pin again"
+                    + (f" (also not pinned: {'; '.join(others)})" if others else "")
+                )
             raise typer.BadParameter(
                 f"nothing to pin: no member's checkout is ahead of the workspace's pin ({why}). Commit in a member's checkout "
                 "first, or give the row with --repo/--remote/--base/--head or --rows-json"
             )
         for row in choice.rows:
-            ahead = (f"the live head of {row['ref']}" if row['key'] in choice.live else "the workspace's pin")
+            ahead = (f"the live head of {row['ref']}" if row['key'] in choice.live else
+                     f"its remote-tracking tip origin/{row['ref'].removeprefix('refs/heads/')}" if row['key'] in choice.tracking else "the workspace's pin")
             typer.echo(f"gr2: pin {row['key']} {row['base'][:12]}..{row['head'][:12]} (its checkout is ahead of {ahead})", err=True)
         if choice.skipped:
             typer.echo(f"gr2: not pinned: {'; '.join(choice.skipped)}", err=True)
@@ -5857,6 +5881,8 @@ def review_bind(
                 "objects to test them together at the pinned heads, and a review over several members merges only on "
                 "that record. No review id was minted; add the source or range to each row and pin again"
             )
+    _TRACKING_BASES.set({row["base"]: row for row in rows if row["key"] in choice.tracking}
+                        if nothing_given and choice.tracking else {})
     commit = _pin_rows(workspace_root, rows, ratified)
     typer.echo(f"gr:{commit}")
 
@@ -6297,7 +6323,7 @@ def _publish_refused(ws: Path, commit: str, ref: str | None, exc: BaseException,
     review_id = commit if commit.startswith("gr:") else f"gr:{commit}"
     nxt = check = None
     if isinstance(exc, grip.GripReviewRefused):
-        shown = grip.show_review_commit(ws, review_id[3:], visibility=True)["members"]
+        shown = grip.show_review_commit(ws, review_id[3:], visibility=True, full_root_reads=True)["members"]
         hit = [m for m in shown if m["key"] == exc.expected]
         try:
             roots = commit_ops.entered_member_roots(ws)
@@ -6419,12 +6445,14 @@ def review_show(
     a clone lacking either commit refuses as member_objects_missing rather than read the pinned text."""
     if commit is None:
         commit = _the_one_review_bind(workspace_root.resolve(), "show")
-    project = _review_call(grip.project_review_id, workspace_root.resolve(), _strip_gr_prefix(commit))
+    project = _review_call(grip.project_review_id, workspace_root.resolve(), _strip_gr_prefix(commit),
+                           full_root_reads=True)
     if project is not None:
         _show_project_review(workspace_root.resolve(), project, json_output=json_output, member=member,
                              with_diff=diff or stat)
         return
-    result = _review_call(grip.show_review_commit, workspace_root.resolve(), _strip_gr_prefix(commit), visibility=True)
+    result = _review_call(grip.show_review_commit, workspace_root.resolve(), _strip_gr_prefix(commit), visibility=True,
+                          full_root_reads=True)
     for m in result["members"]:  # the declared visibility; a record bound before the field reads undeclared
         m["visibility"] = m.get("visibility") or "undeclared"
     result["publish_visibility"] = _bare_publish_visibility(workspace_root.resolve(), str(result["id"]))
@@ -6754,6 +6782,14 @@ def review_merge(
     after the run.
     """
     ws = workspace_root.resolve()
+    from .workspace_guidance import full_mode_not_yet_sentence, is_full_mode_root
+    if is_full_mode_root(ws):
+        # merge at a griplink root waits on its own build (spec 13.5 item 10); the review reads there now work, so say
+        # why here rather than let the default search report the bind as merely unreadable. Nothing is pushed: exit 3.
+        typer.echo(json.dumps({"id": review_id if review_id is None or review_id.startswith("gr:") else f"gr:{review_id}",
+                               "into": into, "feature": feature, "exit": merge_gate.EXIT_REFUSED, "members": [],
+                               "refused": full_mode_not_yet_sentence(ws)}))
+        raise typer.Exit(merge_gate.EXIT_REFUSED)
     try:
         review_id, into, feature = _resolve_merge_defaults(ws, review_id, into, feature)
     except (defaults.Unresolved, grip.GripInitError, grip.GripCorruptError) as exc:

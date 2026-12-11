@@ -7,6 +7,7 @@ unreadable, never clean. Each row has a mutant that turns it red, named in the r
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 from gr2.python_cli import griplink
 
@@ -75,7 +76,7 @@ def test_r7_a_git_call_that_times_out_names_the_member_unreadable_never_clean(wo
     real = griplink.gitops.run
 
     def timing_out(cwd, *args, **kw):
-        if args and args[0] == "diff-index":
+        if args and args[0] == "diff-index" and "api.griplink" in Path(cwd).parts:
             return subprocess.CompletedProcess(["git", *args], 124, stdout=b"", stderr=b"git timed out")
         return real(cwd, *args, **kw)
 

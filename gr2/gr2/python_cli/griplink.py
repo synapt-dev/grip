@@ -460,6 +460,29 @@ def unstaged(root: Path) -> dict[str, list[str]]:
     return out
 
 
+def staged(root: Path) -> tuple[list[str], dict[str, str], list[str]]:
+    """What `gr2 commit` would take that `unstaged` does not name, checked on EVERY checked-out member (a member that
+    also has an unstaged change still gets its staged check). Returns (members with a staged change no GripCommit
+    holds yet, {member: first 12 of the pin its checkout lacks}, members git could not be read for). A member with no
+    checkout is skipped; one whose checkout lacks its pin is named and not diffed (a diff against a pin it lacks is
+    git's raw error); one whose git call fails or times out (rc 124) is named unreadable, never clean."""
+    held, pinless, unreadable = [], {}, []
+    for m, s in _links(root, _git(root, "write-tree")).items():
+        mrepo = member_dir(root, m)
+        if not (mrepo / ".git").exists():
+            continue
+        pin = _ls_tree(root, s)[PIN][2]
+        if not _has(mrepo, pin + "^{commit}"):
+            pinless[m] = pin[:12]
+            continue
+        try:
+            if _staged_pending(root, m, s):
+                held.append(m)
+        except gitops.GitError:
+            unreadable.append(m)
+    return sorted(held), pinless, sorted(unreadable)
+
+
 def _pins_held(root: Path, done: str, verb: str) -> None:
     """Refuses, rc 3, the first checked-out member whose checkout does not hold its recorded pin (a diff against a pin
     it lacks is git's raw error). A member with no checkout is skipped."""
@@ -513,23 +536,32 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
 def status(root: Path) -> dict:
     """What a commit would cut, and what it would not take. {"moved": entries whose name now resolves to another sha
     than the shadow holds ("api", or "api/r1" for a record), "unstaged": {member: tracked paths not staged},
-    "branch": the root branch, "upstream": its upstream ("origin/main"), or "none" when it has none}."""
+    "staged": [members with a staged change no GripCommit holds], "pinless": {member: pin it lacks, 12 chars},
+    "unreadable": [members git could not be read for], "branch": the root branch, "upstream": its upstream
+    ("origin/main"), or "none" when it has none}."""
     now = {p: _follow(root, v) for p, v in _stook_fields(root).items()}
     then = _fields(root, _tree_of(root, "HEAD"))
     moved = sorted(_show(p) for p in set(now) | set(then) if now.get(p) != then.get(p))
     branch = _try(root, "symbolic-ref", "--short", "-q", "HEAD") or "a detached HEAD"
     up = _try(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     upstream = up if up else "none"
-    return {"moved": moved, "unstaged": unstaged(root), "branch": branch, "upstream": upstream}
+    held, pinless, unreadable = staged(root)
+    return {"moved": moved, "unstaged": unstaged(root), "staged": held, "pinless": pinless,
+            "unreadable": unreadable, "branch": branch, "upstream": upstream}
 
 
 def status_lines(found: dict) -> list[str]:
     """status as a reader sees it: "on <branch>, upstream <name or none>; nothing to commit" or "...; changes to
-    commit: <entries>", then each member's unstaged tracked changes, as git status names them."""
+    commit: <entries>", then each member's unstaged tracked changes, as git status names them, then each member whose
+    staged change `gr2 commit` would take (no paths; a member with both kinds gets both lines), then each member whose
+    checkout lacks its pin, then each member git could not be read for."""
     lines = [f"status: on {found['branch']}, upstream {found['upstream']}; " + (
         "changes to commit: " + ", ".join(found["moved"]) if found["moved"] else "nothing to commit")]
     lines += [f'{m}: changes not staged for commit: {" ".join(ps)} (use "git add" inside {m}, or "gr2 commit -a")'
               for m, ps in found["unstaged"].items()]
+    lines += [f'{m}: changes staged for gr2 commit (use "gr2 commit")' for m in found.get("staged", [])]
+    lines += [f"{m}: its checkout does not hold its recorded pin {pin}" for m, pin in found.get("pinless", {}).items()]
+    lines += [f"{m}: git could not be read for its staged change (unreadable, not clean)" for m in found.get("unreadable", [])]
     return lines
 
 
@@ -961,6 +993,20 @@ def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_me
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
+def _staged_pending(root: Path, m: str, s: str) -> bool:
+    """True when member m has a staged change (against its pin) that is neither its STOOK's tip nor what the shadow
+    applied, so `gr2 commit` would take it. s is m's link in the workspace tree."""
+    overlay, deleted = _staged_change(root, m, _ls_tree(root, s)[PIN][2])
+    if not overlay and not deleted:
+        return False
+    have = _field_tree(root, overlay, deleted)
+    tips = [_cur(root, member_ref(m))]
+    e = _ls_tree(root, _links(root, _git(root, "rev-parse", "HEAD^{tree}")).get(m))
+    if HEADF in e:
+        tips.append(_git(root, "cat-file", "blob", e[HEADF][2]))
+    return not any(t and not t.startswith(REFP) and _try(root, "rev-parse", f"{t}:{GC_TREE}") == have for t in tips)
+
+
 def uncommitted(root: Path) -> list[str]:
     """Members whose work is not in a commit yet: unstaged tracked changes, or a staged change that is neither its
     STOOK's tip nor what the shadow applied."""
@@ -968,15 +1014,7 @@ def uncommitted(root: Path) -> list[str]:
     for m, s in _links(root, _git(root, "write-tree")).items():
         if m in out or not (member_dir(root, m) / ".git").exists():
             continue
-        overlay, deleted = _staged_change(root, m, _ls_tree(root, s)[PIN][2])
-        if not overlay and not deleted:
-            continue
-        have = _field_tree(root, overlay, deleted)
-        tips = [_cur(root, member_ref(m))]
-        e = _ls_tree(root, _links(root, _git(root, "rev-parse", "HEAD^{tree}")).get(m))
-        if HEADF in e:
-            tips.append(_git(root, "cat-file", "blob", e[HEADF][2]))
-        if not any(t and not t.startswith(REFP) and _try(root, "rev-parse", f"{t}:{GC_TREE}") == have for t in tips):
+        if _staged_pending(root, m, s):
             out.append(m)
     return out
 

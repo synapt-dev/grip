@@ -93,7 +93,7 @@ def test_the_printed_step_takes_the_entry_out_and_commit_runs_again(world, name,
     step = str(exc.value).split("next: take the entry out of the root with git (", 1)[1].split(", then git commit)")[0]
     subprocess.run(["sh", "-c", step], cwd=ws, check=True, capture_output=True)
     git(ws, "commit", "-q", "-m", "take the hand-made entry out")
-    assert sorted(griplink.status(ws)) == ["branch", "moved", "unstaged", "upstream"]
+    assert sorted(griplink.status(ws)) == ["branch", "moved", "pinless", "staged", "unreadable", "unstaged", "upstream"]
     _edits(ws)
     griplink.commit(ws, "change", stage_all=True)
     assert git(ws, "rev-parse", "HEAD") != git(ws, "rev-parse", "HEAD~1")

@@ -10,6 +10,7 @@ raised, so the --json path carries it too. Fake adapter, no host, as test_pr_rev
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -63,22 +64,53 @@ def unreviewed(tmp_path, monkeypatch):
                 bare={k: tmp_path / (k + ".git") for k in KEYS})
 
 
-@pytest.mark.parametrize("verb", VERBS)
-def test_no_pinned_review_names_the_verb_and_the_pin_route(unreviewed, monkeypatch, verb):
-    result = gr2(unreviewed["author"], monkeypatch, "pr", verb)
+READ_VERBS = ("status", "checks", "view")
+
+
+def _refusal(unreviewed, monkeypatch, verb, *extra):
+    result = gr2(unreviewed["author"], monkeypatch, "pr", verb, *extra)
     out = result.output + str(result.exception or "")
     assert result.exit_code != 0, out
-    assert f"no pinned review to {verb}" in out, out
-    assert "no pinned review to show" not in out, out
-    assert "review pin" in out and "rerun" in out, out
+    # The refusal renders in a rich panel that wraps lines, draws a border and, where the terminal allows it
+    # (CI does), colours words; compare on the words alone.
+    out = re.sub("\x1b\\[[0-9;]*m", "", out)
+    return " ".join(re.sub("[\u2502\u256d\u256e\u256f\u2570\u2500]", " ", out).split())
 
 
 @pytest.mark.parametrize("verb", VERBS)
-def test_no_pinned_review_json_carries_the_same_remedy(unreviewed, monkeypatch, verb):
-    result = gr2(unreviewed["author"], monkeypatch, "pr", verb, "--json")
-    out = result.output + str(result.exception or "")
-    assert result.exit_code != 0, out
-    assert f"no pinned review to {verb}" in out and "review pin" in out and "rerun" in out, out
+@pytest.mark.parametrize("extra", [(), ("--json",)], ids=["text", "json"])
+def test_no_pinned_review_names_the_verb_and_the_route_for_it(unreviewed, monkeypatch, verb, extra):
+    out = _refusal(unreviewed, monkeypatch, verb, *extra)
+    assert f"no pinned review to {verb}" in out and "no pinned review to show" not in out, out
+    assert "review pin" in out, out
+    # Only merge adopts a PR opened outside gr2, so only merge is told to pin and rerun.
+    assert ("rerun" in out) == (verb == "merge"), out
+    assert ("gr2 pr view --pr <N> --repo <OWNER/REPO>" in out) == (verb in READ_VERBS), out
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_a_printed_rerun_works_when_followed(unreviewed, monkeypatch, verb):
+    """Follow whatever rerun the refusal prints, through the real verb, after the pin it asks for: the rerun must
+    not end in "no PR group" and must not open a PR. A verb that prints no rerun has nothing to follow here."""
+    out = _refusal(unreviewed, monkeypatch, verb)
+    printed = [v for v in VERBS if f"rerun `gr2 pr {v}`" in out]
+    if not printed:
+        return
+    author = unreviewed["author"]
+    for k in KEYS:  # the PR's branch is on the host, as when it was opened with gh
+        git(author / k, "push", unreviewed["bare"][k], "feat/two-member")
+    assert gr2(author, monkeypatch, "review", "pin").exit_code == 0
+    repos = {k: f"o/{k}" for k in KEYS}
+    numbers = {repos[k]: 40 + i for i, k in enumerate(KEYS)}
+    heads = {repos[k]: unreviewed["heads"][k] for k in KEYS}
+    unreviewed["adapter"].pr_for_head = (
+        lambda repo, sha: [{"number": numbers[repo], "state": "open", "head": sha}] if heads.get(repo) == sha else [])
+    monkeypatch.setattr(pr_ops, "merge_pr_group",
+                        lambda **kw: {"pr_group_id": kw["pr_group_id"], "completed": []})
+    rerun = gr2(author, monkeypatch, "pr", *printed)
+    rerun_out = rerun.output + str(rerun.exception or "")
+    assert "no PR group" not in rerun_out, rerun_out
+    assert unreviewed["adapter"].created == [], rerun_out
 
 
 def test_the_printed_route_ends_in_an_adopted_merge(unreviewed, monkeypatch):

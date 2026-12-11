@@ -4942,16 +4942,22 @@ def _the_one_review_bind(workspace_root: Path, verb: str = "open", pr_verb: bool
     """Select the workspace's sole pinned review, announced on stderr. Refuse zero or
     several binds and name the invoking reader in the remedy.
 
-    A `pr` verb (pr_verb=True) also names the route for a PR opened outside gr2 (with gh, or from a bare
-    branch): `pr merge` adopts such a PR once a review of its commits is pinned.
-    The remedy is part of the refusal's message, so the text and --json paths both carry it."""
+    A `pr` verb (pr_verb=True) also names the route that works from there for that verb. Only `pr merge`
+    adopts a PR opened outside gr2 (with gh, or from a bare branch) once a review of its commits is pinned, so
+    only merge is told to pin and rerun. `pr status`, `pr checks` and `pr view` need a PR group even after a pin,
+    so they name the one read that needs none, `pr view --pr <N> --repo <OWNER/REPO>`. `pr create` opens new
+    PRs, so it gets the pin line alone. The remedy is part of the refusal's message, so the text and --json
+    paths both carry it."""
     binds = _review_call(grip.list_review_binds, workspace_root)
     if not binds:
         message = f"this workspace has no pinned review to {verb}; make one with `review pin` first, or name the target"
-        if pr_verb:
+        if pr_verb and verb == "merge":
             message += (f". For a PR opened outside gr2 (with gh, or from a bare branch): fetch its commits into each "
                         f"member, pin a review of them with `gr2 review pin`, then rerun `gr2 pr {shlex.quote(verb)}`; "
                         f"`pr merge` adopts the one open PR whose head is the reviewed commit")
+        elif pr_verb and verb in ("status", "checks", "view"):
+            message += (". To read one PR that has no gr2 PR group (opened with gh, or from a bare branch): "
+                        "`gr2 pr view --pr <N> --repo <OWNER/REPO>`")
         raise _ReviewSelectRefused(message, "no_pinned_review")
     if len(binds) > 1:
         listing = "; ".join(f"gr:{c} ({when})" for c, when in binds)

@@ -1152,21 +1152,20 @@ def _merge_verification_targets(
             # placeholder), so this message and what `gr2 sync run` plans
             # cannot disagree. A missing path reads "neither" from the
             # helper, the same word as a conflict, so exists() decides.
-            # Each printed command sits alone on its line, the root quoted,
-            # so the line can be copied and run as it stands.
-            root_arg = shlex.quote(str(workspace_root))
+            # Each printed command sits alone on its line, the root quoted
+            # inline, so the line can be copied and run as it stands.
             if not repo_root.exists() or state == "empty_placeholder":
                 raise SystemExit(
                     f"local merge-verification DAG is unavailable: {repo_root}\n"
                     f"member {repo_name!r} is not made on this desk; "
                     f"a workspace sync makes it, and plans every member of the workspace:\n"
-                    f"  see the plan first: gr2 sync status {root_arg}\n"
-                    f"  then run: gr2 sync run {root_arg}"
+                    f"  see the plan first: gr2 sync status {shlex.quote(str(workspace_root))}\n"
+                    f"  then run: gr2 sync run {shlex.quote(str(workspace_root))}"
                 )
             raise SystemExit(
                 f"local merge-verification DAG is unavailable: {repo_root}\n"
                 f"the path holds something that is not a repository; sync will not clone over it:\n"
-                f"  see it: gr2 sync status {root_arg}"
+                f"  see it: gr2 sync status {shlex.quote(str(workspace_root))}"
             )
         targets[host_repo] = MergeVerificationTarget(repo_root=repo_root, remote=remote)
     return targets

@@ -2023,7 +2023,10 @@ def footprint_cmd(
 
 @app.command("status")
 def status_cmd() -> None:
-    """Show branch, upstream, and working-tree status for this workspace."""
+    """Show branch, upstream, and working-tree status for this workspace.
+
+    In a workspace root, checking a member's staged change writes a few unreferenced git objects to the root's own
+    git; `git gc` prunes them in time."""
     from . import root_verbs
 
     root = _root_for("status", "git status")

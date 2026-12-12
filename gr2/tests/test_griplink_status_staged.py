@@ -9,10 +9,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from gr2.python_cli import griplink
+from gr2.python_cli.griplink import GriplinkRefusal
 
 from tests.test_griplink_step1 import _stage, git, world  # noqa: F401  (api and web, pushed once)
-from tests.test_griplink_step3 import _pin_lost
+from tests.test_griplink_step3 import _desk, _peer, _pin_lost, _read, _state
 
 FIRST = "status: on main, upstream none; nothing to commit"
 STAGED = '{m}: changes staged for gr2 commit (use "gr2 commit")'
@@ -38,7 +41,7 @@ def test_r3_a_staged_only_member_prints_the_staged_line_with_no_paths(world):  #
     _stage(ws / "api", "src/f2.py", "api staged\n")
     got = _lines(ws)
     assert got == [FIRST, STAGED.format(m="api")]
-    assert "f2.py" not in got[1], "choice 2a: the staged line names no paths"
+    assert "f2.py" not in got[1], "the staged line names no paths"
 
 
 def test_r4_a_member_with_both_kinds_prints_both_lines(world):  # M2: skip members already unstaged -> red
@@ -85,3 +88,27 @@ def test_r7_a_git_call_that_times_out_names_the_member_unreadable_never_clean(wo
     assert found["unreadable"] == ["api"]
     assert any(x.startswith("api: git could not be read") for x in griplink.status_lines(found))
     assert STAGED.format(m="api") not in griplink.status_lines(found)
+
+
+def test_r8_a_member_with_no_checkout_is_not_named_staged_pinless_or_unreadable(world):  # M6: drop the no-checkout skip
+    d = _desk(world)  # a clone of the root, never checked out: no member has a checkout here
+    found = griplink.status(d)
+    assert (found["staged"], found["pinless"], found["unreadable"]) == ([], {}, [])
+    assert not any(x.startswith(("api:", "web:")) for x in griplink.status_lines(found))
+    griplink.checkout(d)  # the control: the same desk once api has a checkout and a staged change is named
+    _stage(griplink.member_dir(d, "api"), "src/f2.py", "api staged\n")
+    assert STAGED.format(m="api") in griplink.status_lines(griplink.status(d))
+
+
+def test_r9_a_staged_only_member_refuses_the_pull_and_changes_nothing(world):  # M7: uncommitted() skips _staged_pending
+    ws = world["ws"]
+    p = _peer(world)
+    (p / "web" / "src" / "f3.py").write_text("peer\n")
+    griplink.commit(p, "peer", stage_all=True)
+    griplink.push(p)
+    _stage(ws / "api", "src/f2.py", "api staged\n")  # staged, never written unstaged: only the staged check can see it
+    before = _state(ws)
+    with pytest.raises(GriplinkRefusal) as exc:
+        griplink.pull(ws)
+    assert exc.value.code == 3 and str(exc.value).startswith("your changes in api are not committed"), str(exc.value)
+    assert _state(ws) == before and _read(ws, "api", "src/f2.py") == "api staged\n"

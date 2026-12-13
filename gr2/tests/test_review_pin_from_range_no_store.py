@@ -1,0 +1,146 @@
+"""A `review pin --from-range` carries every byte it needs, so a root that cannot hold a workspace store still pins.
+
+WHY THIS EXISTS (measured on a dev build, 2026-12-12): from an empty scratch root, `review pin
+--from-range` refused rc 2 ("Run `gr2 store init .` first ... needs at least one member checkout") and `store init`
+refused rc 4 ("no sibling git repositories found to store"), so a reader with only a frozen range had no path to a
+review lane. A root whose spec declares a member that is absent refuses `store init` too (rc 4, the member named
+ABSENT), so a pin there could not run either. Both refusals ask the root to become a workspace, which a pin from a
+range never reads.
+
+The rows pin from each such root and open the pin to tree_match; the control pins from a root that already has a
+native store, which works today and must keep working byte for byte.
+"""
+from __future__ import annotations
+
+from tests.native_root_helper import native_root
+
+import subprocess
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from gr2.python_cli.app import app
+
+runner = CliRunner()
+
+
+def _git(cwd: Path, *a: str) -> str:
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def _range_world(tmp_path: Path) -> dict:
+    """A bare origin at BASE, a work clone whose head adds one file, and the range as format-patch wrote it."""
+    origin = tmp_path / "alpha.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "trunk", str(origin))
+    work = tmp_path / "work"
+    _git(tmp_path, "clone", "-q", str(origin), str(work))
+    _git(work, "config", "user.email", "a@e.invalid")
+    _git(work, "config", "user.name", "a")
+    (work / "f.txt").write_text("base\n")
+    _git(work, "add", ".")
+    _git(work, "commit", "-q", "-m", "base")
+    _git(work, "push", "-q", "origin", "HEAD:trunk")
+    base = _git(work, "rev-parse", "HEAD").strip()
+    (work / "g.txt").write_text("reviewed\n")
+    _git(work, "add", ".")
+    _git(work, "commit", "-q", "-m", "add g")
+    head = _git(work, "rev-parse", "HEAD").strip()
+    rng = tmp_path / "range.patch"
+    rng.write_text(_git(work, "format-patch", "--full-index", "--no-signature", "--stdout", f"{base}..{head}"))
+    return {"remote": str(origin), "base": base, "head": head, "range": rng}
+
+
+def _pin(root: Path, w: dict) -> str:
+    pinned = runner.invoke(app, ["review", "pin", str(root), "--repo", "alpha", "--remote", w["remote"],
+                                 "--base", w["base"], "--head", w["head"], "--ref", "refs/heads/trunk",
+                                 "--from-range", str(w["range"])])
+    assert pinned.exit_code == 0, pinned.output
+    rid = pinned.output.strip().splitlines()[-1]
+    assert rid.startswith("gr:"), pinned.output
+    return rid
+
+
+def _open(lane: Path, root: Path, rid: str, w: dict) -> None:
+    opened = runner.invoke(app, ["review", "open", str(root), rid, "--repo", "alpha",
+                                 "--lane-dir", str(lane), "--enter"])
+    assert opened.exit_code == 0, opened.output
+    assert f"bound_head: {w['head']}" in opened.output and "tree_match: True" in opened.output, opened.output
+
+
+def _pin_and_open(tmp_path: Path, root: Path, w: dict) -> str:
+    rid = _pin(root, w)
+    _open(tmp_path / "lane", root, rid, w)
+    return rid
+
+
+REVIEW_PREFIX = "refs/dev.synapt.grip/__reviews__/"
+
+
+def test_from_range_pins_from_an_empty_root(tmp_path: Path) -> None:
+    w = _range_world(tmp_path)
+    root = tmp_path / "empty"
+    root.mkdir()
+    assert list(root.iterdir()) == []  # the subject: nothing in the root, no member, no store
+    _pin_and_open(tmp_path, root, w)
+
+
+def test_from_range_pins_from_a_root_declaring_an_absent_member(tmp_path: Path) -> None:
+    w = _range_world(tmp_path)
+    root = tmp_path / "declared"
+    (root / ".grip").mkdir(parents=True)
+    (root / ".grip" / "workspace_spec.toml").write_text(
+        'workspace_name = "team"\n\n[[repos]]\nname = "gone"\npath = "gr2-playground-gone"\n'
+        'url = "git@github.com:synapt-dev/gone.git"\ndefault_branch = "main"\n'
+    )
+    assert not (root / "gr2-playground-gone").exists()  # the subject: the declared member is absent
+    _pin_and_open(tmp_path, root, w)
+
+
+def test_from_range_still_pins_from_a_native_root(tmp_path: Path) -> None:
+    # control: a root that already holds a native store pins and opens today; the change must not move it
+    w = _range_world(tmp_path)
+    root = tmp_path / "ws"
+    (root / ".grip").mkdir(parents=True)
+    native_root(root)
+    _pin_and_open(tmp_path, root, w)
+
+
+def test_the_review_only_store_holds_pins_and_nothing_else(tmp_path: Path) -> None:
+    # C1: <root>/.grip/review holds pins only; the root itself never becomes a repository
+    w = _range_world(tmp_path)
+    root = tmp_path / "empty"
+    root.mkdir()
+    _pin_and_open(tmp_path, root, w)
+    store = root / ".grip" / "review"
+    assert store.is_dir(), sorted(p.name for p in root.rglob("*"))
+    refs = _git(store, "for-each-ref", "--format=%(refname)").split()
+    assert refs, "the pin wrote no ref"
+    assert all(r.startswith(REVIEW_PREFIX) for r in refs), refs
+    assert not (root / ".git").exists()
+    assert sorted(p.name for p in (root / ".grip").iterdir()) == ["review"]
+
+
+def test_a_native_root_never_writes_the_review_only_store(tmp_path: Path) -> None:
+    # C2: a root that has its own store pins there, and .grip/review is never made
+    w = _range_world(tmp_path)
+    root = tmp_path / "ws"
+    (root / ".grip").mkdir(parents=True)
+    native_root(root)
+    _pin_and_open(tmp_path, root, w)
+    assert not (root / ".grip" / "review").exists()
+
+
+def test_a_pin_made_before_store_init_still_opens_after_it(tmp_path: Path) -> None:
+    # C3: an empty root pins, then gains a member and a store; the early pin opens, and a later pin lands in the
+    # root's own store (open looks there first, C2's lookup order)
+    w = _range_world(tmp_path)
+    root = tmp_path / "grows"
+    root.mkdir()
+    early = _pin(root, w)
+    _git(tmp_path, "clone", "-q", w["remote"], str(root / "alpha"))
+    inited = runner.invoke(app, ["store", "init", str(root)])
+    assert inited.exit_code == 0, inited.output
+    _open(tmp_path / "lane-early", root, early, w)
+    late = _pin(root, w)
+    _open(tmp_path / "lane-late", root, late, w)
+    assert REVIEW_PREFIX in _git(root, "for-each-ref", "--format=%(refname)", REVIEW_PREFIX), "the later pin is not in the root's store"

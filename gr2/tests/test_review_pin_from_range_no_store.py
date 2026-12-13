@@ -147,3 +147,27 @@ def test_a_pin_made_before_store_init_still_opens_after_it(tmp_path: Path) -> No
     late = _pin(root, w)
     _open(tmp_path / "lane-late", root, late, w)
     assert REVIEW_PREFIX in _git(root, "for-each-ref", "--format=%(refname)", REVIEW_PREFIX), "the later pin is not in the root's store"
+
+
+def test_adoption_never_overwrites_a_pin_the_root_already_holds_with_another_value(tmp_path: Path) -> None:
+    # C3's adopt choice is create-only: a review ref the root's own store already holds with a different value
+    # refuses, names both values, and leaves the root's ref as it was
+    w = _range_world(tmp_path)
+    root = tmp_path / "conflict"
+    root.mkdir()
+    early = _pin(root, w)
+    ref = _git(root / ".grip" / "review", "for-each-ref", "--format=%(refname)", REVIEW_PREFIX).split()[0]
+    _git(tmp_path, "clone", "-q", w["remote"], str(root / "alpha"))
+    inited = runner.invoke(app, ["store", "init", str(root)])
+    assert inited.exit_code == 0, inited.output
+    empty_tree = _git(root, "hash-object", "-t", "tree", "-w", "/dev/null").strip()
+    planted = subprocess.run(["git", "commit-tree", empty_tree, "-m", "planted"], cwd=root, capture_output=True,
+                             text=True, check=True, env={**__import__("os").environ, "GIT_AUTHOR_NAME": "p",
+                             "GIT_AUTHOR_EMAIL": "p@e.invalid", "GIT_COMMITTER_NAME": "p",
+                             "GIT_COMMITTER_EMAIL": "p@e.invalid"}).stdout.strip()
+    _git(root, "update-ref", ref, planted)
+    opened = runner.invoke(app, ["review", "open", str(root), early, "--repo", "alpha",
+                                 "--lane-dir", str(tmp_path / "lane"), "--enter"])
+    assert opened.exit_code != 0, opened.output
+    assert "nothing was adopted" in opened.output + str(opened.exception), opened.output
+    assert _git(root, "rev-parse", ref).strip() == planted

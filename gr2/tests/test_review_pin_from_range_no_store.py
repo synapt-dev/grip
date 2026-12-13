@@ -115,7 +115,9 @@ def test_the_review_only_store_holds_pins_and_nothing_else(tmp_path: Path) -> No
     store = root / ".grip" / "review"
     assert store.is_dir(), sorted(p.name for p in root.rglob("*"))
     assert sorted(p.name for p in root.iterdir()) == [".grip"]
-    assert sorted(p.name for p in (root / ".grip").iterdir()) == ["review"]
+    # the pin command's own audit outbox (.grip/events) is not the store; the store is .grip/review, read below
+    assert sorted(p.name for p in (root / ".grip").iterdir()) in (["review"], ["events", "review"])
+    assert not (root / ".grip" / "state").exists()
     refs = _git(store, "for-each-ref", "--format=%(refname)").split()
     assert refs, "the pin wrote no ref"
     assert all(r.startswith(REVIEW_PREFIX) for r in refs), refs

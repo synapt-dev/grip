@@ -110,14 +110,17 @@ def test_the_review_only_store_holds_pins_and_nothing_else(tmp_path: Path) -> No
     w = _range_world(tmp_path)
     root = tmp_path / "empty"
     root.mkdir()
-    _pin_and_open(tmp_path, root, w)
+    rid = _pin(root, w)
+    # what the PIN wrote, read before `review open --enter` adds its own lane records (.grip/state, .grip/events)
     store = root / ".grip" / "review"
     assert store.is_dir(), sorted(p.name for p in root.rglob("*"))
+    assert sorted(p.name for p in root.iterdir()) == [".grip"]
+    assert sorted(p.name for p in (root / ".grip").iterdir()) == ["review"]
     refs = _git(store, "for-each-ref", "--format=%(refname)").split()
     assert refs, "the pin wrote no ref"
     assert all(r.startswith(REVIEW_PREFIX) for r in refs), refs
-    assert not (root / ".git").exists()
-    assert sorted(p.name for p in (root / ".grip").iterdir()) == ["review"]
+    _open(tmp_path / "lane", root, rid, w)
+    assert not (root / ".git").exists() and not (root / "grip.toml").exists()
 
 
 def test_a_native_root_never_writes_the_review_only_store(tmp_path: Path) -> None:

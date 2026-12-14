@@ -1955,6 +1955,14 @@ def _make_review_only_store(workspace: Path) -> tuple[list[str], str]:
     """Set up `<root>/.grip/review` and return what this call made, in `_guarded_bind`'s shape, so a writer that
     then refuses takes it back and leaves the root as it found it: the store, and `.grip` itself when this call
     made that too."""
+    # Local import: grip_cli imports this module. A review-only store is a repository under the root, so a root
+    # inside another repository's worktree is refused here exactly as `store init` refuses it (before anything is made).
+    from .grip_cli import NativeStoreRefusal, _refuse_enclosing_repo
+
+    try:
+        _refuse_enclosing_repo(workspace)
+    except NativeStoreRefusal as exc:
+        raise StoreSetupRefused(f"{workspace} cannot hold a review-only store: {exc}") from exc
     grip_dir = _layout_grip_dir(workspace)
     made = [] if grip_dir.exists() else [grip_dir.relative_to(workspace).as_posix()]
     _set_up_review_only_store(workspace)
@@ -2084,7 +2092,7 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
                 "pins live in a native root's own .git. Run `gr2 store migrate` to convert it, then pin."
             )
         if not (legacy.exists() or (_layout_grip_dir(workspace) / "workspace_spec.toml").is_file()):
-            if create and range_only and not (workspace / ".git").exists():
+            if create and range_only and workspace.is_dir() and not (workspace / ".git").exists():
                 return _make_review_only_store(workspace)  # not a workspace: a pin needs none
             _validate_grip_repo(workspace)  # not a workspace at all: the existing refusal
             return None

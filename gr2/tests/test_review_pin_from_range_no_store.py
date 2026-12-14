@@ -224,3 +224,30 @@ def test_a_pin_made_before_a_full_mode_init_is_adopted_by_it(tmp_path: Path) -> 
     assert inited.exit_code == 0, inited.output
     _open(tmp_path / "lane-early", root, early, w)
     assert REVIEW_PREFIX in _git(root, "for-each-ref", "--format=%(refname)", REVIEW_PREFIX), "the early pin was not adopted"
+
+
+def _range_pin_args(root: Path, w: dict) -> list[str]:
+    return ["review", "pin", str(root), "--repo", "alpha", "--remote", w["remote"], "--base", w["base"],
+            "--head", w["head"], "--ref", "refs/heads/trunk", "--from-range", str(w["range"])]
+
+
+def test_a_range_pin_at_a_root_that_does_not_exist_makes_nothing(tmp_path: Path) -> None:
+    # a typo in the root argument refuses as it did before; it does not create the whole path and a store in it
+    w = _range_world(tmp_path)
+    typo = tmp_path / "typo" / "deeper"
+    refused = runner.invoke(app, _range_pin_args(typo, w))
+    assert refused.exit_code != 0, refused.output
+    assert not (tmp_path / "typo").exists(), sorted(p.name for p in tmp_path.iterdir())
+
+
+def test_a_range_pin_at_a_root_inside_another_repository_makes_no_store(tmp_path: Path) -> None:
+    # a review-only store is a repository under the root, so `store init`'s enclosing-repository refusal applies to it
+    w = _range_world(tmp_path)
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    _git(parent, "init", "-q")
+    root = parent / "child"
+    root.mkdir()
+    refused = runner.invoke(app, _range_pin_args(root, w))
+    assert refused.exit_code != 0 and "another repository" in refused.output + str(refused.exception), refused.output
+    assert not (root / ".grip" / "review").exists(), sorted(p.name for p in root.rglob("*"))

@@ -1987,7 +1987,10 @@ def _adopt_review_only_pins(workspace: Path) -> None:
         if have == sha:
             continue
         if have:
-            raise GripCorruptError(f"{ref} is {have} in {workspace} and {sha} in {store}; nothing was adopted")
+            raise GripCorruptError(
+                f"{ref} is {have} in {workspace} and {sha} in {store}; nothing was adopted. next: keep the root's "
+                f"value and remove {store} (its pins are dropped), or delete {ref} from the root's .git "
+                f"(`git update-ref -d`) and retry, so the review-only copy is adopted")
         pending.append(f"{ref}:{ref}")
     if not pending:
         return

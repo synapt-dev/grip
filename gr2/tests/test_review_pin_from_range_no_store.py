@@ -106,7 +106,7 @@ def test_from_range_still_pins_from_a_native_root(tmp_path: Path) -> None:
 
 
 def test_the_review_only_store_holds_pins_and_nothing_else(tmp_path: Path) -> None:
-    # C1: <root>/.grip/review holds pins only; the root itself never becomes a repository
+    # the store's contents: <root>/.grip/review holds pins only; the root itself never becomes a repository
     w = _range_world(tmp_path)
     root = tmp_path / "empty"
     root.mkdir()
@@ -126,7 +126,7 @@ def test_the_review_only_store_holds_pins_and_nothing_else(tmp_path: Path) -> No
 
 
 def test_a_native_root_never_writes_the_review_only_store(tmp_path: Path) -> None:
-    # C2: a root that has its own store pins there, and .grip/review is never made
+    # a root that has its own store pins there, and .grip/review is never made
     w = _range_world(tmp_path)
     root = tmp_path / "ws"
     (root / ".grip").mkdir(parents=True)
@@ -136,8 +136,8 @@ def test_a_native_root_never_writes_the_review_only_store(tmp_path: Path) -> Non
 
 
 def test_a_pin_made_before_store_init_still_opens_after_it(tmp_path: Path) -> None:
-    # C3: an empty root pins, then gains a member and a store; the early pin opens, and a later pin lands in the
-    # root's own store (open looks there first, C2's lookup order)
+    # adoption: an empty root pins, then gains a member and a store; the early pin opens, and a later pin lands in the
+    # root's own store (open looks there first)
     w = _range_world(tmp_path)
     root = tmp_path / "grows"
     root.mkdir()
@@ -152,7 +152,7 @@ def test_a_pin_made_before_store_init_still_opens_after_it(tmp_path: Path) -> No
 
 
 def test_adoption_never_overwrites_a_pin_the_root_already_holds_with_another_value(tmp_path: Path) -> None:
-    # C3's adopt choice is create-only: a review ref the root's own store already holds with a different value
+    # adoption is create-only: a review ref the root's own store already holds with a different value
     # refuses, names both values, and leaves the root's ref as it was
     w = _range_world(tmp_path)
     root = tmp_path / "conflict"
@@ -172,6 +172,7 @@ def test_adoption_never_overwrites_a_pin_the_root_already_holds_with_another_val
                                  "--lane-dir", str(tmp_path / "lane"), "--enter"])
     assert opened.exit_code != 0, opened.output
     assert "nothing was adopted" in opened.output + str(opened.exception), opened.output
+    assert "next:" in opened.output + str(opened.exception), opened.output  # the refusal names a way out
     assert _git(root, "rev-parse", ref).strip() == planted
 
 

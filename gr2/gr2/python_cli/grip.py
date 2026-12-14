@@ -1948,6 +1948,19 @@ def _set_up_review_only_store(workspace: Path) -> None:
         raise GripInitError(f"could not make the review-only store at {store}: {proc.stderr.strip()}")
 
 
+_REVIEW_ONLY_SETUP = "review-only store"  # the second element `_validate_bind_store` returns for a store of this kind
+
+
+def _make_review_only_store(workspace: Path) -> tuple[list[str], str]:
+    """Set up `<root>/.grip/review` and return what this call made, in `_guarded_bind`'s shape, so a writer that
+    then refuses takes it back and leaves the root as it found it: the store, and `.grip` itself when this call
+    made that too."""
+    grip_dir = _layout_grip_dir(workspace)
+    made = [] if grip_dir.exists() else [grip_dir.relative_to(workspace).as_posix()]
+    _set_up_review_only_store(workspace)
+    return ([_review_only_store(workspace).relative_to(workspace).as_posix(), *made], _REVIEW_ONLY_SETUP)
+
+
 def _adopt_review_only_pins(workspace: Path) -> None:
     """A root that gained its own store keeps the pins it made before: copy each review ref from
     `<root>/.grip/review` into the root's `.git`, create-only (a ref the root already holds with another value
@@ -2043,7 +2056,9 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
 
     ``range_only=True`` (a writer whose every row carries its range and reads no member): a root that is not a
     workspace, or whose spec `store init` refuses before writing anything, gets the review-only store
-    `<root>/.grip/review` instead of a refusal. Any other writer keeps the refusals above."""
+    `<root>/.grip/review` instead of a refusal. Any other writer keeps the refusals above, including at a root that
+    already holds `.grip/review`. A call that sets that store up returns it (and `.grip`, when it made that too)
+    with the second element `_REVIEW_ONLY_SETUP`, so a writer that then refuses takes the store back."""
     if (create or full_root_reads) and is_full_mode_root(workspace):
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _store_holds_anything(legacy):
@@ -2053,10 +2068,15 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
                 "binds stay where they are (they are the only copy); start new reviews on a new full root: "
                 "`gr2 store init <new dir> --mode full`."
             )
+        # a root that took a range pin and then became a full-mode root keeps that pin: adopt it into the root's own
+        # `.git`, create-only, as the native path below does (`store init --mode full` does not look at .grip/review)
+        _adopt_review_only_pins(workspace)
         return None
     if not _is_native_workspace(workspace):
-        if _uses_review_only_store(workspace):
-            return None  # pins made here before: reads and writes use <root>/.grip/review
+        if _uses_review_only_store(workspace) and (range_only or not create):
+            # pins made here before: reads and range-only writes use <root>/.grip/review. Any other writer falls
+            # through to the refusals below, so a bind that reads a source never skips them because a store exists.
+            return None
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _alpha_state_commits(legacy):
             raise AlphaRootRefused(
@@ -2065,8 +2085,7 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
             )
         if not (legacy.exists() or (_layout_grip_dir(workspace) / "workspace_spec.toml").is_file()):
             if create and range_only and not (workspace / ".git").exists():
-                _set_up_review_only_store(workspace)  # not a workspace: a pin needs none
-                return None
+                return _make_review_only_store(workspace)  # not a workspace: a pin needs none
             _validate_grip_repo(workspace)  # not a workspace at all: the existing refusal
             return None
         if not create and is_full_mode_root(workspace):
@@ -2090,8 +2109,7 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
             # review-only store instead of waiting on the workspace. A refusal that wrote something stays raised.
             if not range_only or had_git or {entry.name for entry in workspace.iterdir()} != before:
                 raise
-            _set_up_review_only_store(workspace)
-            return None
+            return _make_review_only_store(workspace)
         created = [] if had_git else sorted({entry.name for entry in workspace.iterdir()} - before)
         head = _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip()
         if migrate:
@@ -2137,6 +2155,9 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
         commit = write()
     except BaseException:
         names, setup_head = created or ([], "")
+        review_only = setup_head == _REVIEW_ONLY_SETUP
+        if review_only and _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip():
+            names = []  # another writer has published into the review-only store since setup: it is theirs now
         if ".git" in names and (
             _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip()
             or _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip() != setup_head
@@ -2144,12 +2165,18 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
             names = []  # another writer has published into the store since setup: it is theirs now
         for name in names:
             target = workspace / name
+            if review_only and target == _layout_grip_dir(workspace):
+                try:
+                    target.rmdir()  # `.grip` is ours only while nothing else was written beside the store
+                except OSError:
+                    pass
+                continue
             if target.is_dir() and not target.is_symlink():
                 rmtree_or_refuse(target)  # a cleanup that cannot finish is surfaced, chained to the refusal
             elif target.exists() or target.is_symlink():
                 target.unlink()
         raise
-    if created is not None:
+    if created is not None and created[1] != _REVIEW_ONLY_SETUP:
         print(f"set up a native store at {workspace} (store init), so a review can be pinned", file=sys.stderr)
     return commit
 

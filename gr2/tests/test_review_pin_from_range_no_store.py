@@ -173,3 +173,54 @@ def test_adoption_never_overwrites_a_pin_the_root_already_holds_with_another_val
     assert opened.exit_code != 0, opened.output
     assert "nothing was adopted" in opened.output + str(opened.exception), opened.output
     assert _git(root, "rev-parse", ref).strip() == planted
+
+
+def test_a_source_pin_at_a_root_holding_the_review_store_still_refuses(tmp_path: Path) -> None:
+    # the early return for the review-only store is for readers and range-only writers: a bind that reads a
+    # source keeps the refusal it had, at a fresh root and again after a range pin has made .grip/review there
+    w = _range_world(tmp_path)
+    root = tmp_path / "empty"
+    root.mkdir()
+
+    def source_pin():
+        return runner.invoke(app, ["review", "pin", str(root), "--repo", "alpha", "--remote", w["remote"],
+                                   "--base", w["base"], "--head", w["head"], "--ref", "refs/heads/trunk",
+                                   "--source", str(tmp_path / "work")])
+
+    fresh = source_pin()
+    assert fresh.exit_code != 0 and "not_initialized" in fresh.output, fresh.output
+    _pin(root, w)
+    store = root / ".grip" / "review"
+    refs = _git(store, "for-each-ref", "--format=%(refname)").split()
+    after = source_pin()
+    assert after.exit_code != 0 and "not_initialized" in after.output, after.output
+    assert _git(store, "for-each-ref", "--format=%(refname)").split() == refs, "the refused pin wrote a ref"
+
+
+def test_a_refused_range_pin_leaves_no_store_behind(tmp_path: Path) -> None:
+    # a pin that refuses after the store check (here: its remote cannot be read) takes back the store it made, so a
+    # mistyped run in a directory that is not a workspace leaves nothing, and a later correct pin still works
+    w = _range_world(tmp_path)
+    root = tmp_path / "empty"
+    root.mkdir()
+    refused = runner.invoke(app, ["review", "pin", str(root), "--repo", "alpha", "--remote", str(tmp_path / "nowhere.git"),
+                                  "--base", w["base"], "--head", w["head"], "--ref", "refs/heads/trunk",
+                                  "--from-range", str(w["range"])])
+    assert refused.exit_code != 0, refused.output
+    left = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if "events" not in p.parts)
+    assert left in ([], [".grip"]) and not (root / ".grip" / "review").exists() and not (root / ".git").exists(), left
+    _pin(root, w)
+    assert (root / ".grip" / "review").is_dir()
+
+
+def test_a_pin_made_before_a_full_mode_init_is_adopted_by_it(tmp_path: Path) -> None:
+    # `store init --mode full` does not look at .grip/review, so an empty root that took a range pin can become a
+    # full-mode root; the early pin is adopted into the root's own .git (create-only), as for a native root
+    w = _range_world(tmp_path)
+    root = tmp_path / "grows-full"
+    root.mkdir()
+    early = _pin(root, w)
+    inited = runner.invoke(app, ["store", "init", "--mode", "full", str(root)])
+    assert inited.exit_code == 0, inited.output
+    _open(tmp_path / "lane-early", root, early, w)
+    assert REVIEW_PREFIX in _git(root, "for-each-ref", "--format=%(refname)", REVIEW_PREFIX), "the early pin was not adopted"

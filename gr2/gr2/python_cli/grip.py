@@ -927,7 +927,8 @@ def _bind_review_rows(
     workspace: Path, rows: list[dict[str, str]], *, ratified: str | None = None,
     policy_hook: list[str] | None = None,
 ) -> str:
-    created = _validate_bind_store(workspace, create=True)
+    range_only = bool(rows) and all(row.get("range_patch") and not row.get("source") for row in rows)
+    created = _validate_bind_store(workspace, create=True, range_only=range_only)
     return _guarded_bind(workspace, created, lambda: _bind_review_rows_body(
         workspace, rows, ratified=ratified, policy_hook=policy_hook))
 
@@ -1920,9 +1921,82 @@ _ZERO_OID = "0" * 40
 
 
 def _bind_dir(workspace: Path) -> Path:
-    """The repo that holds review binds: the workspace root's own `.git`. Every bind-path entry
-    point has already refused a root that is not native (`_validate_bind_store`)."""
+    """The repo that holds review binds: the workspace root's own `.git`, or, for a root with no `.git` of its
+    own, the review-only store `<root>/.grip/review` once a pin has made it (`_review_only_store`). Every
+    bind-path entry point has already refused any other root (`_validate_bind_store`)."""
+    if _uses_review_only_store(workspace):
+        return _review_only_store(workspace)
     return workspace
+
+
+def _review_only_store(workspace: Path) -> Path:
+    """`<root>/.grip/review`: a bare repo that holds review pins and nothing else, for a root that is not a
+    workspace (an empty scratch dir, or a root whose spec `store init` cannot adopt yet). A pin from a range
+    reads no member, so it needs no workspace; the root never gets a `.git` or a `grip.toml` from it."""
+    return _layout_grip_dir(workspace) / "review"
+
+
+def _uses_review_only_store(workspace: Path) -> bool:
+    return not (workspace / ".git").exists() and (_review_only_store(workspace) / "HEAD").is_file()
+
+
+def _set_up_review_only_store(workspace: Path) -> None:
+    store = _review_only_store(workspace)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    proc = gitops.run_argv(["git", "init", "--bare", "-q", str(store)])
+    if proc.returncode != 0:
+        raise GripInitError(f"could not make the review-only store at {store}: {proc.stderr.strip()}")
+
+
+_REVIEW_ONLY_SETUP = "review-only store"  # the second element `_validate_bind_store` returns for a store of this kind
+
+
+def _make_review_only_store(workspace: Path) -> tuple[list[str], str]:
+    """Set up `<root>/.grip/review` and return what this call made, in `_guarded_bind`'s shape, so a writer that
+    then refuses takes it back and leaves the root as it found it: the store, and `.grip` itself when this call
+    made that too."""
+    # Local import: grip_cli imports this module. A review-only store is a repository under the root, so a root
+    # inside another repository's worktree is refused here exactly as `store init` refuses it (before anything is made).
+    from .grip_cli import NativeStoreRefusal, _refuse_enclosing_repo
+
+    try:
+        _refuse_enclosing_repo(workspace)
+    except NativeStoreRefusal as exc:
+        raise StoreSetupRefused(f"{workspace} cannot hold a review-only store: {exc}") from exc
+    grip_dir = _layout_grip_dir(workspace)
+    made = [] if grip_dir.exists() else [grip_dir.relative_to(workspace).as_posix()]
+    _set_up_review_only_store(workspace)
+    return ([_review_only_store(workspace).relative_to(workspace).as_posix(), *made], _REVIEW_ONLY_SETUP)
+
+
+def _adopt_review_only_pins(workspace: Path) -> None:
+    """A root that gained its own store keeps the pins it made before: copy each review ref from
+    `<root>/.grip/review` into the root's `.git`, create-only (a ref the root already holds with another value
+    refuses, naming it). The review-only store stays where it is; reads now use the root's own store."""
+    store = _review_only_store(workspace)
+    if not (workspace / ".git").exists() or not (store / "HEAD").is_file():
+        return
+    listed = gitops.run_argv(["git", "--git-dir", str(store), "for-each-ref", "--format=%(refname) %(objectname)",
+                              _REVIEW_REF_PREFIX])
+    pending = []
+    for line in listed.stdout.split("\n"):
+        if not line.strip():
+            continue
+        ref, sha = line.split()
+        have = gitops.run_argv(["git", "rev-parse", "--verify", "--quiet", ref], cwd=workspace).stdout.strip()
+        if have == sha:
+            continue
+        if have:
+            raise GripCorruptError(
+                f"{ref} is {have} in {workspace} and {sha} in {store}; nothing was adopted. next: keep the root's "
+                f"value and remove {store} (its pins are dropped), or delete {ref} from the root's .git "
+                f"(`git update-ref -d`) and retry, so the review-only copy is adopted")
+        pending.append(f"{ref}:{ref}")
+    if not pending:
+        return
+    fetched = gitops.run_argv(["git", "fetch", "-q", "--no-tags", str(store), *pending], cwd=workspace)
+    if fetched.returncode != 0:
+        raise GripCorruptError(f"could not adopt the pins in {store}: {fetched.stderr.strip()}")
 
 
 def _bind_git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1960,7 +2034,7 @@ def _bind_commit_tree(workspace: Path, tree_sha: str, *, parent: str | None = No
 
 
 def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool = True,
-                         full_root_reads: bool = False) -> tuple[list[str], str] | None:
+                         full_root_reads: bool = False, range_only: bool = False) -> tuple[list[str], str] | None:
     """A native root needs nothing but its own `.git` (a bind creates a ref, never a store), after
     any review binds an older gr2 left in `.grip/.git` have moved into refs (see
     `_migrate_legacy_binds`).
@@ -1989,7 +2063,13 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
 
     ``full_root_reads=True`` is the reader's side of the same store (spec 13.5 item 8): the binds a full root holds
     are read from its own `.git`, before or after `workspace init`, with the same refusal when an older `.grip/.git`
-    still holds binds. A reader that does not pass it still refuses at a full root with the full-mode sentence."""
+    still holds binds. A reader that does not pass it still refuses at a full root with the full-mode sentence.
+
+    ``range_only=True`` (a writer whose every row carries its range and reads no member): a root that is not a
+    workspace, or whose spec `store init` refuses before writing anything, gets the review-only store
+    `<root>/.grip/review` instead of a refusal. Any other writer keeps the refusals above, including at a root that
+    already holds `.grip/review`. A call that sets that store up returns it (and `.grip`, when it made that too)
+    with the second element `_REVIEW_ONLY_SETUP`, so a writer that then refuses takes the store back."""
     if (create or full_root_reads) and is_full_mode_root(workspace):
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _store_holds_anything(legacy):
@@ -1999,8 +2079,15 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
                 "binds stay where they are (they are the only copy); start new reviews on a new full root: "
                 "`gr2 store init <new dir> --mode full`."
             )
+        # a root that took a range pin and then became a full-mode root keeps that pin: adopt it into the root's own
+        # `.git`, create-only, as the native path below does (`store init --mode full` does not look at .grip/review)
+        _adopt_review_only_pins(workspace)
         return None
     if not _is_native_workspace(workspace):
+        if _uses_review_only_store(workspace) and (range_only or not create):
+            # pins made here before: reads and range-only writes use <root>/.grip/review. Any other writer falls
+            # through to the refusals below, so a bind that reads a source never skips them because a store exists.
+            return None
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _alpha_state_commits(legacy):
             raise AlphaRootRefused(
@@ -2008,6 +2095,8 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
                 "pins live in a native root's own .git. Run `gr2 store migrate` to convert it, then pin."
             )
         if not (legacy.exists() or (_layout_grip_dir(workspace) / "workspace_spec.toml").is_file()):
+            if create and range_only and workspace.is_dir() and not (workspace / ".git").exists():
+                return _make_review_only_store(workspace)  # not a workspace: a pin needs none
             _validate_grip_repo(workspace)  # not a workspace at all: the existing refusal
             return None
         if not create and is_full_mode_root(workspace):
@@ -2024,7 +2113,14 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
             )
         before = {entry.name for entry in workspace.iterdir()}
         had_git = (workspace / ".git").exists()
-        _set_up_native_store(workspace)
+        try:
+            _set_up_native_store(workspace)
+        except StoreSetupRefused:
+            # store init refused before writing anything (a declared member is absent, say): the pin goes to the
+            # review-only store instead of waiting on the workspace. A refusal that wrote something stays raised.
+            if not range_only or had_git or {entry.name for entry in workspace.iterdir()} != before:
+                raise
+            return _make_review_only_store(workspace)
         created = [] if had_git else sorted({entry.name for entry in workspace.iterdir()} - before)
         head = _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip()
         if migrate:
@@ -2032,6 +2128,7 @@ def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool
         return (created, head)
     if migrate:
         _migrate_legacy_binds(workspace)
+    _adopt_review_only_pins(workspace)
     return None
 
 
@@ -2069,6 +2166,9 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
         commit = write()
     except BaseException:
         names, setup_head = created or ([], "")
+        review_only = setup_head == _REVIEW_ONLY_SETUP
+        if review_only and _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip():
+            names = []  # another writer has published into the review-only store since setup: it is theirs now
         if ".git" in names and (
             _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip()
             or _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip() != setup_head
@@ -2076,12 +2176,18 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
             names = []  # another writer has published into the store since setup: it is theirs now
         for name in names:
             target = workspace / name
+            if review_only and target == _layout_grip_dir(workspace):
+                try:
+                    target.rmdir()  # `.grip` is ours only while nothing else was written beside the store
+                except OSError:
+                    pass
+                continue
             if target.is_dir() and not target.is_symlink():
                 rmtree_or_refuse(target)  # a cleanup that cannot finish is surfaced, chained to the refusal
             elif target.exists() or target.is_symlink():
                 target.unlink()
         raise
-    if created is not None:
+    if created is not None and created[1] != _REVIEW_ONLY_SETUP:
         print(f"set up a native store at {workspace} (store init), so a review can be pinned", file=sys.stderr)
     return commit
 

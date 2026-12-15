@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-15
+
+### Changed
+
+- **Docs: `gr pr merge`'s `all-or-nothing` strategy is described as it
+  behaves.** Unless waived with `--skip-gate` or `--force`, every linked PR's
+  gates are checked before any PR merges; the PRs then merge one at a time,
+  and PRs already merged stay merged (no rollback). The 1.6.0 README called
+  these merges atomic. README, `docs/MANIFEST.md` and the schema comment now
+  agree. No code changes.
+
+## [1.6.0] - 2026-10-12
+
 ### Changed
 
 - **`gr` now runs gr1 or gr2, chosen by the workspace you are in, and `gr1` is

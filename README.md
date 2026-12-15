@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Multi-repo workflow tool for synchronized branches, linked PRs, and atomic merges.
+  Multi-repo workflow tool for synchronized branches, linked PRs, and gated merges.
 </p>
 
 ---
@@ -18,7 +18,7 @@
 
 > The Rust gr2 prototype is frozen as reference material; active gr2 work is Python-first and governed by the [core-engine seam](gr2/docs/CORE-ENGINE-SEAM.md).
 
-Manage multiple related repositories as a single workspace with synchronized branches, linked pull requests, and atomic merges.
+Manage multiple related repositories as a single workspace with synchronized branches, linked pull requests, and gated merges.
 
 Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/repo), gitgrip brings manifest-based multi-repo management to any project.
 
@@ -42,7 +42,7 @@ Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/r
 - **Multi-platform support** - Works with GitHub, GitLab, Azure DevOps, and Bitbucket (even mixed in one workspace)
 - **Synchronized branches** - Create and checkout branches across all repos at once
 - **Linked PRs** - Create pull requests that reference each other across repos
-- **Atomic merges** - All-or-nothing merge strategy ensures repos stay in sync
+- **Gated merges** - Every linked PR's gates (approval, checks, mergeable) are checked before any PR merges, unless waived with `--skip-gate` or `--force`; the merges themselves are separate platform merges, so a PR already merged stays merged if a later one fails
 - **Status dashboard** - See the state of all repos at a glance
 
 ## Installation
@@ -367,7 +367,7 @@ the manifest).
 
 #### `gr pr merge`
 
-Merge all linked PRs atomically.
+Merge all linked PRs, after checking each one's gates. The merges are separate platform merges, not one transaction: a PR already merged stays merged if a later one fails. See Merge Strategies for which failures stop the remaining merges.
 
 | Option | Description |
 |--------|-------------|
@@ -484,8 +484,8 @@ gripspaces:
 
 ### Merge Strategies
 
-- **all-or-nothing** - All linked PRs must be approved before any can merge
-- **independent** - PRs can be merged independently
+- **all-or-nothing** - Without `--force`, an unexpected merge error stops the remaining merges; with `--force` they continue. A PR the platform reports as behind its base (unless `--update` brings it up to date), blocked by branch protection, or not merged after a reported success, or whose merge method the host does not permit, is counted as failed and the rest continue. PRs already merged stay merged (no rollback)
+- **independent** - Every failed merge is reported and the rest continue
 
 ## Multi-Platform Support
 

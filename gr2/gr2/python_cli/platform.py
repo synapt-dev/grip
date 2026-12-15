@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.metadata
+import importlib
 import inspect
 import json
 import re
@@ -14,6 +14,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
+
+from . import gitops
 
 
 @dataclass(frozen=True)
@@ -367,7 +369,7 @@ class GitHubAdapter:
                 check=False,
             )
         if proc.returncode != 0:
-            raise AdapterError(proc.stderr.strip() or proc.stdout.strip() or "gh pr create failed")
+            raise AdapterError(gitops.shown_git_text((), proc.stderr.strip() or proc.stdout.strip() or "gh pr create failed", Path.cwd()))
         url = proc.stdout.strip()
         return PRRef(
             repo=request.repo,
@@ -422,7 +424,7 @@ class GitHubAdapter:
             check=False,
         )
         if proc.returncode != 0:
-            raise AdapterError(proc.stderr.strip() or proc.stdout.strip() or "gh pr merge failed")
+            raise AdapterError(gitops.shown_git_text((), proc.stderr.strip() or proc.stdout.strip() or "gh pr merge failed", Path.cwd()))
 
         # `gh pr merge` is silent on successful non-interactive merges. Read
         # the immutable PR record rather than reconstructing a receipt from
@@ -597,7 +599,7 @@ class GitHubAdapter:
         state = "merged" if item.get("merged_at") else str(item.get("state") or "")
         return {"number": item.get("number"), "state": state, "draft": bool(item.get("draft")),
                 "head": (item.get("head") or {}).get("sha"), "head_branch": (item.get("head") or {}).get("ref"),
-                "base": (item.get("base") or {}).get("ref")}
+                "base": (item.get("base") or {}).get("ref"), "url": item.get("html_url")}
 
     def pr_for_head(self, repo: str, sha: str) -> list[dict]:
         """Open PRs whose head commit is exactly ``sha``."""
@@ -715,6 +717,8 @@ def register_platform_adapter(name: str, factory: Callable[[], PlatformAdapter])
 def get_platform_adapter(name: str) -> PlatformAdapter:
     normalized = name.strip().lower()
     factory = _ADAPTER_FACTORIES.get(normalized)
+    import importlib.metadata  # about 17 ms; only adapter lookup reads entry points
+
     entries = [
         entry
         for entry in importlib.metadata.entry_points(group=PLATFORM_ADAPTER_ENTRY_POINTS)

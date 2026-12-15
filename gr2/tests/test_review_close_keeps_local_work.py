@@ -7,6 +7,7 @@ must not turn the clean-lane control into a dirty-work refusal.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -361,6 +362,14 @@ def _placed_clone(tmp_path: Path, lane: Path, key: str) -> str:
     return _git(lane / key, "rev-parse", "HEAD")
 
 
+def _skip_unless_case_sensitive(tmp_path: Path) -> None:
+    """Rows that clone into two names differing only in case need a disk that keeps them apart; ask the disk."""
+    probe = tmp_path / "case-probe"
+    probe.mkdir()
+    if (tmp_path / "CASE-PROBE").exists():
+        pytest.skip("case-insensitive filesystem: the fixture's case-only names are one directory here")
+
+
 def _selection(downstream: dict[str, str]) -> dict:
     return {"status": "ran", "changed": ["demo-core", "demo-web"], "upstream": [],
             "downstream": list(downstream), "pins": dict(downstream)}
@@ -512,3 +521,255 @@ def test_a_symlinked_key_at_the_lane_root_is_not_a_placed_clone(tmp_path: Path):
     result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
     assert result.exit_code != 0 and "work at the lane root" in _text(result), _text(result)
     assert (outside / "demo-api" / ".git").is_dir()
+
+
+@pytest.mark.parametrize("key", [".GIT", ".Git", "git~1", "GIT~1", ".git.", ".git ", ".git::$INDEX_ALLOCATION",
+                                 "\u200c.git", ".g\u200dit"])
+def test_a_key_git_reads_as_dotgit_is_not_a_placed_clone(tmp_path: Path, key: str):
+    """A recorded key fsck would refuse as a name for .git (any case, its NTFS forms, its HFS+ forms) is never the
+    review's, even as a real clone at its pin; on a filesystem that reads it as .git it would be the lane's own."""
+    if key.lower() == ".git":
+        _skip_unless_case_sensitive(tmp_path)
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    pin = _placed_clone(tmp_path, lane, key)
+    _run_receipt(lane, _selection({key: pin}))
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code != 0 and "work at the lane root" in _text(result), _text(result)
+    assert (lane / key / ".git").is_dir()
+
+
+def test_a_key_named_dotgit_is_not_placed_at_the_lane_root(tmp_path: Path):
+    """A lane root with a `.git` never reaches the placed-member read through close, so the read is asked
+    directly: a clone at `.git` at its pin is not a placed member."""
+    lane = tmp_path / "lane"
+    lane.mkdir()
+    pin = _placed_clone(tmp_path, lane, ".git")
+    receipt = {"kind": "review-run", "downstream": _selection({".git": pin})}
+    assert open_gr_review._run_placed_members(lane, receipt, set()) == []
+    assert open_gr_review._run_placed_members(lane, {"kind": "review-run", "downstream": _selection(
+        {"demo-api": _placed_clone(tmp_path, lane, "demo-api")})}, set()) == ["demo-api"]
+
+
+def test_a_key_that_differs_from_a_member_only_in_case_is_not_placed(tmp_path: Path):
+    """A case-insensitive filesystem reads `Demo-core` as the member `demo-core`, so the key is never placed."""
+    _skip_unless_case_sensitive(tmp_path)
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    pin = _placed_clone(tmp_path, lane, "Demo-core")
+    _run_receipt(lane, _selection({"Demo-core": pin}))
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code != 0 and "work at the lane root" in _text(result), _text(result)
+    assert "Demo-core" in _text(result), _text(result)
+    assert (lane / "Demo-core" / ".git").is_dir()
+    # Folded on both sides: a lowercase key beside a mixed-case member is refused the same way.
+    receipt = {"kind": "review-run", "downstream": _selection({"Demo-core": pin})}
+    assert open_gr_review._run_placed_members(lane, receipt, {"DEMO-CORE"}) == []
+    assert open_gr_review._run_placed_members(lane, receipt, {"demo-web"}) == ["Demo-core"]
+
+
+def test_two_keys_that_differ_only_in_case_are_neither_placed(tmp_path: Path):
+    """Two recorded keys a case-insensitive filesystem reads as one directory: neither is the review's."""
+    _skip_unless_case_sensitive(tmp_path)
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    pins = {key: _placed_clone(tmp_path, lane, key) for key in ("demo-api", "Demo-API")}
+    _run_receipt(lane, _selection(pins))
+    assert open_gr_review._run_placed_members(lane, json.loads(
+        (lane / review_run._RECEIPT_NAME).read_text()), {"demo-core", "demo-web"}) == []
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code != 0 and "work at the lane root" in _text(result), _text(result)
+    assert (lane / "demo-api" / ".git").is_dir() and (lane / "Demo-API" / ".git").is_dir()
+
+
+def test_a_mixed_case_key_with_no_twin_is_still_placed(tmp_path: Path):
+    """Case alone refuses nothing: a mixed-case key, recorded once in each role, is the review's."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    pin = _placed_clone(tmp_path, lane, "Demo-API")
+    selection = _selection({"Demo-API": pin})
+    selection["upstream"] = ["Demo-API"]
+    _run_receipt(lane, selection)
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code == 0, _text(result)
+    assert not lane.exists()
+
+
+@pytest.mark.parametrize("key", [".grip-open-gr-reconstruct.json", ".GRIP-Open-GR-Reconstruct.JSON",
+                                 "demo-core.grip-review-run.log", "Demo-Core.Grip-Review-Run.LOG",
+                                 "demo-api.grip-review-run.log"])
+def test_a_key_named_as_a_file_the_review_writes_is_not_placed(tmp_path: Path, key: str):
+    """A recorded key a case-insensitive filesystem reads as a file the review writes at the lane root (its legacy
+    marker, or the run log of a member or of another recorded key) is never the review's, even as a real clone at
+    its pin; the plain keys recorded around it still are."""
+    lane = _multi_member_lane(tmp_path)
+    pins = {k: _placed_clone(tmp_path, lane, k) for k in ("demo-zz", key, "demo-api")}
+    receipt = {"kind": "review-run", "downstream": _selection(pins)}
+    assert open_gr_review._run_placed_members(lane, receipt, {"demo-core", "demo-web"}) == ["demo-zz", "demo-api"]
+    _run_receipt(lane, _selection(pins))
+    result = make_cli_runner().invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code != 0 and "work at the lane root" in _text(result), _text(result)
+    assert (lane / key / ".git").is_dir()
+
+
+@pytest.mark.parametrize("role", ["upstream", "downstream"])
+@pytest.mark.parametrize("bad", [7, None, True, ["demo-api"], {"demo-api": 1}], ids=repr)
+def test_a_receipt_naming_a_non_string_member_key_is_refused_as_corrupt(tmp_path: Path, bad, role):
+    """A receipt is JSON anyone can edit: a list or dict where a member key belongs raised TypeError
+    out of close, and an int, null or bool was dropped silently. Either way close refuses it, named,
+    and nothing in the lane moves."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    pin = _placed_clone(tmp_path, lane, "demo-api")
+    selection = _selection({"demo-api": pin})
+    selection[role].append(bad)
+    _run_receipt(lane, selection)
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code != 0, _text(result)
+    assert "corrupt run receipt" in _text(result) and "Traceback" not in _text(result), _text(result)
+    assert (lane / "demo-api" / ".git").is_dir() and (lane / review_run._RECEIPT_NAME).is_file()
+    assert review_allocation.allocation_path(tmp_path / "workspace", lane).is_file()
+
+
+_DEEP = b"[" * 100000 + b"]" * 100000
+
+
+@pytest.mark.parametrize("raw", [b"[]\n", b"{not json\n", b'{"kind": "review-run", "result": "\xff"}\n', b'"review-run"\n',
+                                 _DEEP, b'{"kind": "review-run", "result": ' + _DEEP + b"}\n"],
+                         ids=["list", "not-json", "not-utf8", "string", "too-deep", "too-deep-in-an-object"])
+def test_a_run_receipt_that_is_not_a_json_object_is_refused_as_corrupt(tmp_path: Path, raw: bytes):
+    """Close read a receipt it could not parse as {} for the root check, then parsed it again to keep it and
+    raised out of close with a traceback (JSONDecodeError, UnicodeDecodeError, AttributeError). Now it
+    refuses the receipt by name before anything moves."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    (lane / review_run._RECEIPT_NAME).write_bytes(raw)
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == 2, _text(result)
+    assert "corrupt run receipt" in _text(result) and "Traceback" not in _text(result), _text(result)
+    # The cause follows the reader's own order: decode, then the depth scan, then the parser. Whether the
+    # parser accepts deep nesting depends on the interpreter's stack, so the row asks it rather than assume.
+    try:
+        text = raw.decode("utf-8")
+    except ValueError:
+        cause = "not valid JSON"
+    else:
+        if open_gr_review._nested_too_deep(text):
+            cause = f"nested deeper than {open_gr_review._RECEIPT_MAX_DEPTH} levels"
+        else:
+            try:
+                json.loads(text)
+                cause = "not a JSON object"
+            except (ValueError, RecursionError):
+                cause = "not valid JSON"
+    others = [c for c in ("not a JSON object", "not valid JSON", "cannot be read", "nested deeper than")
+              if not cause.startswith(c)]
+    assert cause in _text(result) and not any(c in _text(result) for c in others), _text(result)
+    assert (lane / review_run._RECEIPT_NAME).read_bytes() == raw
+    assert (lane / "demo-core" / ".git").exists() and (lane / "demo-web" / ".git").exists()
+    assert review_allocation.allocation_path(tmp_path / "workspace", lane).is_file()
+
+
+@pytest.mark.parametrize("field", ["gr_commit", "created"])
+def test_a_receipt_whose_key_fields_are_not_strings_still_closes(tmp_path: Path, field: str):
+    """An int gr_commit raised TypeError where close keys the kept evidence; a field that is not a string
+    keys it by the default instead, and the receipt is kept."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    receipt = {"kind": "review-run", "created": "2026-10-13T00:00:00+00:00", "result": "green", field: 7}
+    (lane / review_run._RECEIPT_NAME).write_text(json.dumps(receipt) + "\n")
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code == 0, _text(result)
+    assert not lane.exists()
+    archive = review_allocation.allocation_path(tmp_path / "workspace", lane).with_suffix("")
+    prefix = "unknown-" if field == "gr_commit" else "unknown-no-timestamp"
+    kept = [p for p in archive.rglob(review_run._RECEIPT_NAME) if p.parent.name.startswith(prefix)]
+    assert len(kept) == 1 and json.loads(kept[0].read_text())[field] == 7, list(archive.rglob("*"))
+
+
+_MEMBER_LOG = "demo-web" + review_run._OUTPUT_LOG_NAME
+
+
+@pytest.mark.parametrize("fields, carried", [
+    ({"members": 7}, False),
+    ({"members": [1, {"key": "demo-web", "output_log": _MEMBER_LOG}]}, True),
+    ({"output_log": 7}, False),
+    ({"members": [{"key": "demo-core", "output_log": 7}, {"key": "demo-web", "output_log": _MEMBER_LOG}]}, True),
+], ids=["members-int", "members-entry-int", "output-log-int", "member-output-log-int"])
+def test_a_receipt_whose_log_fields_are_the_wrong_type_still_closes(tmp_path: Path, fields: dict, carried: bool):
+    """A receipt that parsed as an object but held members: 7, a member that is not an object, or an output_log
+    that is not a string raised out of close after the archive dir was made. Each such field is skipped, as a
+    wrong-typed gr_commit is: close exits 0, keeps the receipt byte for byte, and still carries a well-formed
+    sibling's log."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    raw = (json.dumps({"kind": "review-run", "created": "2026-10-13T00:00:00+00:00", "result": "green",
+                       "gr_commit": "abc", **fields}) + "\n").encode()
+    (lane / review_run._RECEIPT_NAME).write_bytes(raw)
+    (lane / _MEMBER_LOG).write_text("member log\n")
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code == 0 and "Traceback" not in _text(result), _text(result)
+    assert not lane.exists()
+    archive = review_allocation.allocation_path(tmp_path / "workspace", lane).with_suffix("")
+    kept = list(archive.rglob(review_run._RECEIPT_NAME + ".original"))
+    assert len(kept) == 1 and kept[0].read_bytes() == raw, list(archive.rglob("*"))
+    assert json.loads((kept[0].parent / review_run._RECEIPT_NAME).read_text())["kind"] == "review-run"
+    log = kept[0].parent / _MEMBER_LOG
+    assert (log.read_text() == "member log\n") if carried else not log.exists()
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_an_unreadable_run_receipt_is_refused_before_anything_is_written(tmp_path: Path):
+    """A receipt close cannot read is corrupt, not missing: read as missing, close went on to copy it into the
+    archive and raised PermissionError there, leaving a half-written archive dir. Now it refuses first."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    receipt = lane / review_run._RECEIPT_NAME
+    receipt.write_text(json.dumps({"kind": "review-run", "gr_commit": "abc", "created": "c"}) + "\n")
+    receipt.chmod(0)
+    try:
+        result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    finally:
+        receipt.chmod(0o644)
+    assert result.exit_code == 2, _text(result)
+    assert "corrupt run receipt" in _text(result) and "Traceback" not in _text(result), _text(result)
+    assert (lane / "demo-core" / ".git").exists() and (lane / "demo-web" / ".git").exists()
+    alloc = review_allocation.allocation_path(tmp_path / "workspace", lane)
+    assert alloc.is_file() and not alloc.with_suffix("").exists(), list(alloc.parent.rglob("*"))
+
+
+def test_a_member_receipt_that_is_a_directory_is_refused_as_unreadable(tmp_path: Path):
+    """A directory where a member receipt belongs fails to read with an OSError; the refusal said "not a JSON
+    object", naming the wrong cause. It now says the receipt cannot be read, and nothing is archived."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    _run_receipt(lane)
+    (lane / "demo-core" / review_run._RECEIPT_NAME).mkdir()
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code == 2, _text(result)
+    assert (lane / "demo-core" / ".git").exists() and (lane / "demo-web" / ".git").exists()
+    alloc = review_allocation.allocation_path(tmp_path / "workspace", lane)
+    assert alloc.is_file() and not alloc.with_suffix("").exists(), list(alloc.parent.rglob("*"))
+    assert "corrupt run receipt" in _text(result) and "Traceback" not in _text(result), _text(result)
+    assert "cannot be read" in _text(result) and "not a JSON object" not in _text(result), _text(result)
+    # The class is the platform's own: IsADirectoryError on Linux and macOS, PermissionError on Windows.
+    with pytest.raises(OSError) as exc:
+        (lane / "demo-core" / review_run._RECEIPT_NAME).read_bytes()
+    assert "not valid JSON" not in _text(result) and f"({type(exc.value).__name__})" in _text(result), _text(result)
+
+
+def test_a_corrupt_member_receipt_is_refused_before_the_root_receipt_is_archived(tmp_path: Path):
+    """Close checked only the root receipt before archiving; a MEMBER receipt it could not parse was refused
+    after the root copy was written, leaving a partial archive. Every receipt is now read before any copy."""
+    runner = make_cli_runner()
+    lane = _multi_member_lane(tmp_path)
+    _run_receipt(lane)
+    (lane / "demo-core" / review_run._RECEIPT_NAME).write_bytes(b"{not json\n")
+    result = runner.invoke(gr2_app.app, ["review", "close", str(lane), "--json"])
+    assert result.exit_code == 2, _text(result)
+    assert "corrupt run receipt" in _text(result) and "Traceback" not in _text(result), _text(result)
+    assert (lane / "demo-core" / ".git").exists() and (lane / "demo-web" / ".git").exists()
+    alloc = review_allocation.allocation_path(tmp_path / "workspace", lane)
+    assert alloc.is_file() and not alloc.with_suffix("").exists(), list(alloc.parent.rglob("*"))

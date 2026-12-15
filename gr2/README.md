@@ -5,9 +5,11 @@
 ## Install
 
 ```bash
-uv tool install --pre gitgrip    # the PyPI package is "gitgrip"; it installs `gr` and `gr2`
+uv tool install --compile-bytecode --pre gitgrip    # the PyPI package is "gitgrip"; it installs `gr` and `gr2`
 gr2 --version
 ```
+
+`--compile-bytecode` writes the `.pyc` files at install time; without it uv leaves them to the first `gr2` call, which then takes about a third of a second longer. pip compiles at install on its own.
 
 Without uv, a venv and pip do the same:
 
@@ -25,6 +27,12 @@ The package installs two commands. `gr2` always runs gr2. `gr` picks by the near
 
 The Rust `gr` (gr1, 1.x) installs with `brew install synapt-dev/tap/gitgrip` or `cargo install gitgrip`, as `gr` and `gitgrip`. You can have both installed. Whichever `gr` comes first on `PATH` answers: gitgrip 1.5 and earlier always run gr1, so if it comes first, type `gr2` for gr2 (`gr2` says so once). In a gr1 workspace, this package's `gr` runs gr1 through `gitgrip`. With no gr1 installed, it serves a workspace already moved with `gr2 workspace migrate-gr1`, and in one not yet moved it says how to move it.
 
+For an AI coding agent, gr2 carries its own skill file: `gr2 help agent` prints it (the workspace verbs, the review flow, and the next step for each refusal), the copy of `api/skill.md` that ships in the package you installed. Save it where your agent reads skills, for example:
+
+```bash
+mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review/SKILL.md
+```
+
 ## First five minutes
 
 Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. Put two clones side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`.
@@ -36,9 +44,12 @@ gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default 
 gr2 workspace status ~/ws               # what kind of workspace this is
 gr2 store init ~/ws                     # the workspace snapshot store (needed before review)
 gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
+gr2 footprint ~/ws                      # part of what gr2 wrote here (partial); writes nothing
 ```
 
 `store commit` reads the workspace from the current directory, which is why the walk starts with `cd ~/ws`; from anywhere else, name it: `gr2 store commit -C ~/ws -m "..."`. It prints nothing on success; each repo it records for the first time gets one note on stderr.
+
+A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
 
 A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other:
 
@@ -74,7 +85,62 @@ gr2 lane list ~/ws                                         # each lane: removabl
 gr2 lane remove ~/ws default feat-x                        # end it: its clones and record go
 ```
 
-`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` and `lane exit` require `--actor`. Every group and verb takes `--help`; `gr2 --help` lists them all.
+`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` and `lane exit` require `--actor`. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
+
+## Full mode: one root, two desks
+
+In full mode the workspace is one git repository, the root, that records each member by its own commit, and a change in a member is committed and pushed from the root. Two people (or two agents) each hold a clone of the root and move work between them with `gr2 push` and `gr2 pull`. Every command below was run, in this order, against two member repositories and one empty repository for the root. `$API` and `$WEB` stand for your members' URLs and `$ROOT` for the empty repository's URL.
+
+On desk A, make the root; it clones each member into it:
+
+```bash
+gr2 store init --mode full ~/full --clone api=$API --clone web=$WEB
+cd ~/full
+```
+
+Edit a file in `api` (say `api/README`), then commit it from the root, give the root its remote, and push:
+
+```bash
+gr2 commit -a -m "api: first change"    # -a stages each member's tracked changes, as git commit -a does
+git remote add origin $ROOT              # the new root has no remote yet
+gr2 push
+```
+
+On desk B, join by cloning the root and putting each member at what desk A pushed:
+
+```bash
+git clone $ROOT ~/full-b
+cd ~/full-b
+gr2 checkout                             # the first time, also fetches the names gr2 keeps beside main
+```
+
+A plain `git clone` brings the root's `main` but not the names gr2 keeps beside it. `gr2 checkout` fetches them from `origin` the first time and puts each member at its pin, with desk A's change applied and staged, not committed; `gr2 pull` and `gr2 push` fetch them too. Until a clone has them, `gr2 status` and `gr2 commit` refuse (exit 4) and name `gr2 checkout` as the step.
+
+Back on desk A, edit a file in `web`, then commit and push:
+
+```bash
+cd ~/full
+gr2 commit -a -m "web: a change"
+gr2 push
+```
+
+On desk B, pull brings desk A's change to `web` into the checkout:
+
+```bash
+cd ~/full-b
+gr2 pull
+```
+
+Desk B edits `api`, commits and pushes, and desk A pulls it:
+
+```bash
+gr2 commit -a -m "api: a change from desk B"
+gr2 push
+cd ~/full
+gr2 pull
+```
+
+`gr2 push` refuses when the root's remote has moved since your last pull, and pushes nothing; pull, then push again. `gr2 pull` refuses while any member holds work not yet in a commit, and pulls nothing; commit it with `gr2 commit -a` first. `gr2 checkout` and `gr2 pull` are listed by `gr2 help -a`.
 
 ## What works today, and what is not there yet
 
@@ -90,24 +156,73 @@ Not there yet:
 - `gr2 --help` and some verb output still say "prototype" in places; the wording is being cleaned up as verbs land.
 - The Rust `gr` (gr1) still owns `spawn`, `fleet`, and `manifest` until their gr2 ports land. Everything else — workspace sync, lanes, the multi-repo slice, its review — is gr2's job; if a verb is missing or wrong there, that is a bug worth reporting, not a reason to reach for gr1.
 
+## How it was checked
+
+Everything here is a check you can run yourself from a clone of this repository.
+
+- **The walk.** The [first five minutes](#first-five-minutes) above is the
+  check behind "What works today": run it in an empty directory and compare.
+- **The test suite.** From the repository root:
+
+  ```bash
+  pip install -e "gr2[dev]"
+  cd gr2 && pytest
+  ```
+
+  This collects `gr2/tests` and `gr2/gr2/overlay/tests` (the `testpaths` in
+  `gr2/pyproject.toml`, which are relative to `gr2/`).
+- **On every push and pull request.** The `CI` workflow
+  (`.github/workflows/ci.yml`) runs on pushes and pull requests to `main`,
+  `dev` and `release/*`. Its `gr2_python` job runs the same suite on
+  Python 3.11 (the floor in `requires-python`) and 3.13, split into six
+  shards by test file. To run one shard locally:
+  `cd gr2 && GR2_TEST_SHARD=1/6 pytest`. `gr2/tests/test_ci_shards.py`
+  checks that the six shards together cover the whole suite.
+- **No stale bytecode.** After the tests, CI runs
+  `./scripts/check-no-orphan-pyc.sh`, which fails on a `.pyc` with no
+  source beside it, and `./scripts/check-no-orphan-pyc-selftest.sh`, which
+  proves that check can fail.
+- **One summary check.** The `CI` job at the end of the workflow needs every
+  job above it.
+- **Lint is reported, not gated.** `cd gr2 && ruff check .` uses the same
+  config as CI; CI prints its findings but does not fail on them yet.
+
 ## Commands
+
+The everyday commands, what `gr2 --help` shows. `gr2 help <command>` prints any command's own help, as `git help <command>` does.
 
 | Group | Verbs |
 |---|---|
+| (top level) | branch, add, commit, push, status, update, footprint |
+| `lane` | create, enter, exit, list, push, remove |
+| `store` | init, add, commit, check, push, status, materialize |
+| `review` | open, run, pin, publish, receive, show, stamp, merge, update, close |
+| `pr` | create, status, merge, view |
+| `check` | run, show, set |
+| `sync` | status, run |
+
+### Plumbing
+
+What scripts, CI and other gr2 verbs call. These are hidden from `gr2 --help`, listed by `gr2 help -a`, and each runs by its full name.
+
+| Group | Verbs |
+|---|---|
+| (top level) | change, plan, apply, prune, checkout, pull, follow, pin, promote, record |
 | `workspace` | init, init-from-topology, materialize, status, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
 | `spec` | show, validate |
-| `lane` | create, enter, exit, show, resolve, bind, lease, list, push, remove |
-| (top level) | branch, add, commit, push, prune, status, plan, apply, update |
-| `sync` | status, run |
-| `pr` | create, status, checks, merge, view |
-| `check` | run, show, set |
-| `proto` | json |
-| `review` | open, close, checkout-pr, read-pr, run, check, pin, publish, receive, verify, show, stamp, merge, update, repin, create-project, bind, approve, rebind, stamps, merged, blockers, list |
+| `lane` | show, resolve, bind, lease |
+| `sync` | wait |
+| `pr` | checks |
+| `review` | check, checkout-pr, read-pr, verify, repin, create-project, stamps, merged, blockers, list |
+| `store` | log, diff, checkout, migrate, migrate-reviews |
 | `exec` | status, run |
 | `repo` | status, projection-run |
 | `hooks` | trust, revoke, status, show, run |
-| `store` | init, commit, check, push, status, log, diff, checkout, materialize, migrate, migrate-reviews |
-| `target`, `config` | stored PR target; config overlays |
+| `proto` | json |
+| `target` | set, show, unset |
+| `config` | show, apply, restore |
+
+`gr2 change` commits and branches every changed member in one command, at the same safety as git itself. It refuses before any write when a member cannot take the change, and on a failure or an interrupt it undoes the members it touched, in reverse order.
 
 Every `store` verb names its workspace with `-C/--root <root>`, else reads the current directory.
 
@@ -140,7 +255,9 @@ gr2 review stamp <lane>
 The author recorded by the pin, and anyone who authored a commit in its range,
 cannot stamp it. A stamp records an approval; approver names are self-declared and receipts say `signed: false`.
 Repeated stamps by the same name count once. A moved head needs a new pin
-and fresh stamps. Signing is not implemented by these commands.
+and fresh stamps. Signing is not implemented by these commands. `review stamps` still counts
+stamps on a pin whose feature branch has moved, and says so per member (`moved_since_pin`, `null` when
+unreadable) with one stderr line, since `blockers` and `merge` will refuse it.
 
 The workspace's `grip.toml` sets the number required before merging:
 
@@ -176,7 +293,7 @@ in the same JSON payload, and a missing reviewer remains a reported status with 
 A bare `gr2 review open <workspace>` uses the workspace's sole pinned review. Its default directory is `<workspace>.review/<sha8>` in the workspace's parent directory, and the command announces that path on stderr. Give `--lane-dir` to choose another location.
 
 New pinned reviews record the author's Git `user.name` from the workspace root.
-Set it with `git config user.name 'Your Name'` there if Git has no configured name.
+If Git has no configured name, run `export GIT_AUTHOR_NAME='Your Name'` (this shell only) or `git config --global user.name 'Your Name'`.
 `review show --json` and `review verify --json` include this author; older pinned reviews
 remain readable without an author field, and reading them does not invent one.
 
@@ -313,12 +430,26 @@ branch on each remote that still sits at the reviewed base, and prints what it r
 branches sit there, it asks for `--into`. It merges only if every member's remote feature
 branch is still the reviewed head, the target is still the reviewed base, and the exact-head check
 passes. If any member fails that preflight, nothing is pushed. Merges are separate pushes, not atomic
-across repos: a member that moves after an earlier member was pushed is refused, and the run exits 4.
+across repos: a member that moves after an earlier member was pushed is refused, and the run exits 4. That
+member's `next` is the recovery that reaches exit 0, in the order it runs. A check over the moved branch
+(`gr2 check set --at-remote-heads`) passes but never moves the pin, so the same review still exits 4, and a new pin
+over every member is refused (`base_not_live_head`: the merged members' target moved). So commit a new head on that
+member, pin that member alone before you push, push, publish, check, and `gr2 review merge` the new review.
+
+A push the remote refuses (for example a hook) half-lands the same way: the earlier member stays merged,
+the refused one stays at its base, the receipt shows that member's `push_error`, and the run exits 4.
+`gr2 review merged` reports which members landed and also exits 4. To finish, clear the cause and rerun the
+same `gr2 review merge`: a member already merged is reported `already_merged` and not merged again, and the
+rest go through the same preflight. When the merge requires approvals, `gr2 review stamp` the same review
+before the rerun if the review is not stamped yet: it stamps while any member has yet to land. A member whose branch moved meanwhile is refused by that preflight with a
+`next:` step in the receipt, its target does not move, and the run still exits 4.
 
 Exit codes:
 - 0: all merged;
 - 3: none merged (refused);
 - 4: partial or unknown.
+
+At exit 4, when at least one member landed and the run is not complete (another member did not land, or a landed member carries a refusal code), gr2 also prints one line to stderr after the JSON receipt, in the shape `partial: merged <key> (<sha12>); not merged <key> (<reason>); not known <key> (<reason>)`, where a merged member that carries a refusal code shows it beside the sha as `<key> (<sha12>; <code>)` (a member stranded or left unmeasured after its merge), `<reason>` is the member's refusal code (or, if it has none, `no refusal code` for a member not merged and `unknown` for a member not known), several members are joined by `, `, and a side with no members is left out. `not known` holds each member the run never measured and each whose push went unconfirmed (`push_unconfirmed`: it may still land). When the run measured no member at all (the pinned review could not be read), the line is `partial: nothing measured (<code>)`, naming the receipt's refusal code; the receipt stays the record.
 
 A review id, `--from` and `--into` override the defaults. Zero or several matching pinned reviews, or members on
 different branches, refuse and name the value to pass.

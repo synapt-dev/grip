@@ -84,8 +84,12 @@ MIN_ARGS = 95
 
 # 56 -> 57: `review list` prints one row per pinned review, `[{id, pinned_at}]`, the same JSON with or without
 # --json. The shape table is the store group's, so this review verb joins the residual as `lane push` did.
+# 57 -> 58: `footprint --json` emits `{kind: gr2-footprint, workspace, complete, rows, totals}`; the shape table is the store
+# group's, so this top-level verb joins the residual.
+# 58 -> 59: `review lanes --json` prints one row per allocation record, `[{record, age_seconds, status, ...}]`. The
+# shape table is the store group's, so this review verb joins the residual as `review list` did.
 
-JSON_VERBS_PENDING = 57
+JSON_VERBS_PENDING = 59
 
 # The kinds a stranger BUILDS ON INDEPENDENTLY: a verb, a flag, a positional
 # and an exit code are each actionable on their own -- a caller writes
@@ -498,11 +502,11 @@ def test_api_dump_carries_every_store_exit_code() -> None:
         f"  missing: {sorted(want - got)}\n"
         f"  extra:   {sorted(got - want)}"
     )
-    # The store group is still moving, so its exit table is may-change with its
-    # verbs rather than stable on its own. Marking it stable here would promise
-    # the codes while the verbs that return them are not yet promised.
+    # The exit table travels with the store verbs' stability. With the help-surface
+    # cut, the store verbs `gr2 --help` shows (init, status, check, push, materialize)
+    # are stable for 2.x, and the codes they return are promised with them.
     store_markers = {marker for kind, label, marker in rows if kind == "exit" and label.startswith("store ")}
-    assert store_markers == {"may-change"}, (
+    assert store_markers == {"stable"}, (
         f"the store exit table must travel with the store verbs' stability, "
         f"found {sorted(store_markers)}"
     )

@@ -23,10 +23,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from pathlib import Path
+import warnings
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from gr2.python_cli import clone_exec
+from gr2.python_cli import review as review_mod
 from gr2.python_cli.gitops import remote_origin_url
 from gr2.python_cli.review import (
     ReviewError,
@@ -44,6 +46,15 @@ from gr2.python_cli.review_records import (
     review_record_pointer_path,
     review_record_paths,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_runner_author_name(monkeypatch):
+    """A PR-lane stamp reads its approver from GIT_AUTHOR_NAME before the lane's user.name, and git authors these
+    rows' commits from it too, so a runner that sets it would win over the names these rows set; drop it, and let
+    a row that is about the variable set it itself."""
+    monkeypatch.delenv("GIT_AUTHOR_NAME", raising=False)
+
 
 _HEX40 = re.compile(r"\A[0-9a-f]{40}\Z")
 
@@ -923,6 +934,98 @@ def test_checking_out_a_pr_again_after_its_head_moved_refuses_and_names_close(re
     assert not lane.exists()
 
 
+def _merged_pr_world(world, monkeypatch):
+    """The checkout-pr world after the PR merged: main holds a merge commit containing the PR head and moved one
+    commit past it, the merged branch is deleted, and the fetch makes pr/7 at the PR head again."""
+    ws, app_mod = _checkout_pr_world(world, monkeypatch)
+    source, head = world["source"], world["head_sha"]
+    _run(source, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge pr 7",
+         world["review_branch"])
+    (source / "after.txt").write_text("main moved past the merge\n")
+    _run(source, "add", "after.txt")
+    _run(source, "commit", "-q", "-m", "after the merge")
+    _run(source, "push", "-q", "origin", "main")
+    _run(source, "branch", "-D", world["review_branch"])
+
+    def fetch(*_args):
+        _run(source, "branch", world["review_branch"], head)
+        return world["review_branch"]
+
+    monkeypatch.setattr(app_mod, "_prepare_review_branch", fetch)
+    tip = _run(source, "rev-parse", "main")
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", head, "main"], cwd=source).returncode == 0
+    assert tip != head
+    return ws, app_mod
+
+
+def test_checkout_pr_of_a_merged_pr_opens_at_its_head_and_close_drops_it(review_world, monkeypatch):
+    """A merged PR's head is an ancestor of its target. The lane still starts at that head (start "local"), the
+    record names it, and close drops the lane. Goes red if the seed is dropped because the target contains it
+    (the lane lands on the live tip and checkout-pr refuses)."""
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+
+    world = review_world
+    ws, app_mod = _merged_pr_world(world, monkeypatch)
+    runner = CliRunner()
+    made = runner.invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7", "--json"])
+    assert made.exit_code == 0, (made.output, made.exception)
+    shown, _end = json.JSONDecoder().raw_decode(made.output[made.output.index("{\n"):])  # a behind line follows
+    lane = Path(shown["lane_repo_root"])
+    assert _run(lane, "rev-parse", "HEAD") == world["head_sha"]
+    record = read_review_record(review_record_paths(ws, "atlas", "review-7", "grip", lane), notice=lambda _l: None)
+    assert record["head"] == world["head_sha"]
+    fork_base = lanes.load_lane_doc(ws, "atlas", "review-7")["fork_base"]["grip"]
+    assert (fork_base["sha"], fork_base["start"]) == (world["head_sha"], "local")
+    closed = runner.invoke(app_mod.app, ["review", "close", str(ws), "atlas", "grip", "7"])
+    assert closed.exit_code == 0, (closed.output, closed.exception)
+    assert not lane.exists()
+
+
+def test_checkout_pr_of_an_open_pr_still_starts_at_its_head_local(review_world, monkeypatch):
+    """An open PR's head is not in its target: the lane starts at that head, start "local", as before."""
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+
+    world = review_world
+    ws, app_mod = _checkout_pr_world(world, monkeypatch)
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", world["head_sha"], "main"],
+                          cwd=world["source"]).returncode == 1
+    made = CliRunner().invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7", "--json"])
+    assert made.exit_code == 0, (made.output, made.exception)
+    lane = Path(json.loads(made.output[made.output.index("{\n"):])["lane_repo_root"])
+    assert _run(lane, "rev-parse", "HEAD") == world["head_sha"]
+    fork_base = lanes.load_lane_doc(ws, "atlas", "review-7")["fork_base"]["grip"]
+    assert (fork_base["sha"], fork_base["start"]) == (world["head_sha"], "local")
+
+
+def test_checkout_pr_of_a_merged_pr_whose_lane_is_not_at_its_head_still_refuses(review_world, monkeypatch):
+    """Keeping the seed does not loosen the record: a lane that ends up off the fetched head is refused (rc 2, no
+    Traceback), no record is written, and the lane and the pr/7 branch this call made are both removed."""
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+
+    world = review_world
+    ws, app_mod = _merged_pr_world(world, monkeypatch)
+    real_start = app_mod._start_lane_branch
+
+    def start_one_back(repo_name, repo, branch, *args, **kwargs):
+        started = real_start(repo_name, repo, branch, *args, **kwargs)
+        _run(repo, "checkout", "-q", "-B", branch, "HEAD~1")
+        return started
+
+    monkeypatch.setattr(app_mod, "_start_lane_branch", start_one_back)
+    made = CliRunner().invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert made.exit_code == 2, (made.output, made.exception)
+    assert "not the fetched PR head" in made.output and "Traceback" not in made.output, made.output
+    lane = lanes.lane_dir(ws, "atlas", "review-7") / "repos" / "grip"
+    paths = review_record_paths(ws, "atlas", "review-7", "grip", lane)
+    assert not paths.current.exists() and not paths.legacy.exists()
+    assert not lanes.lane_dir(ws, "atlas", "review-7").exists()
+    assert subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{world['review_branch']}"],
+                          cwd=world["source"]).returncode == 1
+
+
 def test_checkout_pr_asks_the_platform_it_is_given_for_the_pr_base(review_world, monkeypatch):
     """The base comes from the platform adapter `--platform` names, as for `review open`; github is only the
     default. A `--branch` checkout asks it too."""
@@ -1009,6 +1112,7 @@ def test_stamp_on_a_checkout_pr_lane_binds_the_approval_to_repo_and_head(review_
     assert stamped.exit_code == 0, (stamped.output, stamped.exception)
     result = json.loads(stamped.output)
     assert (result["repo"], result["head"], result["count"]) == (record["repo"], world["head_sha"], 1)
+    assert result["counts_toward_merge"] is False, result  # no merge reads a PR-lane stamp
     back = approvals.pr_lane_approvals(lane)
     assert back["count"] == 1 and back["head"] == world["head_sha"] and back["repo"] == record["repo"]
     assert [(link["approver"]["name"], link["head"]) for link in back["links"]] == [("Reviewer", world["head_sha"])]
@@ -1032,6 +1136,261 @@ def test_stamp_on_a_checkout_pr_lane_whose_head_moved_refuses(review_world, monk
     assert approvals.pr_head_approvals(world["source"], "any", world["head_sha"])["tip"] is None
 
 
+def test_stamp_by_the_pr_author_on_their_own_checkout_pr_lane_refuses_self_approval(review_world, monkeypatch):
+    """The PR head's author may not stamp it, as on a pinned review; nothing is stamped and the next line is the
+    PR lane's own (a different approver's lane), not a bind's receive."""
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    _run(lane, "config", "user.name", "t")  # the author of the PR head
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 2, (stamped.output, stamped.exception)
+    assert "self_approval" in stamped.output and "gr2 review stamp <their-lane>" in stamped.output, stamped.output
+    assert "review receive" not in stamped.output, stamped.output
+    assert approvals.pr_head_approvals(world["source"], "any", world["head_sha"])["tip"] is None
+
+
+def _lane_commit(lane, author, name):
+    (lane / f"{name}.txt").write_text(name + "\n")
+    _run(lane, "add", f"{name}.txt")
+    _run(lane, "-c", f"user.name={author}", "-c", "user.email=a@a", "commit", "-q", "-m", name)
+    return _run(lane, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("case", ["range_author", "head_author_empty_range", "other_control"])
+def test_pr_lane_self_approval_reads_the_head_and_every_range_author(review_world, monkeypatch, case):
+    """Any commit author in base..head refuses, not only the head's; the head's author refuses even when the
+    range is empty; a name in neither stamps (rc 0 control)."""
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    base = world["head_sha"]
+    _lane_commit(lane, "Range Author", "mid")
+    head = _lane_commit(lane, "Head Author", "tip")
+    if case == "head_author_empty_range":
+        base = head
+    real = approvals.pr_lane_record
+    monkeypatch.setattr(approvals, "pr_lane_record", lambda l: {**real(l), "base": base, "head": head})
+    name = {"range_author": "Range Author", "head_author_empty_range": "Head Author", "other_control": "Reviewer"}
+    _run(lane, "config", "user.name", name[case])
+    if case == "other_control":
+        assert approvals.approve_pr_lane(lane)["count"] == 1
+        return
+    with pytest.raises(approvals.ApprovalRefused, match="^self_approval$"):
+        approvals.approve_pr_lane(lane)
+    assert approvals.pr_head_approvals(world["source"], "any", head)["tip"] is None
+
+
+def test_pr_lane_option_shaped_base_in_the_record_is_a_revision_not_an_option(review_world, monkeypatch, tmp_path):
+    """The record's base reaches git log as a revision: an option-shaped base refuses and writes no file."""
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    out = tmp_path / "out"
+    real = approvals.pr_lane_record
+    monkeypatch.setattr(approvals, "pr_lane_record", lambda l: {**real(l), "base": f"--output={out}"})
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_unmeasurable"):
+        approvals.approve_pr_lane(lane)
+    assert not list(tmp_path.glob("out*")), list(tmp_path.glob("out*"))
+    assert approvals.pr_head_approvals(world["source"], "any", world["head_sha"])["tip"] is None
+
+
+# The pinned lane's name rule (approvals.check_approver_name) is gitops.unsafe_in_name: it refuses C0, DEL, the
+# C1 controls (U+009B is a one-character CSI on terminals that honour 8-bit controls), the bidi controls such as
+# U+202E, the line and paragraph separators and the zero-width space; ZWNJ and ZWJ, a no-break space and a plain
+# accented letter inside the name pass it, so the checkout-pr stamp applies the same rule.
+@pytest.mark.parametrize("char, refused", [
+    (chr(9), True), (chr(127), True), (chr(1), True), (chr(10), True), (chr(0x2028), True), (chr(0x200B), True),
+    (chr(0x9B), True), (chr(0x85), True), (chr(0x80), True), (chr(0x9F), True), (chr(0xA0), False), (chr(0xEB), False),
+    (chr(0x202E), True), (chr(0x200D), False), (chr(0x200C), False),
+], ids=["tab", "del", "x01", "newline", "u2028", "u200b", "csi", "nel", "u0080", "u009f", "nbsp", "e_diaeresis",
+        "rlo", "zwj", "zwnj"])
+def test_stamp_on_a_checkout_pr_lane_applies_the_pinned_lane_name_rule(review_world, monkeypatch, char, refused):
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    name = "Re" + char + "viewer"
+    subprocess.run(["git", "-C", str(lane), "config", "user.name", name], check=True)
+    assert subprocess.run(["git", "-C", str(lane), "config", "user.name"], capture_output=True,
+                          text=True, check=True).stdout[:-1] == name
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    back = approvals.pr_head_approvals(world["source"], approvals.pr_lane_record(lane)["repo"], world["head_sha"])
+    if refused:
+        assert stamped.exit_code == 2, (stamped.output, stamped.exception)
+        assert stamped.output.splitlines()[0] == "approval_chain_broken: invalid approver name", stamped.output
+        assert back["tip"] is None
+    else:
+        assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+        assert [link["approver"]["name"] for link in back["links"]] == [name]
+
+
+def test_stamp_on_a_checkout_pr_lane_reads_git_author_name_before_the_lane_user_name(review_world, monkeypatch):
+    """The PR-lane stamp reads the approver as the pin and the pinned stamp do (grip.review_author_name): under
+    GIT_AUTHOR_NAME=a with the lane's user.name=b it records a, so one person is one approver on both lanes."""
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    _run(lane, "config", "user.name", "Lane Name")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Env Name")
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+    back = approvals.pr_head_approvals(world["source"], approvals.pr_lane_record(lane)["repo"], world["head_sha"])
+    assert [link["approver"]["name"] for link in back["links"]] == ["Env Name"], back
+
+
+def test_stamp_on_a_checkout_pr_lane_with_no_approver_name_says_what_to_set(review_world, monkeypatch):
+    """With GIT_AUTHOR_NAME unset (the autouse fixture) and the lane's user.name empty, the PR-lane stamp refuses
+    and names both places the approver is read from, as the pinned stamp's refusal does."""
+    from typer.testing import CliRunner
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    _run(lane, "config", "user.name", "")
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code != 0
+    said = f"{stamped.output}{stamped.exception}"
+    assert "approval_identity_missing" in said and "GIT_AUTHOR_NAME" in said and "user.name" in said, said
+
+
+def _plant_pr_lane_stamp(store, link, parent):
+    """Write a checkout-pr stamp the way approve_pr_lane does, without its name check (an older writer)."""
+    from gr2.python_cli import approvals
+
+    blob = subprocess.run(["git", "-C", str(store), "hash-object", "-w", "--stdin"], input=approvals.canonical(link),
+                          capture_output=True, text=True, check=True).stdout.strip()
+    tree = subprocess.run(["git", "-C", str(store), "mktree"], input=f"100644 blob {blob}\tapproval.json\n",
+                          capture_output=True, text=True, check=True).stdout.strip()
+    commit = _run(store, "commit-tree", tree, "-p", parent, "-m", "Approve")
+    _run(store, "update-ref", approvals.PR_PREFIX + link["head"], commit, parent)
+
+
+# A pinned link whose approver name breaks the rule makes _walk refuse the whole chain; a checkout-pr stamp
+# read back from the member clone is refused the same way, even beside a good stamp.
+@pytest.mark.parametrize("char, refused", [
+    (chr(9), True), (chr(127), True), (chr(1), True), (chr(10), True), (chr(0x2028), True),
+], ids=["tab", "del", "x01", "newline", "u2028"])
+def test_reading_a_checkout_pr_stamp_applies_the_pinned_lane_name_rule(review_world, monkeypatch, char, refused):
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+    repo = approvals.pr_lane_record(lane)["repo"]
+    good = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+    assert good["count"] == 1, good
+    name = "Re" + char + "viewer"
+    _plant_pr_lane_stamp(world["source"], {
+        **good["links"][0], "approver": {"name": name, "key_id": ""}}, good["tip"])
+    root = {"review_id": "gr:" + "0" * 64, "author": "Author A", "members": []}
+    pinned = {**root, "schema": approvals.SCHEMA, "approver": {"name": name, "key_id": ""}, "verdict": "approve",
+              "prev": "0" * 64, "created_at": "2026-01-01T00:00:00Z"}
+    if refused:
+        with pytest.raises(approvals.ApprovalRefused) as walked:
+            approvals._validate_link(pinned, root, set())
+        with pytest.raises(approvals.ApprovalRefused) as read:
+            approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+        assert str(read.value) == str(walked.value) == "approval_chain_broken: invalid approver name"
+        again = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+        assert again.exit_code == 2, (again.output, again.exception)
+        assert again.output.splitlines()[0] == "approval_chain_broken: invalid approver name", again.output
+    else:
+        back = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+        assert [link["approver"]["name"] for link in back["links"]] == ["Reviewer", name] and back["count"] == 2
+
+
+# A stamp whose approver is not a {name, key_id} object has no name to check; it is refused by the same name,
+# never an AttributeError out of the read.
+@pytest.mark.parametrize("approver", ["Reviewer2", None, {"key_id": ""}], ids=["string", "none", "no_name"])
+def test_reading_a_checkout_pr_stamp_whose_approver_is_not_an_object_refuses(review_world, monkeypatch, approver):
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+    repo = approvals.pr_lane_record(lane)["repo"]
+    good = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+    _plant_pr_lane_stamp(world["source"], {**good["links"][0], "approver": approver}, good["tip"])
+    with pytest.raises(approvals.ApprovalRefused) as read:
+        approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+    assert str(read.value) == "approval_chain_broken: invalid approver name"
+    again = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert again.exit_code == 2 and isinstance(again.exception, SystemExit), (again.output, again.exception)
+    assert again.output.splitlines()[0] == "approval_chain_broken: invalid approver name", again.output
+
+
+# A planted bad stamp is a loud, clearable stop. The refusal names the PR-lane ref and the commit
+# holding the bad stamp, never the bad name itself, and the printed next step, run as printed, clears it.
+def test_a_bad_checkout_pr_stamp_refusal_names_the_ref_and_commit_and_its_next_step_clears_it(review_world, monkeypatch):
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+    from gr2.python_cli.next_steps import _shown
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+    repo = approvals.pr_lane_record(lane)["repo"]
+    good = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+    name = "Re\nnext: forged\x1b[2Jviewer"
+    _plant_pr_lane_stamp(world["source"], {**good["links"][0], "approver": {"name": name, "key_id": ""}}, good["tip"])
+    ref = approvals.PR_PREFIX + world["head_sha"]
+    bad = _run(world["source"], "rev-parse", ref)
+    again = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert again.exit_code == 2, (again.output, again.exception)
+    lines = again.output.splitlines()
+    assert len(lines) == 2 and lines[0] == "approval_chain_broken: invalid approver name", again.output
+    assert lines[1].startswith("next: ") and f"commit {bad} on {_shown(ref)}" in lines[1], again.output
+    assert "forged" not in again.output and "\x1b" not in again.output, again.output
+    command = lines[1].split("then stamp it again: ", 1)[1]
+    assert command.startswith("git -C "), command
+    subprocess.run(command, shell=True, check=True)
+    assert subprocess.run(["git", "-C", str(world["source"]), "rev-parse", "--verify", "-q", ref]).returncode == 1
+    cleared = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert cleared.exit_code == 0 and json.loads(cleared.output)["count"] == 1, (cleared.output, cleared.exception)
+
+
+# The printed delete names the tip it saw. A good stamp that lands after the refusal is printed moves
+# the ref, so the printed command must refuse and leave every ref where it was, deleting nothing.
+def test_a_bad_checkout_pr_stamp_next_step_refuses_once_a_later_stamp_moved_the_ref(review_world, monkeypatch):
+    from typer.testing import CliRunner
+    from gr2.python_cli import approvals
+
+    world = review_world
+    ws, app_mod, lane = _checked_out_lane(world, monkeypatch)
+    stamped = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert stamped.exit_code == 0, (stamped.output, stamped.exception)
+    repo = approvals.pr_lane_record(lane)["repo"]
+    good = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
+    name = "Re\nnext: forged\x1b[2Jviewer"
+    _plant_pr_lane_stamp(world["source"], {**good["links"][0], "approver": {"name": name, "key_id": ""}}, good["tip"])
+    ref = approvals.PR_PREFIX + world["head_sha"]
+    bad = _run(world["source"], "rev-parse", ref)
+    again = CliRunner().invoke(app_mod.app, ["review", "stamp", str(lane)])
+    assert again.exit_code == 2, (again.output, again.exception)
+    command = again.output.splitlines()[1].split("then stamp it again: ", 1)[1]
+    _plant_pr_lane_stamp(world["source"], {**good["links"][0], "approver": {"name": "Later", "key_id": ""}}, bad)
+    moved = _run(world["source"], "rev-parse", ref)
+    assert moved != bad
+    listed = ["git", "-C", str(world["source"]), "for-each-ref", "--format=%(refname) %(objectname)"]
+    before = subprocess.run(listed, capture_output=True, text=True, check=True).stdout
+    ran = subprocess.run(command, shell=True, capture_output=True, text=True)
+    assert ran.returncode != 0 and "cannot lock ref" in ran.stderr and "expected" in ran.stderr, (ran.returncode, ran.stderr)
+    assert subprocess.run(listed, capture_output=True, text=True, check=True).stdout == before
+    assert _run(world["source"], "rev-parse", ref) == moved
+
+
 def test_a_pr_lane_approval_outlives_review_close_and_reads_back_by_repo_and_head(review_world, monkeypatch):
     """The approval lives in the workspace's clone of the repo, not the lane, so closing the lane keeps it."""
     from typer.testing import CliRunner
@@ -1048,3 +1407,194 @@ def test_a_pr_lane_approval_outlives_review_close_and_reads_back_by_repo_and_hea
     back = approvals.pr_head_approvals(world["source"], repo, world["head_sha"])
     assert back["count"] == 1 and [link["approver"]["name"] for link in back["links"]] == ["Reviewer"], back
     assert approvals.pr_head_approvals(world["source"], repo, world["base_sha"])["count"] == 0
+
+
+def test_canonical_identity_reads_a_file_url_as_its_path(tmp_path, monkeypatch):
+    repo = tmp_path / "bare.git"
+    repo.mkdir()
+    monkeypatch.chdir(tmp_path)
+    as_path = canonical_source_identity(str(repo), allow_local=True)
+    assert as_path == f"local:{repo.resolve()}"
+    # the same repository spelled as a file:// URL is the same identity
+    assert canonical_source_identity(f"file://{repo}", allow_local=True) == as_path
+    assert canonical_source_identity(f"file://localhost{repo}", allow_local=True) == as_path
+    # control: a relative path still resolves against cwd
+    assert canonical_source_identity("bare.git", allow_local=True) == as_path
+
+
+def test_canonical_identity_refuses_a_file_url_naming_another_host():
+    # file://host/p names a path on another machine; resolving it here would
+    # alias whatever sits at /p on this one
+    with pytest.raises(ReviewError, match="names host 'elsewhere'"):
+        canonical_source_identity("file://elsewhere/some/bare.git", allow_local=True)
+    with pytest.raises(ReviewError, match="not a canonical GitHub source"):
+        canonical_source_identity("file:///some/bare.git")
+
+
+class _WindowsPath(PureWindowsPath):
+    # a Windows path that resolves to itself, so the rows can run off Windows
+    def resolve(self):
+        return self
+
+
+@pytest.mark.parametrize(
+    ("url", "want"),
+    [("file:///C:/p", r"local:C:\p"), ("file:///C:/a%20b", r"local:C:\a b")],
+)
+def test_canonical_identity_reads_a_file_url_as_a_windows_path(url, want, monkeypatch):
+    # force the Windows reading of a URL path; a drive-letter URL is C:\p, not /C:/p
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import nturl2path
+    # canonical_source_identity imports url2pathname at the call, so patch it where it is imported from
+    monkeypatch.setattr("urllib.request.url2pathname", nturl2path.url2pathname)
+    monkeypatch.setattr(review_mod, "Path", _WindowsPath)
+    assert canonical_source_identity(url, allow_local=True) == want
+
+
+@pytest.mark.parametrize("mark", ["#", "?"])
+def test_canonical_identity_keeps_a_hash_or_query_mark_in_a_file_url_path(mark, tmp_path):
+    # git reads '#' and '?' in a file:// path literally, so a#1.git and a#2.git are two repos,
+    # and each one's URL and path spellings must be one identity
+    ids = []
+    for name in (f"a{mark}1.git", f"a{mark}2.git"):
+        repo = tmp_path / name
+        repo.mkdir()
+        from_url = canonical_source_identity(f"file://{repo}", allow_local=True)
+        assert from_url == canonical_source_identity(str(repo), allow_local=True)
+        ids.append(from_url)
+    assert ids[0] != ids[1]
+
+
+def test_canonical_identity_accepts_an_upper_case_localhost(tmp_path):
+    # a host name is case-insensitive; LOCALHOST is this machine like localhost
+    assert canonical_source_identity(f"file://LOCALHOST{tmp_path}", allow_local=True) == f"local:{tmp_path.resolve()}"
+
+
+@pytest.mark.parametrize("prefix", ["file:///", "file://localhost/"])
+def test_canonical_identity_refuses_a_file_url_with_an_extra_slash(tmp_path, prefix):
+    # git accepts file:////p and file://localhost//p; url2pathname('//p')
+    # raises URLError, which must surface as a refusal, not a traceback
+    with pytest.raises(ReviewError):
+        canonical_source_identity(f"{prefix}{tmp_path}", allow_local=True)
+
+
+# ---- a refused checkout-pr rolls back only what THIS call made, and only when it holds no work
+
+
+def _refusing_checkout_pr_world(world, monkeypatch, *, branch_made_here=True, on_refuse=None):
+    """checkout-pr whose last check refuses (the real ReviewError type) after the lane is written. With
+    ``branch_made_here`` the source has no pr/7 until the call's own branch step makes it."""
+    from gr2.python_cli import review as review_mod
+
+    ws, app_mod = _checkout_pr_world(world, monkeypatch)
+    source = world["source"]
+    if branch_made_here:
+        _run(source, "branch", "-D", world["review_branch"])
+
+        def make_branch(*args):
+            _run(source, "branch", world["review_branch"], world["head_sha"])
+            return world["review_branch"]
+
+        monkeypatch.setattr(app_mod, "_prepare_review_branch", make_branch)
+
+    def refuse(record, **kw):
+        if on_refuse is not None:
+            on_refuse(kw["lane_repo_root"])
+        raise review_mod.ReviewError("lane HEAD is not the fetched PR head (injected)")
+
+    monkeypatch.setattr(review_mod, "record_checked_out_pr_lane", refuse)
+    return ws, app_mod
+
+
+def _has_branch(repo: Path, name: str) -> bool:
+    return subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "-q", f"refs/heads/{name}"]).returncode == 0
+
+
+def test_a_refused_checkout_pr_removes_the_lane_and_branch_it_made(review_world, monkeypatch):
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+
+    world = review_world
+    ws, app_mod = _refusing_checkout_pr_world(world, monkeypatch)
+    made = CliRunner().invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert made.exit_code == 2, (made.output, made.exception)
+    assert "refused: lane HEAD is not the fetched PR head (injected)" in made.output, made.output
+    assert not lanes.lane_file(ws, "atlas", "review-7").exists(), made.output
+    assert not lanes.lane_dir(ws, "atlas", "review-7").exists(), made.output
+    assert not (ws / "agents" / "atlas" / "lanes" / "review-7").exists(), made.output
+    assert not _has_branch(world["source"], "pr/7"), made.output
+
+
+def test_a_refused_checkout_pr_keeps_a_branch_it_did_not_make(review_world, monkeypatch):
+    from typer.testing import CliRunner
+
+    world = review_world
+    ws, app_mod = _refusing_checkout_pr_world(world, monkeypatch, branch_made_here=False)
+    before = _run(world["source"], "rev-parse", "refs/heads/pr/7")
+    made = CliRunner().invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert made.exit_code == 2, (made.output, made.exception)
+    assert _has_branch(world["source"], "pr/7"), made.output
+    assert _run(world["source"], "rev-parse", "refs/heads/pr/7") == before
+
+
+def test_a_refused_checkout_pr_keeps_a_lane_with_work(review_world, monkeypatch):
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+
+    world = review_world
+    ws, app_mod = _refusing_checkout_pr_world(
+        world, monkeypatch, on_refuse=lambda lane: (lane / "notes.md").write_text("review notes\n"))
+    made = CliRunner().invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert made.exit_code == 2, (made.output, made.exception)
+    assert lanes.lane_file(ws, "atlas", "review-7").exists(), made.output
+    notes = list((ws / "agents" / "atlas" / "lanes" / "review-7").rglob("notes.md"))
+    assert [p.read_text() for p in notes] == ["review notes\n"], made.output
+    assert f"remove with gr2 lane remove {ws} atlas review-7" in made.output, made.output
+    # The lane is kept for its work; the pr/7 branch this call made still names the fetched head, so it goes.
+    assert not _has_branch(world["source"], "pr/7"), made.output
+
+
+def test_a_refused_checkout_pr_leaves_a_lane_that_existed_before(review_world, monkeypatch):
+    import dataclasses
+    from typer.testing import CliRunner
+    from gr2.prototypes import lane_workspace_prototype as lanes
+    from gr2.python_cli import review as review_mod
+
+    world = review_world
+    ws, app_mod = _checkout_pr_world(world, monkeypatch)
+    runner = CliRunner()
+    first = runner.invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert first.exit_code == 0, (first.output, first.exception)
+    lane_file = lanes.lane_file(ws, "atlas", "review-7")
+    lane_record = lane_file.read_text()
+    checkout = ws / "agents" / "atlas" / "lanes" / "review-7"
+    assert lanes.lane_dir(ws, "atlas", "review-7").is_dir() and checkout.is_dir(), first.output
+    # The real HEAD check refuses: the record names a head the lane is not at.
+    real_record = review_mod.record_checked_out_pr_lane
+    monkeypatch.setattr(review_mod, "record_checked_out_pr_lane",
+                        lambda record, **kw: real_record(dataclasses.replace(record, head="0" * 40), **kw))
+    again = runner.invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert again.exit_code == 2, (again.output, again.exception)
+    # checkout-pr rewrites a pre-existing lane record before its last check (not the rollback), so pin identity.
+    assert lane_file.exists() and [ln for ln in lane_file.read_text().splitlines() if ln.startswith(("lane_name", "owner_unit", "branch"))] == [
+        ln for ln in lane_record.splitlines() if ln.startswith(("lane_name", "owner_unit", "branch"))], again.output
+    assert lanes.lane_dir(ws, "atlas", "review-7").is_dir() and checkout.is_dir(), again.output
+    assert "gr2 lane remove" not in again.output, again.output
+    assert f"gr2 review close {ws} atlas grip 7 --lane review-7" in again.output, again.output
+
+
+def test_footprint_lists_a_lane_checkout_as_the_users(review_world, monkeypatch):
+    from typer.testing import CliRunner
+
+    world = review_world
+    ws, app_mod = _checkout_pr_world(world, monkeypatch)
+    runner = CliRunner()
+    made = runner.invoke(app_mod.app, ["review", "checkout-pr", str(ws), "atlas", "grip", "7"])
+    assert made.exit_code == 0, (made.output, made.exception)
+    out = runner.invoke(app_mod.app, ["footprint", "--json", str(ws)])
+    assert out.exit_code == 0, (out.output, out.exception)
+    rows = json.loads(out.stdout)["rows"]
+    lane = str(ws / "agents" / "atlas" / "lanes" / "review-7")
+    assert [(r["disposition"], r["remove_with"]) for r in rows if r.get("path") == lane] == [
+        ("KEEP-USER", f"gr2 lane remove {ws} atlas review-7")], rows

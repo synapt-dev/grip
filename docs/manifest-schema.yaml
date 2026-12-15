@@ -144,7 +144,8 @@ settings:
   pr_prefix: "[cross-repo]"
 
   # Merge strategy for linked PRs
-  # all-or-nothing: All PRs must merge together or none
+  # all-or-nothing: unless waived, every linked PR's gates are checked before
+  #   any merges; merges are separate, and PRs already merged stay merged (no rollback)
   # independent: Each PR can be merged separately
   merge_strategy: "all-or-nothing"
 

@@ -77,6 +77,42 @@ def test_a_plain_member_key_is_read(record_world, key):
     assert grip.review_row_keys(record_world["author"], commit) == [key]
 
 
+# Names a case-insensitive Windows or macOS checkout resolves to ".git" or ".venv", one group per rule in
+# git's verify_dotfile, is_ntfs_dotgit and is_hfs_dotgit.
+_HFS_IGNORED = "\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u206a\u206b\u206c\u206d\u206e\u206f\ufeff"
+_FILESYSTEM_ALIASES = {
+    "case": [".GIT", ".Git", ".VENV"],
+    "ntfs_trailing": [".git.", ".git ", ".git. .", ".venv "],
+    "ntfs_short_name": ["GIT~1", "git~1", "Git~1. ", "VENV~1", "venv~1"],
+    "ntfs_stream": [".git::$INDEX_ALLOCATION", "git~1:stream", ".venv:x"],
+    "hfs_ignorable": [".g" + c + "it" for c in _HFS_IGNORED] + [_HFS_IGNORED[0] + ".venv"],
+    "control_case": [".GRIP-REVIEW-run.log", ".Grip-Review-open.json"],
+}
+
+
+@pytest.mark.parametrize("key", [pytest.param(k, id=f"{rule}-{i}") for rule, keys in _FILESYSTEM_ALIASES.items()
+                                 for i, k in enumerate(keys)])
+def test_a_member_key_a_filesystem_reads_as_dotgit_or_venv_is_refused(record_world, tmp_path, key):
+    w = record_world
+    assert not grip.plain_member_key(key)
+    commit = _bound_variant(w, key=key)
+    for call, args in ((grip.show_review_commit, ()), (grip.verify_review_commit, ()), (grip.review_row_keys, ()),
+                       (grip.reconstruct_review_lane, (key, tmp_path / "lane"))):
+        with pytest.raises(grip.GripCorruptError, match="member key"):
+            call(w["author"], commit, *args)
+    assert not (tmp_path / "lane").exists()
+
+
+@pytest.mark.parametrize("key", [".gitx", ".git-hooks", ".venvs", "a.git", "\u00e9.git"])
+def test_a_name_only_near_dotgit_stays_a_plain_member_key(key):
+    assert grip.plain_member_key(key)
+
+
+@pytest.mark.parametrize("key", ["git~2", "agit~1", "venv~2", "VENV~10", ".gitmodules", ".GitAttributes"])
+def test_a_short_name_or_a_name_fsck_refuses_is_not_a_member_key(key):
+    assert not grip.plain_member_key(key)
+
+
 @pytest.mark.parametrize("field", ["remote", "path", "commit", "base"])
 def test_a_member_missing_a_repository_field_is_refused(record_world, field):
     commit = _bound_variant(record_world, **{field: None})
@@ -134,13 +170,14 @@ def test_reconstruction_needs_a_range_and_its_tree_before_any_clone(record_world
 
 
 def test_text_that_is_not_utf8_is_refused_by_name(record_world, tmp_path):
-    """A title that is not UTF-8 (a string field), and a range that is not UTF-8 (bytes the lane applies)."""
+    """A title (a string field) and a member's metadata that are not UTF-8 are refused by name; a range that is
+    not UTF-8 is bytes the lane applies byte for byte (test_review_open_range_bytes.py), so it is not refused."""
     w = record_world
     member = {**w["record"]["members"][0]}
     raw = fd.encode({**w["record"], "members": [member]})
     bad_title = raw.replace(member["title"].encode(), b"\xff\xfe" + member["title"].encode()[2:], 1)
-    bad_range = raw.replace(member["range_patch"], member["range_patch"].replace(b"From", b"Fr\xffm", 1), 1)
-    for raw_bad in (bad_title, bad_range):
+    bad_metadata = fd.encode({**w["record"], "members": [{**member, "metadata": b"\xff\xfe metadata\n"}]})
+    for raw_bad in (bad_title, bad_metadata):
         tree = fd.write_tree(w["author"], raw_bad)
         commit = git(w["author"], "commit-tree", tree, "-m", "not utf-8")
         git(w["author"], "update-ref", review_ref(commit), commit, "0" * 40)

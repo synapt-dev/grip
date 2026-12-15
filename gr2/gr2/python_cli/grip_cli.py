@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -23,23 +24,27 @@ from . import config as config_mod
 from .check_records import JSON_SHAPES as CHECK_JSON_SHAPES
 from . import gitops
 from . import grip as grip_mod
+from . import keys
 from . import names as name_rules
 from . import next_steps
+from . import root_compose
 from . import store_hooks
 from . import workspace_mode
 from .gitops import git, repo_dirty
-from .layout import MOVED_MARKER, grip_dir
+from .layout import FIELDS_DIR, MOVED_MARKER, grip_dir
 from .root_option import ROOT_OPTION, RootOptionalCommand
 from .spec_apply import unit_member_path, validate_grip_toml
+from ..typer_settings import group_settings
 from .workspace_guidance import init_unless_inside_workspace, workspace_init_command
 
 grip_app = typer.Typer(
     help="Grip object model: workspace snapshots and history. Exit codes: 0 ok, "
     "2 usage, 3 refused on coverage or cleanliness, 4 refused as inconsistent or "
     "beta, 5 cannot measure (a verb that could not complete also reports 5 and "
-    'prefixes its message with "cannot complete this store verb:")'
+    'prefixes its message with "cannot complete this store verb:")',
+    **group_settings(),
 )
-config_cli_app = typer.Typer(help="Config base+overlay management")
+config_cli_app = typer.Typer(help="Config base+overlay management", **group_settings())
 
 
 def _resolve_repos(workspace: Path, repos_csv: str) -> dict[str, Path]:
@@ -271,8 +276,8 @@ def _resolve_snapshot_or_exit(
         raise typer.Exit(code=1)
 
 
-def _store_git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = gitops.run_argv(["git", "-C", str(root), *args])
+def _store_git(root: Path, *args: str, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+    result = gitops.run_argv(["git", "-C", str(root), *args], env=env)
     if check and result.returncode:
         raise RuntimeError(result.stderr.strip() or "git command failed")
     return result
@@ -371,12 +376,40 @@ def _grip_document(root: Path) -> dict:
     # table has a code for this: 5, cannot measure.
     spec = _store_git(root, "show", "HEAD:grip.toml", check=False)
     if spec.returncode:
-        raise NativeStoreRefusal(
-            f"no grip.toml at {root} and no committed spec at HEAD; this root is not a "
-            f"store these verbs can measure -- run store init here",
-            5,
-        )
+        raise NativeStoreRefusal(_no_spec_message(root), 5)
     return tomllib.loads(spec.stdout)
+
+
+def _no_spec_message(root: Path) -> str:
+    """The refusal for a root with no spec. Init advice only where init belongs: a root that sits inside a workspace
+    (a member checkout, or a directory in one) is named with the root above, found by the top-level verbs' own walk
+    (`root_verbs.find`), because "store init here" would nest a second store inside a member.
+    A griplink root above takes no store verb, so it is named without one, and a full-mode root itself (which the
+    walk now finds) is named as one, never told to init: it is already a workspace."""
+    from .workspace_guidance import full_mode_not_yet_sentence, is_full_mode_root
+
+    head = f"no grip.toml at {root} and no committed spec at HEAD; "
+    if is_full_mode_root(Path(root)):
+        return head + full_mode_not_yet_sentence(Path(root))
+    inside = _inside_workspace_message(root)
+    if inside is not None:
+        return head + inside
+    return (head + "this root is not a store these verbs can measure -- run gr2 store init here (for full mode: "
+            "gr2 store init --mode full <new dir> --clone NAME=URL for each member)")
+
+
+def _inside_workspace_message(root: Path) -> str | None:
+    """The workspace root above a root that is not one (a member checkout, or a directory in one), named for a
+    refusal; None when nothing above is a workspace, where init advice belongs."""
+    from . import root_verbs
+
+    above = root_verbs.find(Path(root).resolve().parent)
+    if above is not None and above.shape == root_verbs.STORE:
+        return (f"{root} is inside the store at {above.path}, not a store root -- run this verb from "
+                f"{above.path}, or name it with -C {shlex.quote(str(above.path))}")
+    if above is not None:
+        return f"{root} is inside the griplink workspace at {above.path}, and store verbs do not act on a griplink root"
+    return None
 
 
 def _workspace_mode(document: dict) -> str:
@@ -450,6 +483,14 @@ def _refuse_symlinked_members(root: Path, members: list[dict[str, str]]) -> None
 _PLAIN_REMOTE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
 
+def _member_path_fold(path: object) -> str:
+    """A member path key as the directory a case- and normalization-insensitive filesystem opens, each part folded on
+    its own: the NTFS and HFS+ alias (grip._filesystem_alias: ASCII case, trailing dots and spaces, ignorable code
+    points) and then the Unicode fold (grip.member_key_fold: casefold and NFD). Each misses what the other catches."""
+    return "/".join(grip_mod.member_key_fold(grip_mod._filesystem_alias(part))
+                    for part in keys.member_path_key(path).split("/"))
+
+
 def _native_members(root: Path, revision: str | None = None) -> list[dict[str, str]]:
     # A selected workspace commit owns the whole document, not only its pins.
     data = (_grip_document(root) if revision is None else
@@ -489,12 +530,33 @@ def _native_members(root: Path, revision: str | None = None) -> list[dict[str, s
                 )
         if revision is not None:
             item["path"] = _normalise_member_path(root, str(item["path"]))
-            if any(previous["name"] == item["name"] or previous["path"] == item["path"] for previous in result):
-                raise NativeStoreRefusal("selected workspace commit has duplicate member names or paths", 4)
+        # Keyed for the working document too: `./alpha` and `alpha` are one gitlink, so two members there collide.
+        # There it compares PATHS only: a duplicate NAME is left to the fallback's containment (see
+        # _native_member_working_root), which refuses only the collision it can act on. Paths compare as the directory
+        # a case-folding filesystem opens (`.github`, `.GITHUB` and `.github.` are one).
+        path_key = _member_path_fold(item.get("path"))
+        if revision is None:
+            twin = next((previous for previous in result
+                         if _member_path_fold(previous.get("path")) == path_key), None)  # mut:pathsonly
+            if twin is not None:
+                raise NativeStoreRefusal(
+                    f"grip.toml has duplicate member paths: {twin.get('path')!r} and {item.get('path')!r}", 4)
+        else:
+            twin = next((previous for previous in result if previous.get("name") == item.get("name")
+                         or _member_path_fold(previous.get("path")) == path_key), None)
+            if twin is not None:
+                raise NativeStoreRefusal(
+                    f"selected workspace commit has duplicate member names or paths: {twin.get('path')!r} and "
+                    f"{item.get('path')!r}", 4)
+        if revision is not None:
             link = _store_git(root, "ls-tree", revision, "--", item["path"]).stdout.split()
             entry = link[2] if len(link) >= 3 and link[0] == "160000" else None
-            if full and entry is not None:
-                # In full mode the entry is a field-commit; the pin it records is what the document must agree with.
+            if full and entry is not None and _has_field_sidecar(root, revision):
+                # The gitlink is the member's own commit and the only pin; the document's pin line is not consulted.
+                item["pin"] = entry
+            elif full and entry is not None:
+                # A revision before the sidecar: the entry is a field-commit; the pin it records is what the document
+                # must agree with.
                 from . import member_field_tree as mft
                 try:
                     entry = mft.read(root, f"{entry}^{{tree}}")["pin"]
@@ -503,7 +565,31 @@ def _native_members(root: Path, revision: str | None = None) -> list[dict[str, s
             if entry is None or entry != item["pin"]:
                 raise NativeStoreRefusal(f"{item['name']} selected document pin disagrees with its gitlink", 4)
         result.append(item)
+    if revision is None and not full:
+        # Compat: the staged gitlink is the pin; the line is a derived copy. A member with no gitlink yet (store add,
+        # before its first commit) keeps the line as its pending pin.
+        for item in result:
+            item["line"] = item.get("pin")  # the derived copy, for the verbs that report its disagreement
+            item["pin"] = _member_pin(root, None, item) or item.get("pin")
     return result
+
+
+def _member_pin(root: Path, revision: str | None, member: dict) -> str | None:
+    """THE compat pin reader: the gitlink at the member's path in ``revision``, or in the index when ``revision`` is
+    None; None when there is no gitlink there. Compat only: a full-mode gitlink is a field-commit before the sidecar."""
+    path = keys.member_path_key(member["path"])
+    if revision is None:
+        # A literal pathspec, or a directory path would match the gitlinks beneath it and a glob path its matches.
+        out = _store_git(root, "ls-files", "-s", "-z", "--", f":(literal){path}", check=False).stdout
+    else:
+        out = _store_git(root, "ls-tree", "-z", revision, "--", path, check=False).stdout
+    for record in out.split("\0"):
+        meta, tab, name = record.partition("\t")
+        if tab and name == path:  # only the entry AT the member's path is its pin
+            fields = meta.split()
+            mode, sha = (fields[0], fields[1] if revision is None else fields[2]) if len(fields) >= 3 else ("", "")
+            return sha if mode == "160000" and _FULL_SHA.match(sha) else None
+    return None
 
 
 #: A file the engine writes from `grip.toml` and always accepts, whatever the owner's `.gitinclude` lists: a
@@ -680,7 +766,7 @@ def _existing_mode(root: Path) -> str:
         return "compat"
 
 
-def _write_native_members(root: Path, members: list[dict[str, str]]) -> None:
+def _write_native_members(root: Path, members: list[dict[str, str]], mode: str | None = None) -> None:
     document = _existing_document(root)
     # The record's name, not this checkout's directory name: a second machine's clone sits in a directory of its own
     # choosing, and its first commit renamed the workspace to it. Derived only when there is no record.
@@ -689,7 +775,7 @@ def _write_native_members(root: Path, members: list[dict[str, str]]) -> None:
     lines = ["schema_version = 1", f"workspace_name = {_toml_str(name)}"]
     # `mode` is the owner's declaration, like `[[sets]]`: carried through, or the first `store commit` would turn a
     # full-mode workspace back into a compat one. Top-level, so it comes before the first table.
-    if _existing_mode(root) == "full":
+    if (mode or _existing_mode(root)) == "full":
         lines.append('mode = "full"')
     carried = {k: v for k, v in document.items() if k not in _WRITER_OWNS}
     # Other top-level values also come before the first table, or TOML would read them as the table's keys.
@@ -923,7 +1009,7 @@ def _claimed_member_paths(
             continue
         claimed.add((root / member["path"]).resolve())
         name = str(member.get("name", ""))
-        if name and name != member["path"]:
+        if name and keys.member_path_key(name) != keys.member_path_key(member["path"]):
             try:
                 claimed.add((root / _normalise_member_path(root, name)).resolve())
             except NativeStoreRefusal:
@@ -963,7 +1049,7 @@ def _native_member_working_root(
     if _is_member_checkout(root, member["path"]):
         return declared
     name = str(member.get("name", ""))
-    if name and name != member["path"]:
+    if name and keys.member_path_key(name) != keys.member_path_key(member["path"]):
         try:
             # THE NAME IS A PATH COORDINATE, so it goes through the SAME normaliser the declared
             # path does. Without this the fallback was a second door into the escape that
@@ -1087,10 +1173,26 @@ def _discover_members(root: Path, declared: list[str] | None = None) -> list[dic
             )
             continue
         if not _is_member_checkout(root, normalised):
-            problems.append(
-                f"member path {normalised!r} is not a git checkout: a member is a checkout with "
-                f"its own origin, not a folder"
-            )
+            # Each state named as what is at the path, so the fix matches it: nothing at all (a declared member
+            # never cloned here) is not "a folder", and neither is a file or a link. A link is asked first, since
+            # is_dir() follows it, and lexists() so a broken link is not read as nothing.
+            at = root / normalised
+            if not os.path.lexists(at):
+                problems.append(
+                    f"declared member {normalised!r} is ABSENT: nothing at {at}; clone it "
+                    f"there, or drop it from the member list"
+                )
+            elif at.is_symlink():
+                problems.append(
+                    f"member path {normalised!r} is a symlink to {os.readlink(at)}, not a git checkout: "
+                    f"point it at a clone, or drop it from the member list"
+                )
+            else:
+                kind = "a folder" if at.is_dir() else "a file"
+                problems.append(
+                    f"member path {normalised!r} is {kind}, not a git checkout: a member is a checkout "
+                    f"with its own origin; make it a clone, or drop it from the member list"
+                )
             continue
         seen_paths.add(normalised)
         seen_names[name] = normalised
@@ -1159,6 +1261,46 @@ def _store_root(root: Path | None, positional: Path | None = None) -> Path:
         raise typer.Exit(code=2)
     chosen = root if root is not None else positional
     return Path.cwd() if chosen is None else chosen.resolve()
+
+
+def _store_root_upward(root: Path | None, verb: str, git_word: str) -> Path:
+    """The root for a verb that may run from inside a member: `--root/-C`, else the nearest workspace at or above the
+    current directory, by the review verbs' own walk (`workspace_root._resolve_workspace_root`). With no workspace up there it
+    refuses at 5 naming where it started, and does not send the caller to init a store inside a member.
+
+    Without -C it first decides as its top-level verb does (`root_verbs.resolve`): inside a member checkout it refuses
+    at 2 naming `git_word` unless the store says inside_member = "root", and a bad inside_member value refuses at 2.
+    A store root found there is the root returned. Inside a griplink member the same refusal applies, as for top-level
+    add and commit. With no root (a lane's spec workspace), or a griplink root from outside a member, the walk below
+    runs as before. store checkout inside a griplink member also takes the walk below, which refuses at 5 as before;
+    top-level checkout acts there."""
+    if root is not None:
+        return _store_root(root)
+    from . import root_verbs
+    from .workspace_root import _is_workspace_root, _resolve_workspace_root
+
+    try:
+        decided = root_verbs.resolve(verb, git_word)
+    except root_verbs.RootVerbRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code) from exc
+    if decided is not None and decided.shape == root_verbs.STORE:
+        return decided.path  # the root that decided is the root acted on: one walk, not two
+
+    found = _resolve_workspace_root(None)
+    if not _is_workspace_root(found):
+        try:
+            _refuse_moved_workspace(found)  # a moved root has no grip.toml; it answers first, as from -C
+        except NativeStoreRefusal as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=exc.code)
+        typer.echo(
+            f"no workspace root at or above {found} (a store root's grip.toml, or .grip/workspace_spec.toml); "
+            "run this inside a workspace, or name its root with -C <root>",
+            err=True,
+        )
+        raise typer.Exit(code=5)
+    return found
 
 
 def _store_advice(root: Path | None, verb: str) -> str:
@@ -1263,7 +1405,42 @@ def _write_gitignore(root: Path, members: list[dict[str, str]]) -> None:
     _regenerate_workspace_gitignore(root)
 
 
-def _parse_clone_values(values: list[str]) -> list[tuple[str, str]]:
+def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool) -> None:
+    """Full mode makes a griplink root (section 13): main and an empty STOOK, then each --clone added as a member.
+    It makes a NEW root: a directory that already holds a git repository, and --member (adopt an existing
+    checkout), are refused at 4; full mode has no adopt step."""
+    from . import griplink
+
+    if member_paths:
+        typer.echo("--member: full mode adds members by url (--clone NAME=URL, or gr2 add <url>); adopting an existing "
+                   "checkout is not a full-mode step", err=True)
+        raise typer.Exit(code=4)
+    if (root / ".git").exists():
+        typer.echo(f"{root} already holds a git repository; full mode makes a new workspace root", err=True)
+        raise typer.Exit(code=4)
+    checkouts = sorted(p.name for p in root.iterdir() if (p / ".git").exists()) if root.is_dir() else []
+    if checkouts:
+        typer.echo(f"{root} already holds git checkouts ({', '.join(checkouts)}); full mode adds members by url, so "
+                   "make the root in a new directory with --clone NAME=URL for each", err=True)
+        raise typer.Exit(code=4)
+    clones = _parse_clone_values(clone_values) if clone_values else []
+    try:
+        griplink.init(root)
+        for name, url in clones:
+            griplink.add(root, name, url)
+    except griplink.GriplinkRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code)
+    except RuntimeError as exc:
+        typer.echo(f"{STORE_INCOMPLETE_PREFIX}{exc}", err=True)
+        raise typer.Exit(code=5)
+    if json_output:
+        typer.echo(json.dumps({"status": "initialized", "path": str(root), "store": "griplink"}))
+    else:
+        typer.echo(f"Initialized full-mode workspace root at {root}")
+
+
+def _parse_clone_values(values: list[str], label: str = "--clone values") -> list[tuple[str, str]]:
     """(name, url) for each `--clone NAME=URL`, or a usage error naming every bad value.
 
     A NAME is one path segment, because the member is cloned at `<root>/<NAME>` and recorded with
@@ -1296,7 +1473,7 @@ def _parse_clone_values(values: list[str]) -> list[tuple[str, str]]:
         seen.add(name)
         parsed.append((name, url))
     if problems:
-        raise NativeStoreRefusal("cannot use these --clone values: " + "; ".join(problems), 2)
+        raise NativeStoreRefusal(f"cannot use these {label}: " + "; ".join(problems), 2)
     return parsed
 
 
@@ -1345,7 +1522,7 @@ def _plan_clones(root: Path, clones: list[tuple[str, str]]) -> list[tuple[str, s
         elif path.is_dir() and _is_member_checkout(root, name):
             origin = _store_git(path, "remote", "get-url", "origin", check=False)
             have = _clone_url(origin.stdout.strip()) if origin.returncode == 0 else None
-            if have != url:
+            if have is None or keys.remote_url_key(have, path) != keys.remote_url_key(url, path):
                 problems.append(f"{name}: the checkout at {path} has another origin; move it or name that origin")
         elif path.is_dir() and any(path.iterdir()):
             problems.append(f"{name}: {path} holds files and is not a checkout; init will not clone over it")
@@ -1388,22 +1565,47 @@ def _refuse_enclosing_repo(root: Path) -> None:
             )
 
 
+def _init_current_mode(root: Path) -> str | None:
+    """The mode `store init --mode` must agree with: the grip.toml's own `mode` key when it has one, compat for an
+    existing store (its own `.git` and a grip.toml) with no key, and None when nothing has declared a mode yet."""
+    if not (root / "grip.toml").exists():
+        return None
+    try:
+        document = tomllib.loads((root / "grip.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        document = {}
+    if "mode" in document:
+        return _workspace_mode(document)
+    return "compat" if (root / ".git").exists() else None
+
+
 @_refuses_moved_workspace
 def _native_store_init(root: Path, member_paths: list[str] | None = None,
-                      clones: list[tuple[str, str]] | None = None) -> dict[str, str]:
+                      clones: list[tuple[str, str]] | None = None, mode: str | None = None) -> dict[str, str]:
     """Initialize the store and return the per-hook install states (`installed`, `foreign`, `hidden`).
 
     `clones` are `(name, url)` members cloned at `<root>/<name>` first and then named like `--member`
     paths, so the record they get is the one an existing checkout would get.
+
+    `mode` is the workspace mode a NEW store is written with ("compat" or "full"; None keeps what the root's
+    grip.toml says, compat when it says nothing). Refused (exit 4) before anything is cloned or written, since init
+    does not switch a workspace's mode: a grip.toml that declares another mode, and an existing store (its own
+    `.git` and a grip.toml) in another mode, where no mode line means compat. A grip.toml alone with no mode line
+    declares nothing, so it takes the mode asked for.
     """
+    current = _init_current_mode(root) if mode is not None else None
+    if current is not None and current != mode:
+        raise NativeStoreRefusal(
+            f"{root} is in mode {current!r}; --mode {mode} sets the mode of a new store only, so init does not "
+            f"switch it", 4)
     if clones:
         clones = [(name, _clone_url(url)) for name, url in clones]
         todo = _plan_clones(root, clones)
         # The --member paths are checked BEFORE anything is cloned, like every other refusal decidable up front:
         # `--clone a=<url> --member nope` used to clone a and only then refuse nope, leaving a stray a/. A path
         # --clone itself creates is skipped here; it cannot be a checkout until it is cloned.
-        cloned_names = {name for name, _ in clones}
-        named = [p for p in (member_paths or []) if str(PurePosixPath(p.strip())) not in cloned_names]
+        cloned_names = {keys.member_path_key(name.strip()) for name, _ in clones}
+        named = [p for p in (member_paths or []) if keys.member_path_key(p.strip()) not in cloned_names]
         if named:  # mut:earlymember
             _discover_members(root, declared=named)
         if not (root / ".git").exists():
@@ -1411,6 +1613,12 @@ def _native_store_init(root: Path, member_paths: list[str] | None = None,
         root.mkdir(parents=True, exist_ok=True)
         _make_clones(root, todo)
         member_paths = [*(member_paths or []), *(name for name, _ in clones)]
+    # A compat store adopts the checkouts already beside it, so its root must already be a directory: refused by
+    # name (exit 2, the root option's words) rather than a raw FileNotFoundError. --clone made it just above.
+    if not root.is_dir():
+        raise NativeStoreRefusal(
+            f"{str(root)!r} is not a directory, so it cannot be the workspace root; pass the workspace root first, "
+            f"or name it with -C <root>", 2)
     if (root / ".git").exists() and (root / "grip.toml").exists():
         _refuse_init_disagreement(root)
         _regenerate_workspace_gitignore(root)
@@ -1441,7 +1649,7 @@ def _native_store_init(root: Path, member_paths: list[str] | None = None,
     # and pointing GIT_CONFIG_GLOBAL at an empty file -- exactly the blank-config host a
     # stranger has. `-b` makes the branch a property of the verb, not of the machine.
     _store_git(root, "init", "-b", "main")
-    _write_native_members(root, members)
+    _write_native_members(root, members, mode=mode)
     if created_repo:
         _write_gitignore(root, members)
     else:
@@ -1452,6 +1660,67 @@ def _native_store_init(root: Path, member_paths: list[str] | None = None,
     # Plain `git commit` and `git push` run the store's checks (see store_hooks). Installed
     # last, so a refusal above never leaves hooks in a root that did not become a store.
     return store_hooks.install_store_hooks(root)
+
+
+@_refuses_moved_workspace
+def _native_store_add(root: Path, name: str, url: str, ref: str | None = None) -> dict[str, str]:
+    """Clone one member at `<root>/<name>` into an existing store and record it: its entry and pin in grip.toml, its
+    path in `.gitinclude`, its line in `.gitmodules`. A name already recorded, or a path already on disk, refuses at 4
+    before anything is cloned. The root commit is left to `store commit`, as after `store init`."""
+    if not ((root / ".git").exists() and (root / "grip.toml").exists()):
+        raise NativeStoreRefusal(_inside_workspace_message(root) or f"{root} is not a store; run store init first", 4)
+    url = _clone_url(url)
+    if _url_has_credentials(url):
+        raise _credential_refusal(name)
+    members = _native_members(root)
+    taken = [m["name"] for m in members if keys.member_path_key(name) in
+             {keys.member_path_key(str(m["name"])), keys.member_path_key(str(m["path"]))}]
+    if taken:
+        raise NativeStoreRefusal(f"{name} is already a member of this store ({taken[0]}); store add does not replace it", 4)
+    path = root / name
+    if path.exists() or path.is_symlink():
+        raise NativeStoreRefusal(f"{name}: {path} already exists; store add clones only into a new path", 4)
+    branch = ["-b", ref] if ref else []
+    # What the record steps below may rewrite, as bytes (None: absent), so a failure after the clone puts it back.
+    index = root / _store_git(root, "rev-parse", "--git-path", "index").stdout.strip()
+    saved = {p: (p.read_bytes() if p.is_file() else None)
+             for p in (root / "grip.toml", root / ".gitinclude", root / ".gitignore", root / ".gitmodules", index)}
+    result = gitops.clone(*branch, "--", url, str(path))
+    if result.returncode:
+        raise NativeStoreRefusal(f"{STORE_INCOMPLETE_PREFIX}{name} could not be cloned ({_git_detail(result)}); "
+                                 f"nothing was recorded", 5)
+    try:
+        member = _member_from_path(root, name, name)
+        members.append(member)
+        _write_native_members(root, members)
+        declaration = root / ".gitinclude"
+        if declaration.is_file() and not declaration.is_symlink():
+            text = declaration.read_text(encoding="utf-8")
+            declaration.write_text(text + ("" if text.endswith("\n") or not text else "\n") + f"{name}\n",
+                                   encoding="utf-8")
+        _regenerate_workspace_gitignore(root)
+        _store_git(root, "add", "grip.toml")
+        if _workspace_mode(_grip_document(root)) != "full" and not has_foreign_gitmodules(root):
+            (root / ".gitmodules").write_text(render_gitmodules(members), encoding="utf-8")
+            _store_git(root, "add", "-f", ".gitmodules")
+    except BaseException as exc:
+        from .clone_exec import IncompleteRemoval, rmtree_or_refuse
+        try:
+            rmtree_or_refuse(path)
+            removed = "the clone was removed"
+        except IncompleteRemoval as left:
+            removed = f"the clone was not fully removed ({left})"
+        for saved_path, data in saved.items():
+            if data is None:
+                saved_path.unlink(missing_ok=True)
+            else:
+                saved_path.write_bytes(data)
+        if not isinstance(exc, Exception):
+            raise
+        raise NativeStoreRefusal(f"{STORE_INCOMPLETE_PREFIX}{name} could not be recorded ({exc}); {removed} "
+                                 f"and grip.toml, .gitinclude, .gitignore, .gitmodules and the index "
+                                 f"were put back", 5) from exc
+    return member
 
 
 def _git_detail(proc: subprocess.CompletedProcess[str]) -> str:
@@ -1518,9 +1787,9 @@ def _coverage_of(path: Path, pin: str, upstream: str) -> str:
     A merge commit in the pin's range can carry content of its own (a conflict resolution, or a file added in the
     merge), and the commit-by-commit read never sees it. So a range holding any merge, or one whose merges cannot be
     listed, is answered from the combined diff alone, which includes that content."""
-    if not _store_git(path, "merge-base", "--is-ancestor", pin, upstream, check=False).returncode:
+    if gitops.is_ancestor(path, pin, upstream) is True:
         return COVERAGE_REACHABLE
-    base = _store_git(path, "merge-base", pin, upstream, check=False).stdout.strip()
+    base = gitops.real_history_run(path, "merge-base", pin, upstream).stdout.strip()
     if not base:
         return COVERAGE_UNCOVERED
     theirs = _patch_ids(path, "--reverse", f"{base}..{upstream}")
@@ -1556,7 +1825,7 @@ def _coverage_of(path: Path, pin: str, upstream: str) -> str:
 def _remote_branches_holding(path: Path, sha: str) -> list[str]:
     """The remote-tracking branches of a member clone that contain ``sha``, as `origin/feat/x`."""
     held = _store_git(path, "for-each-ref", "--contains", sha, "--format=%(refname:short)", "refs/remotes", check=False)
-    return [name for name in held.stdout.split() if held.returncode == 0 and not name.endswith("/HEAD")]
+    return [name for name in gitops.for_each_ref_rows(held.stdout) if held.returncode == 0 and not name.endswith("/HEAD")]
 
 
 def _unpushed_steps(root: Path, path: Path, sha: str, upstream: str) -> str:
@@ -1564,7 +1833,7 @@ def _unpushed_steps(root: Path, path: Path, sha: str, upstream: str) -> str:
     line and neither learned what to push or that full mode keeps it unpushed). The push names the member's branch
     only when that branch contains the pin; `store check` asks about a recorded pin the HEAD may have left."""
     on = _store_git(path, "branch", "--show-current", check=False).stdout.strip() or None
-    if on and _store_git(path, "merge-base", "--is-ancestor", sha, "HEAD", check=False).returncode:
+    if on and gitops.is_ancestor(path, sha, "HEAD") is not True:
         on = None
     compat = _workspace_mode(_grip_document(root)) != "full"
     return next_steps._unpushed_pin(str(path), sha, upstream.partition("/")[0], on, str(root / "grip.toml"), compat)
@@ -1676,6 +1945,14 @@ def _member_coverage(
     remote, separator, branch = upstream.partition("/")
     if not separator or not remote or not branch:
         raise NativeStoreRefusal(f"{member['name']} has invalid upstream {upstream!r}", 4)
+    # A member that is not checked out (a plain clone before materialize) leaves its dir empty or absent, and git
+    # walks up from an empty dir to the SUPERPROJECT: the fetch and the coverage read below would answer about the
+    # root's origin and tell the author to push a pin its own upstream may already hold. Not here means not asked: 5.
+    top = _store_git(path, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode or Path(top.stdout.strip()).resolve() != path.resolve():
+        raise NativeStoreRefusal(
+            f"{member['name']} is not checked out in this workspace ({path} is missing or empty), so its pin {sha} "
+            f"cannot be checked; run gr2 store materialize, then check again", 5)
     if _store_git(path, "fetch", "--", remote, check=False).returncode:
         raise NativeStoreRefusal(f"{member['name']} cannot fetch {remote}", 5)
     answer = _coverage_of(path, sha, upstream)
@@ -1738,7 +2015,8 @@ def _member_records(root: Path, member: dict[str, str]) -> list[str]:
             # a ref under the review root that does not name a bind (or names one it does not point at) is not a review
             # record; any other failure (no store, a git read that fails) is raised, never read as "no records"
             continue
-        if not any(m["path"] == member["path"] and m["head"] == member["pin"] for m in view["members"]):
+        wanted = keys.member_path_key(member["path"])
+        if not any(keys.member_path_key(m["path"]) == wanted and m["head"] == member["pin"] for m in view["members"]):
             continue
         trees.add(_store_git(root, "rev-parse", f"{commit}^{{tree}}").stdout.strip())
         approval_ref = f"{APPROVAL_REF_ROOT}{commit}"
@@ -1761,23 +2039,98 @@ def _member_records(root: Path, member: dict[str, str]) -> list[str]:
     return sorted(trees)
 
 
-def _field_commit(root: Path, member: dict[str, str], layers: list[bytes] | None = None) -> str:
-    """The field-commit for a covered member in a full-mode workspace: its record is the pin, the member's url and
-    tracked ref, and the remote ref that covers the pin. The one the last root commit holds is kept when the record did
-    not move, so a member that did not change keeps the same field-commit id."""
+#: The sparse-checkout pattern that keeps the field sidecar out of the work tree. Readers read it from the object store.
+FIELDS_SPARSE_PATTERN = f"!/{FIELDS_DIR}/"
+
+
+def _stage_field_sidecar(root: Path, member: dict[str, str], layers: list[bytes] | None = None) -> list[str]:
+    """Stage a full-mode member's sidecar at `.grip/fields/<name>/`: the schema, the kind, the layer for the pin when no
+    remote holds it (`layers/<pin>`), and the records about the pin (`records/<pin>/<n>/`). The pin itself is the
+    gitlink and is not written here. Whatever the member's sidecar held for another pin is dropped. Returns the paths
+    staged."""
     from . import member_field_tree as mft
 
-    branch = member["upstream"].partition("/")[2]
-    link = _store_git(root, "ls-tree", "HEAD", "--", member["path"], check=False).stdout.split()
-    previous = link[2] if len(link) >= 3 and link[0] == "160000" else None
+    base = f"{FIELDS_DIR}/{member['name']}"
+    prior: set[str] = set()
+    if _store_git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0:
+        if _has_field_sidecar(root, "HEAD"):
+            record = _field_record(root, member, "HEAD")
+            prior = set(record["records"]) if record and record["pin"] == member["pin"] else set()
+        else:
+            link = _store_git(root, "ls-tree", "HEAD", "--", member["path"], check=False).stdout.split()
+            prior = _prior_records(root, link[2] if len(link) >= 3 and link[0] == "160000" else None, member["pin"])
     # A clone holds neither the root's review refs nor the member's check ref, so the records found HERE can be fewer
     # than the ones the root already carries for this very pin. Those are kept: records about a pin are only added.
-    records = set(_member_records(root, member)) | _prior_records(root, previous, member["pin"])
-    record = dict(kind=mft.KIND_REPO, pin=member["pin"], url=member["remote"], ref=member.get("ref", "main"),
-                  covered_by="" if layers else f"refs/heads/{branch}",
-                  covered_test=0 if layers else mft.COVER_REACHABLE, layers=layers or [],
-                  records=sorted(records))
-    return mft.commit(root, record, f"field: {member['name']} @ {member['pin'][:7]}", previous)
+    records = sorted(set(_member_records(root, member)) | prior)
+    # --sparse: the sidecar's entries are skip-worktree, and without it git rm matches none of them and says nothing
+    _store_git(root, "rm", "-r", "-q", "--cached", "--sparse", "--ignore-unmatch", "--", base)
+    entries = [("schema", mft.PACKAGE.encode()), ("kind", bytes([mft.KIND_REPO]))]
+    if layers:
+        entries.append((f"layers/{member['pin']}", layers[-1]))
+    staged = []
+    for name, payload in entries:
+        blob = gitops.run(root, "hash-object", "-w", "--stdin", input=payload, binary=True).stdout.decode().strip()
+        staged.append((f"{base}/{name}", "100644", blob))
+    for number, tree in enumerate(records, 1):
+        listed = _store_git(root, "ls-tree", "-r", "-z", tree).stdout.split("\0")
+        for line in filter(None, listed):
+            head, path = line.split("\t", 1)
+            mode, _kind, oid = head.split()
+            staged.append((f"{base}/records/{member['pin']}/{number:07d}/{path}", mode, oid))
+    for path, mode, oid in staged:
+        _store_git(root, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")
+    return [path for path, _mode, _oid in staged]
+
+
+def _keep_fields_sparse(root: Path, staged: list[str]) -> None:
+    """Keep `.grip/fields/` out of the work tree. The pattern is ADDED to the sparse-checkout the root already has and
+    never replaces it; a root with none gets `/*` (every path) plus the pattern. A cone-mode sparse-checkout already
+    leaves `.grip/fields/` out unless its owner named `.grip`, and is left as it is. The paths just staged carry no
+    skip-worktree bit yet (a fresh index entry), so they are given one. `git sparse-checkout disable` brings the files
+    back to disk and changes no answer: every reader reads the object store."""
+    enabled = _store_git(root, "config", "--bool", "core.sparseCheckout", check=False).stdout.strip() == "true"
+    cone = _store_git(root, "config", "--bool", "core.sparseCheckoutCone", check=False).stdout.strip() == "true"
+    if not (enabled and cone):
+        _add_sparse_patterns(root, [FIELDS_SPARSE_PATTERN])
+    if staged:
+        _store_git(root, "update-index", "--skip-worktree", "--", *staged)
+
+
+def _add_sparse_patterns(root: Path, patterns: list[str]) -> bool:
+    """ADD non-cone ``patterns`` to the root's sparse-checkout, after the ones its owner set, never replacing them; a
+    root with none gets `/*` (every path) first. True when the file changed. A cone-mode file is turned non-cone, which
+    keeps its lines as they are."""
+    enabled = _store_git(root, "config", "--bool", "core.sparseCheckout", check=False).stdout.strip() == "true"
+    target = Path(_store_git(root, "rev-parse", "--git-path", "info/sparse-checkout").stdout.strip())
+    target = target if target.is_absolute() else root / target
+    lines = target.read_text(encoding="utf-8").splitlines() if enabled and target.exists() else ["/*"]
+    added = [pattern for pattern in patterns if pattern not in lines]
+    if added or not enabled:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join([*lines, *added]) + "\n", encoding="utf-8")
+    _store_git(root, "config", "core.sparseCheckoutCone", "false")
+    _store_git(root, "config", "core.sparseCheckout", "true")
+    return bool(added) or not enabled
+
+
+def _has_field_sidecar(root: Path, revision: str) -> bool:
+    """True when the root at ``revision`` holds the field sidecar; a revision without it records fields the old way."""
+    return _store_git(root, "cat-file", "-e", f"{revision}:{FIELDS_DIR}", check=False).returncode == 0
+
+
+def _gitlink_disagreement(root: Path, member: dict, gitlink: str | None, full: bool) -> str:
+    """The line for a member whose committed gitlink is not its grip.toml pin. In full mode with the sidecar, a
+    gitlink that moved while grip.toml did not is a plain `git commit` at the root (gr2 writes both together), so the
+    line names that state and the one command that records it; anything else keeps the plain disagreement."""
+    if full and gitlink and member.get("pin") and _has_field_sidecar(root, "HEAD"):
+        from . import review_field_tree as rft
+        # the layer's presence in the tree, read locally: the blob itself is not needed, so a partial clone never fetches
+        layer = _store_git(root, "rev-parse", "--verify", "-q", f"HEAD:{FIELDS_DIR}/{member['name']}/layers/{gitlink}",
+                           check=False, env=rft._local()).returncode == 0
+        return (f"{member['name']}: the root commit moved its gitlink to {gitlink[:7]} outside gr2 (a plain git commit), "
+                f"so grip.toml still pins {member['pin'][:7]} and the sidecar has "
+                f"{'a layer' if layer else 'no layer'} for {gitlink[:7]}; run {_store_advice(root, 'commit')} to record it")
+    return f"{member['name']} gitlink {gitlink or '<missing>'} disagrees with pin {member['pin']}"
 
 
 def _prior_records(root: Path, previous: str | None, pin: str) -> set[str]:
@@ -1800,6 +2153,10 @@ def _prior_records(root: Path, previous: str | None, pin: str) -> set[str]:
         return set()
     try:
         prior = mft.read(root, tree)
+    except mft.MissingLocally as exc:
+        # the entry IS a field-commit whose record a partial clone does not hold; carrying on would drop its records
+        raise NativeStoreRefusal(f"the record this clone last committed for pin {pin[:12]} cannot be read: {exc}",
+                                 4) from exc
     except mft.FieldTreeError:
         return set()   # not a field record (a compat gitlink's own commit tree)
     return set(prior["records"]) if prior["pin"] == pin else set()
@@ -1813,17 +2170,94 @@ def _field_record(root: Path, member: dict[str, str], revision: str = "HEAD") ->
 
     The record is a commit the grip commit carries as a PARENT, so a shallow clone does not have it: that is a named
     refusal with the remedy, never a raw git failure."""
+    from . import legacy_field_commit
     from . import member_field_tree as mft
 
     link = _store_git(root, "ls-tree", revision, "--", member["path"], check=False).stdout.split()
     if len(link) < 3 or link[0] != "160000":
         return None
+    if _has_field_sidecar(root, revision):
+        return _sidecar_record(root, member, revision, link[2])
     try:
-        return mft.read(root, f"{link[2]}^{{tree}}")
-    except (mft.FieldTreeError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
-        # The unshallow advice is for a record this clone does not hold (a git failure), not for one it holds and refuses.
-        hint = "; a shallow clone does not carry it, so run `git fetch --unshallow`" if str(exc).startswith("git ") else ""
+        return legacy_field_commit.read(root, link[2])
+    except (legacy_field_commit.LegacyRecordError, mft.FieldTreeError, RuntimeError, subprocess.SubprocessError,
+            OSError) as exc:
+        # legacy_field_commit keeps the reader's own error as the cause, so the hint is read from that error.
+        # The unshallow advice is for a record this clone does not hold (a git failure), not for one it holds and refuses,
+        # nor for one a partial clone left out: that refusal already names the fetch that brings it in.
+        cause = exc.__cause__ if isinstance(exc, legacy_field_commit.LegacyRecordError) and exc.__cause__ else exc
+        shallow = str(cause).startswith("git ") and not isinstance(cause, mft.MissingLocally)
+        hint = "; a shallow clone does not carry it, so run `git fetch --unshallow`" if shallow else ""
         raise NativeStoreRefusal(f"{member['name']} field record cannot be read: {exc}{hint}", 4) from exc
+
+
+def _sidecar_git(root: Path, verb: str, obj: str, read) -> subprocess.CompletedProcess:
+    """``read(env)``, a sidecar read run under the record readers' local environment, so a partial clone never
+    fetches; when it fails for an object the clone does not hold, mft._local's own check raises mft.MissingLocally.
+    Any other failure (the path is not in the tree) is returned for the caller to read as absent."""
+    from . import member_field_tree as mft
+    from . import review_field_tree as rft
+
+    result = read(rft._local())
+    if result.returncode:
+        def failed():
+            raise rft.ReviewRecordError(f"git {verb} failed")
+        try:
+            mft._local(root, verb, obj, failed)
+        except mft._AbsentObject as exc:
+            raise mft._field_error(exc) from None
+        except rft.ReviewRecordError:
+            pass
+    return result
+
+
+def _sidecar_record(root: Path, member: dict[str, str], revision: str, pin: str) -> dict:
+    """The member's record from the sidecar at ``revision``: the pin is the gitlink, the url and ref are grip.toml's,
+    the remote ref that covers the pin is derived from the upstream, and the layer and records are the ones keyed by
+    the pin. Entries keyed by another commit are ignored. Every read is local: an object a partial clone does not
+    hold is a refusal that names the fetch, never a lazy fetch."""
+    from . import member_field_tree as mft
+
+    try:
+        return _sidecar_read(root, member, revision, pin)
+    except mft.MissingLocally as exc:
+        raise NativeStoreRefusal(f"{member['name']} field record cannot be read: {exc}", 4) from exc
+
+
+def _sidecar_read(root: Path, member: dict[str, str], revision: str, pin: str) -> dict:
+    from . import member_field_tree as mft
+
+    base = f"{revision}:{FIELDS_DIR}/{member['name']}"
+    schema = _sidecar_git(root, "cat-file blob", f"{base}/schema",
+                          lambda env: _store_git(root, "cat-file", "blob", f"{base}/schema", check=False, env=env))
+    if schema.returncode or schema.stdout != mft.PACKAGE:
+        raise NativeStoreRefusal(f"{member['name']} has no {mft.PACKAGE} record under {FIELDS_DIR}/{member['name']}", 4)
+    layers: list[bytes] = []
+    layer = f"{base}/layers/{pin}"
+    size = _sidecar_git(root, "cat-file -s", layer,
+                        lambda env: _store_git(root, "cat-file", "-s", layer, check=False, env=env))
+    if size.returncode == 0:
+        if int(size.stdout) > mft.MAX_LAYER_BYTES:
+            raise NativeStoreRefusal(f"{member['name']} layer is {size.stdout.strip()} bytes, over the "
+                                     f"{mft.MAX_LAYER_BYTES} a layer may carry", 4)
+        layers = [_sidecar_git(root, "cat-file blob", layer,
+                               lambda env: gitops.run(root, "cat-file", "blob", layer, binary=True, env=env)).stdout]
+        if not layers[0].startswith(mft.BUNDLE_HEADERS):
+            raise NativeStoreRefusal(f"{member['name']} layer for {pin[:12]} is not a git bundle", 4)
+    records_tree = f"{base}/records/{pin}"
+    listed = _sidecar_git(root, "ls-tree", records_tree,
+                          lambda env: _store_git(root, "ls-tree", "-z", records_tree, check=False, env=env)).stdout
+    records = [oid for _mode, kind, oid, _name in gitops.ls_tree_rows(listed) if kind == "tree"]
+    branch = member["upstream"].partition("/")[2]
+    record = dict(schema=mft.PACKAGE, kind=mft.KIND_REPO, pin=pin, url="", ref=member.get("ref", ""),
+                  covered_by="" if layers else f"refs/heads/{branch}", layers=layers, records=records,
+                  ref_defaulted=False, covered_test=0 if layers else mft.COVER_REACHABLE)
+    # the derived covered_by, ref and pin reach git fetch and checkout: the same read-time check the field-commit had
+    try:
+        mft._validate(root, record)
+    except mft.FieldTreeError as exc:
+        raise NativeStoreRefusal(f"{member['name']} field record cannot be read: {exc}", 4) from exc
+    return record
 
 
 def _recorded_pin(root: Path, member: dict[str, str], full: bool, revision: str = "HEAD") -> str | None:
@@ -1866,7 +2300,10 @@ def _committed_pin(root: Path, member: dict) -> str | None:
     """The member's pin as the root commit records it (HEAD:grip.toml). grip.toml in the work tree is editable, so a pin
     line set back to an older sha is not the record; the working pin is used only when HEAD records none (a first
     commit, or the empty root commit of a full-mode workspace). The record is found by the member's PATH, not its name:
-    a name is a label the working file can change, while the path is where the member's commits live."""
+    a name is a label the working file can change, while the path is where the member's commits live. Compat: HEAD's
+    gitlink at the path is the record, and the line is not read."""
+    if _workspace_mode(_head_grip_toml(root)) != "full":
+        return _member_pin(root, "HEAD", member) or member.get("pin")
     return _head_member_pin(root, str(member["path"])) or member.get("pin")
 
 
@@ -1884,8 +2321,8 @@ def _head_member_entry(document: dict, path: str, name: str | None = None) -> di
     matched by its committed name, which no working edit can change."""
     members = document.get("members", [])
     entries = [m for m in members if isinstance(m, dict) and m.get("pin")] if isinstance(members, list) else []
-    want = str(PurePosixPath(str(path)))
-    found = next((m for m in entries if str(PurePosixPath(str(m.get("path", "")))) == want), None)
+    want = keys.member_path_key(path)
+    found = next((m for m in entries if keys.member_path_key(m.get("path", "")) == want), None)
     if found is None and name:
         found = next((m for m in entries if m.get("name") == name), None)
     return found
@@ -1907,10 +2344,13 @@ def _member_record(root: Path, path: str, committed: str | None, full: bool) -> 
         return committed, "committed grip.toml"
     link = _store_git(root, "ls-tree", "HEAD", "--", path, check=False).stdout.split()
     entry = link[2] if len(link) >= 3 and link[0] == "160000" else None
-    if entry is not None and full:
+    if entry is not None and full and not _has_field_sidecar(root, "HEAD"):
         from . import member_field_tree as mft
         try:
             entry = mft.read(root, f"{entry}^{{tree}}")["pin"]
+        except mft.MissingLocally as exc:
+            # a partial clone left the record out: say so, rather than report that the commit gives no pin
+            raise NativeStoreRefusal(f"the field record for {path} cannot be read: {exc}", 4) from exc
         except (mft.FieldTreeError, RuntimeError, subprocess.SubprocessError, OSError, KeyError):
             entry = None
     if isinstance(entry, str) and _FULL_SHA.match(entry):
@@ -1951,15 +2391,15 @@ def recorded_member_pin(root: Path, name: str, path: str | None = None) -> tuple
         document.get("members"), list) else []
     member = None
     if path:
-        want = str(PurePosixPath(str(path)))
-        member = next((m for m in members if str(PurePosixPath(str(m.get("path", "")))) == want), None)
+        want = keys.member_path_key(path)
+        member = next((m for m in members if keys.member_path_key(m.get("path", "")) == want), None)
     if member is None:
         member = next((m for m in members if m.get("name") == name), None)
     if member is None:
         # Dropped from the working file but still in the root commit: the working file is editable, so the commit's
         # pin is still the record.
         return _committed_record(root, str(path or name), name)
-    member_path = str(PurePosixPath(str(member.get("path") or path or name)))
+    member_path = keys.member_path_key(member.get("path") or path or name)
     head = _head_grip_toml(root)
     entry = _head_member_entry(head, member_path)
     committed = str(entry["pin"]) if entry else None
@@ -1984,7 +2424,7 @@ def _committed_record(root: Path, path: str, name: str) -> tuple[bool, str | Non
     entry = _head_member_entry(document, path, name)
     if entry is None:
         return False, None, ""
-    entry_path = str(PurePosixPath(str(entry.get("path") or path)))
+    entry_path = keys.member_path_key(entry.get("path") or path)
     recorded, source = _member_record(root, entry_path, str(entry["pin"]), _workspace_mode(document) == "full")
     return True, recorded, source
 
@@ -2022,7 +2462,7 @@ def _refuse_pin_rewind(
             f"HEAD could undo it; {hint}",
             3,
         )
-    behind = _store_git(path, "merge-base", "--is-ancestor", head, recorded, check=False)
+    behind = gitops.ancestry_proc(path, head, recorded)
     if behind.returncode == 0:
         raise PinRewindRefusal(
             f"{name}: HEAD {head[:12]} is behind the recorded pin {recorded[:12]}; recording it would undo "
@@ -2034,7 +2474,7 @@ def _refuse_pin_rewind(
     if recorded_ref and member.get("ref") != recorded_ref:
         # A member switched to another branch is adopted when that branch's upstream covers HEAD, but the record
         # then forgets the old pin: if HEAD does not contain it, its commits leave the record with exit 0.
-        contains = _store_git(path, "merge-base", "--is-ancestor", recorded, head, check=False)
+        contains = gitops.ancestry_proc(path, recorded, head)
         if contains.returncode == 1:
             raise PinRewindRefusal(
                 f"{name}: HEAD {head[:12]} on {member.get('ref')} does not contain the recorded pin {recorded[:12]} "
@@ -2212,7 +2652,7 @@ def _native_store_commit(
         head = _store_git(root, "rev-parse", "--verify", "HEAD", check=False)
         committed = set(_store_git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD").stdout.split("\0")) if head.returncode == 0 else set()
         for path in dict.fromkeys(["grip.toml", *[m["path"] for m in changed], *filter(None, indexed)]):
-            if path in ENGINE_WRITTEN_FILES:
+            if path in ENGINE_WRITTEN_FILES or path.startswith(f"{FIELDS_DIR}/"):
                 continue   # written by this verb from grip.toml; the declaration cannot omit or ignore it
             if not path_is_included(declaration, path):
                 raise NativeStoreRefusal(f"{path} is not included by .gitinclude; update the declaration before store commit", 4)
@@ -2221,6 +2661,20 @@ def _native_store_commit(
                 raise NativeStoreRefusal(f"{path} is ignored by Git; resolve its ignore rule before store commit", 4)
             if ignored.returncode not in (0, 1):
                 raise NativeStoreRefusal(f"cannot measure .gitinclude coverage for {path}: {_git_detail(ignored)}", 5)
+    else:
+        # With no declaration nothing judged the index, so a path the author staged by hand rode into the record.
+        # Judge the staged diff against HEAD: a file the root already tracks unchanged is not in it, so an adopted
+        # root's own files need no special case. The set is what the steps below write. --no-renames: a rename is
+        # otherwise named by its destination alone, so a root file moved under an allowed path hid its deletion.
+        written = {"grip.toml", ".gitinclude", *ENGINE_WRITTEN_FILES, *(m["path"] for m in changed)}
+        staged_paths = _store_git(root, "diff", "--cached", "--no-renames", "--name-only", "-z").stdout.split("\0")
+        stray = [p for p in staged_paths if p and p not in written and not p.startswith(f"{FIELDS_DIR}/")]
+        if stray:
+            raise NativeStoreRefusal(
+                f"{stray[0]} is staged but store commit does not record it ({len(stray)} such path(s)); "
+                "unstage it before store commit",
+                4,
+            )
     _write_native_members(root, changed)
     _store_git(root, "add", "grip.toml")
     if not full and not has_foreign_gitmodules(root):   # full mode never projects a .gitmodules
@@ -2235,13 +2689,13 @@ def _native_store_commit(
         (root / ".gitmodules").unlink(missing_ok=True)
     if has_declaration:
         _store_git(root, "add", ".gitinclude")
-    carried: list[str] = []   # field-commits the grip commit carries as parents (full mode)
+    sidecar: list[str] = []   # the field sidecar paths staged (full mode)
     for member in changed:
-        entry = member["pin"]
         if full:
-            entry = _field_commit(root, member, layers_by_member.get(member["name"], []))
-            carried.append(entry)
-        _store_git(root, "update-index", "--add", "--cacheinfo", f"160000,{entry},{member['path']}")
+            sidecar += _stage_field_sidecar(root, member, layers_by_member.get(member["name"], []))
+        _store_git(root, "update-index", "--add", "--cacheinfo", f"160000,{member['pin']},{member['path']}")
+    if full:
+        _keep_fields_sparse(root, sidecar)
     if full and changed:
         _keep_member_paths_owned(root, changed)
     # Registered here, once every member's gitlink is in the index (init matches its paths against the index), and
@@ -2267,10 +2721,7 @@ def _native_store_commit(
     branch = _store_git(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
     shadow_was = (_store_git(root, "rev-parse", "--verify", "-q", _shadow_ref_for(branch), check=False).stdout.strip()
                   if branch else "")
-    if full:
-        _commit_with_carried(root, message, carried)
-    else:
-        _store_git(root, *_commit_identity_args(root), "commit", "--no-verify", "-m", message)
+    _store_git(root, *_commit_identity_args(root), "commit", "--no-verify", "-m", message)
     if branch:
         _name_shadow(root, shadow_was)
     return True
@@ -2299,10 +2750,8 @@ def _native_store_check(root: Path, coverage: bool = True) -> list[dict[str, str
         # the row that exists to pin "every verb that reads the pin exits 4 and names BOTH
         # values" goes red -- measured 2026-09-28 when this helper was introduced.
         gitlink = _recorded_pin(root, member, full) or ""
-        if gitlink != member["pin"]:
-            raise NativeStoreRefusal(
-                f"{member['name']} gitlink {gitlink or '<missing>'} disagrees with pin {member['pin']}", 4
-            )
+        if gitlink != member.get("line", member["pin"]):  # check reports the line against the gitlink
+            raise NativeStoreRefusal(_gitlink_disagreement(root, {**member, "pin": member.get("line", member["pin"])}, gitlink or None, full), 4)
         # §5a's input is the RECORDED PIN, not the member's current HEAD: this verb asks
         # whether the pin the root publishes is still covered, and a member whose HEAD has
         # moved is `unpinned` (a status observation) whose recorded pin may be fine.
@@ -2336,7 +2785,7 @@ def _refuse_undeclared_gitlinks(root: Path, members: list[dict[str, str]]) -> No
 
 def _undeclared_gitlink_lines(root: Path, members: list[dict[str, str]]) -> list[str]:
     """One refusal line per root-index gitlink that no member declares; `check` raises them, `status` prints them."""
-    declared = {str(PurePosixPath(member["path"])) for member in members}   # the index spells `./a` and `a/` as `a`
+    declared = {keys.member_path_key(member["path"]) for member in members}   # the index spells `./a` and `a/` as `a`
     stray = sorted(path for path in store_hooks._index_gitlinks(root, None) if path not in declared)
     return [f"undeclared gitlink {path!r} in the root index: grip.toml has no member at that path; "
             f"declare it as a member, or remove it from the index with `git rm --cached -f -- {shlex.quote(path)}`"
@@ -2363,7 +2812,7 @@ def _layer_carries(root: Path, member: dict[str, str], layers: list[bytes]) -> N
         bundle = Path(tmp) / "layer.bundle"
         bundle.write_bytes(layers[-1])
         heads = gitops.run(root, "bundle", "list-heads", str(bundle), binary=True)
-    carried = {line.split()[0] for line in heads.stdout.decode(errors="replace").splitlines() if line.split()}
+    carried = {line.split()[0] for line in heads.stdout.decode(errors="replace").split("\n") if line.split()}
     if heads.returncode or member["pin"] not in carried:
         raise NativeStoreRefusal(
             f"full_mode_layer_does_not_carry_pin: {member['name']} pin {member['pin']} is not the head of its last layer", 3)
@@ -2403,8 +2852,62 @@ def _root_origin_for_push(root: Path, to: str | None) -> str | None:
     return to
 
 
+# GitHub's wording for a file over its size limit, as given in its own
+# documentation: https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github
+# No host was measured; this pattern follows that page only.
+_HOST_SIZE_LINE = re.compile(
+    r"^remote: error: File (?P<path>.+) is (?P<size>[0-9.]+ MB); "
+    r"this exceeds GitHub's file size limit of (?P<limit>[0-9.]+) MB\s*$",
+    re.MULTILINE,
+)
+
+# The same page gives the limit as 100 MiB, so "MB" in that line is read as
+# MiB. Not measured on a host.
+_HOST_MB = 1024 * 1024
+
+
+def host_size_refusal(stderr: str, pushed) -> tuple[str, str, tuple[str, ...], str] | None:
+    """Name the file a host refused for size: (path, "<N> MB", members, "<L> MB" the host's limit).
+
+    ``pushed`` is a list of (member name, repo path, commit sha). ``members``
+    holds every pushed member, in push order, whose blob at the path is over
+    the limit the host named; it is empty when none is, and the member is
+    then not determined. Returns None when the stderr has no size line we
+    know.
+    """
+    m = _HOST_SIZE_LINE.search(stderr)
+    if m is None:
+        return None
+    path, size = m.group("path"), m.group("size")
+    limit = float(m.group("limit")) * _HOST_MB
+    over: list[str] = []
+    for member, repo, sha in pushed:
+        # The read ignores replace refs and grafts, so the blob is the pushed commit's own.
+        out = gitops.real_history_run(repo, "ls-tree", "-r", "-l", "-z", sha, "--", path, binary=True)
+        if out.returncode != 0:
+            continue
+        for row in out.stdout.split(b"\0"):
+            meta, _, name = row.partition(b"\t")
+            if name != os.fsencode(path):
+                continue
+            blob_size = meta.split()[-1]
+            if blob_size.isdigit() and int(blob_size) > limit:
+                over.append(member)
+            break
+    return (path, size, tuple(over), f"{m.group('limit')} MB")
+
+
+def host_size_line(path: str, member: str | None, size: str, limit: str) -> str:
+    """gr2's one line for a push the host refused for size; ``member`` None keeps "a member not determined"."""
+    who = f"member {member}" if member else "a member not determined"
+    return f"push refused by the host for size: {path} in {who} is {size} (host limit {limit}); nothing moved"
+
+
+_LANDED_RETRY_SECONDS = 10.0
+
+
 def _atomic_push(root: Path, refspecs: list[tuple[str, str]], verify: bool = True,
-                 leases: dict[str, str] | None = None) -> bool:
+                 leases: dict[str, str] | None = None, members: list[tuple[str, str]] = ()) -> bool:
     """ONE `git push --atomic` of every (commit, ref), so the remote moves all of them or none. A refusal names
     each rejected ref with git's reason, plus the remote's own lines (a pre-receive hook declines every ref in the
     push, so only its message says which one it refused).
@@ -2418,33 +2921,36 @@ def _atomic_push(root: Path, refspecs: list[tuple[str, str]], verify: bool = Tru
     # whole atomic push when origin's advertised value differs, so a writer landing after the freshness check is
     # turned away and nothing moves.
     leased = [f"--force-with-lease={ref}:{value}" for ref, value in (leases or {}).items()]
-    proc = _store_git(root, "push", "--porcelain", "--atomic", *leased, *([] if verify else ["--no-verify"]), "origin",
-                      *[f"{sha}:{ref}" for sha, ref in refspecs], check=False)
-    if proc.returncode == 0:
-        return False
-    listed = _store_git(root, "ls-remote", "origin", *[ref for _, ref in refspecs], check=False)
-    held = {parts[1]: parts[0] for parts in (line.split("\t") for line in listed.stdout.splitlines()) if len(parts) == 2}
-    if listed.returncode == 0 and all(held.get(ref) == sha for sha, ref in refspecs):
-        return True
-    rejected = [line.split("\t") for line in proc.stdout.splitlines() if line.startswith("!")]
+    # A push refused on a lock while another push of the same refs holds it (its locks taken, its refs not yet moved)
+    # reads origin before that push lands. While every ref is still at its lease or already at its target, the same
+    # leased push is tried again, bounded; a ref at any third value, or a refusal that is not a lock, refuses at once.
+    deadline = time.monotonic() + _LANDED_RETRY_SECONDS
+    while True:
+        proc = _store_git(root, "push", "--porcelain", "--atomic", *leased, *([] if verify else ["--no-verify"]),
+                          "origin", *[f"{sha}:{ref}" for sha, ref in refspecs], check=False)
+        if proc.returncode == 0:
+            return False
+        listed = _store_git(root, "ls-remote", "origin", *[ref for _, ref in refspecs], check=False)
+        try:
+            held = {name: sha for sha, name in gitops.ls_remote_rows(listed.stdout)}
+        except gitops.LsRemoteMalformed:
+            held = {}  # an unreadable answer proves nothing landed: the refusal below names the push's own rejection
+        if listed.returncode == 0 and all(held.get(ref) == sha for sha, ref in refspecs):
+            return True
+        in_flight = "cannot lock ref" in (proc.stderr or "") and listed.returncode == 0 and all(
+            held.get(ref, "") in {sha, (leases or {}).get(ref, held.get(ref, ""))} for sha, ref in refspecs)
+        if not in_flight or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    # `members` is (name, pin) for each member riding this push; its pin was fetched into the root, so it is read there.
+    found = host_size_refusal(proc.stderr or "", [(name, str(root), pin) for name, pin in members])
+    if found is not None:
+        raise RuntimeError(host_size_line(found[0], ", ".join(found[2]) or None, found[1], found[3]) + "\n" + proc.stderr)
+    rejected = [line.split("\t") for line in gitops.for_each_ref_rows(proc.stdout) if line.startswith("!")]
     named = "; ".join(f"{parts[1].split(':', 1)[1]} {parts[2]}" for parts in rejected if len(parts) >= 3)
     remote = " | ".join(line.strip() for line in proc.stderr.splitlines() if line.startswith("remote:"))
     raise RuntimeError(f"atomic push refused, no ref moved on origin: {named or proc.stderr.strip()[:300]}"
                        + (f" ({remote})" if remote else ""))
-
-
-def _normalised_origin(url: str) -> str:
-    """The url with one trailing `/` and then one `.git` stripped and the host case-folded (`scheme://host/...` or
-    scp-like `user@host:path`). Used only to REFUSE an alias, never to include one."""
-    url = url[:-1] if url.endswith("/") else url
-    url = url[:-4] if url.endswith(".git") else url
-    scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://)([^/]*)(.*)$", url)
-    if scheme:
-        return scheme.group(1) + scheme.group(2).lower() + scheme.group(3)
-    scp = re.match(r"^([^/:@]+@)?([^/:]+):(?!//)(.*)$", url)
-    if scp and not re.match(r"^[A-Za-z]:[\\/]", url):
-        return (scp.group(1) or "") + scp.group(2).lower() + ":" + scp.group(3)
-    return url
 
 
 def _same_repo_member_refs(root: Path, branch: str) -> list[tuple[str, str, str]]:
@@ -2453,7 +2959,8 @@ def _same_repo_member_refs(root: Path, branch: str) -> list[tuple[str, str, str]
     push sends root objects, and the member's commits live in the member's own clone.
 
     Inclusion stays exact-string. A member whose origin differs from the root's only as an
-    alias (a trailing `/`, a `.git`, the host's case) is REFUSED, exit 4, naming the member and both strings: it is
+    alias (any spelling `keys.may_be_same_repository` folds: a trailing `/`, a `.git`, the host's case, scp vs https,
+    user or port, `file://`, relative vs absolute) is REFUSED, exit 4, naming the member and both strings: it is
     very likely the same repository, and leaving it out silently would publish a root record whose pinned ref did not
     move with it. A member in a genuinely different repository is still left out silently."""
     origin = _store_git(root, "remote", "get-url", "origin").stdout.strip()
@@ -2461,7 +2968,8 @@ def _same_repo_member_refs(root: Path, branch: str) -> list[tuple[str, str, str]
     found: list[tuple[str, str, str]] = []
     for member in members:
         if member["remote"] != origin:
-            if _normalised_origin(member["remote"]) == _normalised_origin(origin):
+            checkout = root / member.get("path", member["name"])
+            if keys.may_be_same_repository(member["remote"], checkout, origin, root):
                 raise NativeStoreRefusal(
                     f"{member['name']}'s origin {member['remote']!r} names the root's origin {origin!r} by another "
                     f"string; --atomic includes only an exact match, so record one url for both and push again", 4)
@@ -2554,7 +3062,10 @@ def _leases(root: Path, tip: str, refs: list[str]) -> dict[str, str]:
     if listed.returncode:
         detail = " | ".join(line.strip() for line in listed.stderr.splitlines() if line.strip())[:300]
         raise NativeStoreRefusal(f"cannot verify origin's shadow, so nothing was pushed: {detail}", 5)
-    held = {parts[1]: parts[0] for parts in (line.split("\t") for line in listed.stdout.splitlines()) if len(parts) == 2}
+    try:
+        held = {name: sha for sha, name in gitops.ls_remote_rows(listed.stdout)}
+    except gitops.LsRemoteMalformed as exc:
+        raise NativeStoreRefusal(f"cannot verify origin's shadow, so nothing was pushed: {exc}", 5) from None
     leases: dict[str, str] = {}
     for ref in refs:
         now = held.get(ref, "")
@@ -2570,9 +3081,9 @@ def _leases(root: Path, tip: str, refs: list[str]) -> dict[str, str]:
         if now and now != tip:
             line = _store_git(root, "rev-list", "--first-parent", tip).stdout.split()
             if now not in line:
-                if _store_git(root, "merge-base", "--is-ancestor", tip, now, check=False).returncode == 0:
+                if gitops.is_ancestor(root, tip, now) is True:
                     why = "behind: this push's tip is an ancestor of it"
-                elif _store_git(root, "merge-base", "--is-ancestor", now, tip, check=False).returncode:
+                elif gitops.is_ancestor(root, now, tip) is not True:
                     why = "rewrite: it is not an ancestor of this push's tip"
                 else:
                     why = "not on the first-parent line of this push's tip (a merge took it as a side parent)"
@@ -2660,7 +3171,8 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         # THE FENCE first, so a hand-edited pin gets its own name and not a later reader's: a hand commit whose
         # recorded pins equal the shadow's pushes, and the shadow advances to it in the same atomic push (the implicit
         # --snapshot); one that edits a pin is refused before anything moves.
-        pins = _native_members_at(root, "HEAD")
+        # The fence checks the derived copy (HEAD's lines) against the gitlinks, so it reads the lines themselves.
+        pins = _recorded_pins(_recorded_text_at(root, "HEAD"), root)
         mode = _workspace_mode(tomllib.loads(_store_git(root, "show", "HEAD:grip.toml").stdout))
         _refuse_unrecorded_pins(root, pins, shadow, mode, _gitlinks_at(root, "HEAD", pins))
     recursed: list[dict[str, str]] = []
@@ -2690,7 +3202,8 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         landed_by_another = _atomic_push(root, [(tip, f"refs/heads/{branch}"), (tip, _shadow_ref(root)),
                                                 *[(pin, ref) for _, pin, ref in same_repo],
                                                 *([rewound_ref] if rewound_ref else [])],
-                                         verify=recurse != "none", leases=leases)
+                                         verify=recurse != "none", leases=leases,
+                                         members=[(name, pin) for name, pin, _ in same_repo])
         for ref in leases:
             _store_git(root, "update-ref", "-m", "store push: tracking", _tracking_ref(ref), tip)
         if shadow != tip:
@@ -2727,11 +3240,22 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
 
 
 def _native_members_at(root: Path, revision: str) -> dict[str, str]:
+    """{name: pin} that ``revision`` records, for log, diff and the rewind lease. Compat: the gitlink at each member's
+    path (the line is a derived copy and is not read); a member with no gitlink there keeps its line. Full: the line."""
+    text = _recorded_text_at(root, revision)
+    if _workspace_mode(tomllib.loads(text)) == "full":
+        return _recorded_pins(text, root)
+    members = [m for m in tomllib.loads(text).get("members", []) if isinstance(m, dict)]
+    return {str(m["name"]): _member_pin(root, revision, m) or str(m.get("pin", "")) for m in members}
+
+
+def _recorded_text_at(root: Path, revision: str) -> str:
+    """``revision``'s grip.toml text, refusing the empty root commit by name."""
     if _store_git(root, "rev-parse", f"{revision}^{{tree}}").stdout.strip() == _EMPTY_TREE:
         raise NativeStoreRefusal(
             f"{revision} is the empty root commit that holds the first-parent place in a full-mode workspace; "
             f"it records no members, so name a commit that carries grip.toml", 5)
-    return _recorded_pins(_store_git(root, "show", f"{revision}:grip.toml").stdout, root)
+    return _store_git(root, "show", f"{revision}:grip.toml").stdout
 
 
 @_refuses_moved_workspace
@@ -2961,6 +3485,7 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
 STORE_STATUS_NOTES = {
     "layer": "  (the record's layers carry the pin; no remote has it, by design in full mode)",
     "missing": "  (the upstream branch does not contain the pin, and no layer carries it)",
+    "missing-full": "  (unpushed pin, no layer: no remote has the pin and the record carries no layer for it)",
     "no-pin": "  (grip.toml records no pin for this member; {commit} records one)",
     "stale": "  (the upstream has moved past the pin)",
     "unpinned": "  (the checkout has moved off the pin)",
@@ -3017,7 +3542,7 @@ def _native_store_status(root: Path) -> tuple[list[dict[str, str | None]], dict[
         # copy happens to be.
         path = _native_member_working_root(root, member, claimed)
         gitlink = _recorded_pin(root, member, full)
-        pin = member.get("pin") or None
+        pin = member.get("line", member.get("pin")) or None  # status reports the line against the gitlink
         top = _store_git(path, "rev-parse", "--show-toplevel", check=False)
         is_checkout = top.returncode == 0 and Path(top.stdout.strip()).resolve() == path.resolve()
         if not is_checkout:
@@ -3042,7 +3567,7 @@ def _native_store_status(root: Path) -> tuple[list[dict[str, str | None]], dict[
         measured = bool(separator and remote and branch and fetched is not None and not fetched.returncode)
         if not measured:
             state = "cannot-measure"
-        elif _store_git(path, "merge-base", "--is-ancestor", member["pin"], member["upstream"], check=False).returncode:
+        elif gitops.is_ancestor(path, member["pin"], member["upstream"]) is not True:
             # Full mode records a pin no remote has in LAYERS, so "upstream lacks the pin" is the
             # designed state there, not a loss: `check` calls it `layer`, and status must say the same
             # word for the same member (a healthy layered member used to read `missing`).
@@ -3053,7 +3578,7 @@ def _native_store_status(root: Path) -> tuple[list[dict[str, str | None]], dict[
             state = "stale"
         else:
             state = "upstream"
-        rows.append({"name": member["name"], "pin": member["pin"], "gitlink": gitlink, "head": head_sha, "state": state,
+        rows.append({"name": member["name"], "pin": pin, "gitlink": gitlink, "head": head_sha, "state": state,
                      **_member_inspection(path, member["upstream"] if measured else None)})
     # The root's status recurses into every member gitlink and the child status would refresh that member's index,
     # so the root read carries GIT_OPTIONAL_LOCKS=0 too (git passes it to the child).
@@ -3087,11 +3612,13 @@ def _own_member_paths(root: Path, members: list[dict[str, str]]) -> None:
     would show the member as modified. The root marks each member path skip-worktree through sparse-checkout, with the
     pattern '!/<path>' (no trailing slash: a gitlink is a file entry, and a slash pattern matches directories only),
     and sets sparse.expectFilesOutsideOfPatterns so git does not clear skip-worktree when the member's checkout appears
-    there. Both are set BEFORE any member is cloned in. info/exclude does nothing here: the gitlink is tracked.
-    Measured on git 2.50."""
+    there. Both are set BEFORE any member is cloned in. info/exclude does nothing here: the gitlink is tracked. The
+    patterns are ADDED to the ones the root's owner set, never replacing them. The `.grip/fields/` pattern goes in with
+    them, so a plain clone hides the sidecar at materialize, not only at its first store commit. Measured on git 2.50."""
     _store_git(root, "config", "sparse.expectFilesOutsideOfPatterns", "true")
-    patterns = ["/*", *[f"!/{m['path'].strip('/')}" for m in members]]
-    _store_git(root, "sparse-checkout", "set", "--no-cone", *patterns)
+    patterns = [f"!/{m['path'].strip('/')}" for m in members] + [FIELDS_SPARSE_PATTERN]
+    if _add_sparse_patterns(root, patterns):
+        _store_git(root, "sparse-checkout", "reapply")
 
 
 
@@ -3186,7 +3713,11 @@ def _native_store_materialize(root: Path) -> list[dict[str, str]]:
             # means an unreachable or unauthenticated origin, and only an answered, empty ls-remote says "gone".
             if _store_git(path, "cat-file", "-e", f"{member['pin']}^{{commit}}", check=False).returncode:
                 asked = _store_git(path, "ls-remote", "origin", covered_by, check=False)
-                if asked.returncode == 0 and not asked.stdout.strip():
+                try:
+                    vanished = asked.returncode == 0 and gitops.ls_remote_oid(asked.stdout, covered_by) is None
+                except ValueError:
+                    vanished = False
+                if vanished:
                     raise NativeStoreRefusal(
                         f"full_mode_covering_ref_vanished: {member['name']} covering ref {covered_by} is gone from origin "
                         f"(a merged branch is usually deleted) and pin {member['pin']} is not in the clone; "
@@ -3311,7 +3842,7 @@ def _native_store_migrate(root: Path, *, dry_run: bool = False) -> dict[str, obj
         # The branch the member is ON, read by the same helper init records it with, so the pin
         # is checked against the upstream init would write (`origin/core/main`, not a literal).
         _ref, upstream = _infer_member_branch(path)
-        if _store_git(path, "merge-base", "--is-ancestor", pin, upstream, check=False).returncode:
+        if gitops.is_ancestor(path, pin, upstream) is not True:
             raise NativeStoreRefusal(
                 f"{name} pin {pin} is not on {upstream}; {_push_or_switch(name, 'migrate')}", 3)
         planned[name] = pin
@@ -3567,14 +4098,46 @@ def grip_init_cmd(
             "(repeatable). The root is created when it does not exist."
         ),
     ),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        help=(
+            'The workspace mode of a new store: "compat" (the default) or "full". Full makes the root '
+            "a git repository on branch main with no grip.toml. Inside it, each member is checked out under "
+            "<member>.griplink, holding the member's own commit as the gitlink, and <member> links to that "
+            "checkout. A pin need not be on a remote. "
+            "A grip.toml that declares another mode, or an existing store in "
+            "another mode (no mode line is compat), is refused."
+        ),
+    ),
     root: Optional[Path] = STORE_ROOT_OPTION,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
     """Initialize a native store at cwd or the supplied root."""
     root = _store_root(root, workspace_root)
+    if mode is not None and mode not in workspace_mode.MODES:
+        typer.echo(f'--mode must be "compat" or "full", got {mode!r}', err=True)
+        raise typer.Exit(code=2)
+    from . import root_verbs
+
+    if root_verbs._is_git_root(root) and (root_verbs._has_stook(root) or root_verbs._has_griplink_gitlink(root)):
+        # An existing full-mode root: init does not switch a workspace's mode, and a second full init changes nothing.
+        if mode != "full" or member_paths or clone_values:
+            typer.echo(f"{root} is a full-mode workspace root; init does not switch a workspace's mode, and members "
+                       "are added with gr2 add <url>", err=True)
+            raise typer.Exit(code=4)
+        typer.echo(f"{root} is already a full-mode workspace root")
+        return
+    from .grip import _is_native_workspace
+
+    if mode == "full" and not _is_native_workspace(root):
+        # A new full-mode root is a griplink root (section 13); an existing store keeps its own engine below, which
+        # refuses a mode switch by name.
+        _griplink_init(root, member_paths=member_paths, clone_values=clone_values, json_output=json_output)
+        return
     try:
         clones = _parse_clone_values(clone_values) if clone_values else None
-        hook_states = _native_store_init(root, member_paths=member_paths, clones=clones)
+        hook_states = _native_store_init(root, member_paths=member_paths, clones=clones, mode=mode)
         slot_problem = _write_slot_pointer(root)
     except NativeStoreRefusal as exc:
         typer.echo(str(exc), err=True)
@@ -3601,6 +4164,31 @@ def grip_init_cmd(
     return
 
 
+@grip_app.command("add")
+def grip_add_cmd(
+    value: str = typer.Argument(..., help="NAME=URL: clone URL at <root>/NAME and record it as a member."),
+    ref: Optional[str] = typer.Option(None, "--ref", help="The branch to clone and record (default: the remote's HEAD)."),
+    root: Optional[Path] = STORE_ROOT_OPTION,
+) -> None:
+    """Add one member to an existing store; `store commit` then records it in the root."""
+    root = _store_root_upward(root, "add", "git add")
+    try:
+        if ref is not None:
+            name_rules.git_ref(ref, "--ref")
+        ((name, url),) = _parse_clone_values([value], label="store add NAME=URL values")
+        member = _native_store_add(root, name, url, ref)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2)
+    except NativeStoreRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code)
+    typer.echo(f"Added {member['name']} at {member['pin']} ({member['ref']}); run store commit to record it")
+    for line in store_hooks.gitmodules_problems(root):
+        typer.echo(line, err=True)
+    return
+
+
 @grip_app.command("commit")
 def grip_commit_cmd(
     message: str = typer.Option(..., "--message", "-m", help="Message for the root commit that records the member pins"),
@@ -3616,7 +4204,7 @@ def grip_commit_cmd(
     commits its upstream lacks are carried as a layer in the member's record, so `store push` and a clone
     plus `store materialize` rebuild it on another machine without pushing the member.
     """
-    root = _store_root(root)
+    root = _store_root_upward(root, "commit", "git commit")
     layered: list[str] = []
     try:
         committed = _native_store_commit(root, message, layered, allow_rewind=allow_rewind)
@@ -3739,6 +4327,28 @@ def _store_status_line(member: dict) -> str:
             f"dirty={count(member.get('dirty'))}")
 
 
+def _compose_document(root: Path) -> dict:
+    """The root's grip.toml for a root compose. A root with no grip.toml and no committed spec composes nothing, so
+    a verb that reached this point another way (its members given to it) keeps its own outcome."""
+    try:
+        return _grip_document(root)
+    except NativeStoreRefusal:
+        return {}
+
+
+def _compose_members(root: Path) -> list[dict[str, str]]:
+    """Each member's name and the working root a verb reads it at, for a root compose. Unreadable members: none."""
+    try:
+        members = _native_members(root)
+    except NativeStoreRefusal:
+        return []
+    rows = []
+    for member in members:
+        claimed = _claimed_member_paths(root, members, exclude=member)
+        rows.append({"name": member["name"], "path": str(_native_member_working_root(root, member, claimed))})
+    return rows
+
+
 @grip_app.command("status")
 def grip_status_cmd(
     root: Optional[Path] = STORE_ROOT_OPTION,
@@ -3759,16 +4369,21 @@ def grip_status_cmd(
         # fire).
         typer.echo(f"{STORE_INCOMPLETE_PREFIX}{exc}", err=True)
         raise typer.Exit(code=5)
+    full = _workspace_mode(_grip_document(root)) == "full"
     if json_output:
         typer.echo(json.dumps({"status": "status", "members": members, "root": root_status}))
     else:
         for member in members:
-            note = STORE_STATUS_NOTES.get(member["state"], "").format(commit=_store_advice(root, "commit"))
+            key = "missing-full" if full and member["state"] == "missing" else member["state"]
+            note = STORE_STATUS_NOTES.get(key, "").format(commit=_store_advice(root, "commit"))
             typer.echo(_store_status_line(member) + note)
     # A hook that will not run is a finding, not a pass: said on stderr in both modes so stdout is unchanged.
     for line in store_hooks.hook_problems(root, store_hooks.hook_states(root)):
         typer.echo(line, err=True)
     for line in store_hooks.gitmodules_problems(root):
+        typer.echo(line, err=True)
+    # A root compose whose dest is missing or stale is named on stderr; status writes nothing.
+    for line in root_compose.drift(root, _compose_document(root), _compose_members(root)):
         typer.echo(line, err=True)
     # THE TABLE PRINTS IN EVERY CASE, and the code follows it. A diagnostic that exits 0 on
     # an inconsistency is the silent-success class: the root snapshot a clone would
@@ -3780,10 +4395,7 @@ def grip_status_cmd(
             if member["pin"] is None:
                 typer.echo(f"{member['name']}: grip.toml has no pin; run {_store_advice(root, 'commit')} to record one", err=True)
                 continue
-            typer.echo(
-                f"{member['name']} gitlink {member['gitlink'] or '<missing>'} disagrees with pin {member['pin']}",
-                err=True,
-            )
+            typer.echo(_gitlink_disagreement(root, member, member["gitlink"], full), err=True)
         raise typer.Exit(code=4)
     # An undeclared gitlink in the root index is the refusal `check` gives (exit 3), said after the
     # table. It is a measured local fact, so it outranks 5 (a member that could not be measured).
@@ -3815,6 +4427,12 @@ def grip_materialize_cmd(
         # fire).
         typer.echo(f"{STORE_INCOMPLETE_PREFIX}{exc}", err=True)
         raise typer.Exit(code=5)
+    # The root's own composed files (a root AGENTS.md built from members), after every member is in place.
+    try:
+        composed = root_compose.apply(root, _compose_document(root), members)
+    except root_compose.RootComposeRefusal as exc:
+        typer.echo(f"gr2 checkout: {exc}", err=True)
+        raise typer.Exit(code=exc.code)
     # A plain `git clone` copies no hooks, so a root cloned and materialized ran plain git with none of the store's
     # checks (an unpushed pin committed with exit 0). The same installer `store init` uses: it never writes over
     # another owner's hook or into a core.hooksPath, and reports both. The members are already in place here, so a
@@ -3835,11 +4453,11 @@ def grip_materialize_cmd(
                     err=True,
                 )
     # stderr in both modes, so neither stdout contract moves
-    for line in hook_lines:
+    for line in [*composed, *hook_lines]:
         typer.echo(line, err=True)
 
 
-@grip_app.command("migrate")
+@grip_app.command("migrate", hidden=True)
 def grip_migrate_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Print the alpha-to-native plan without writing"),
     root: Optional[Path] = STORE_ROOT_OPTION,
@@ -3868,7 +4486,7 @@ def grip_migrate_cmd(
         typer.echo(f"Migrated alpha {payload['alpha_head']} to root {payload['root_commit']}")
 
 
-@grip_app.command("migrate-reviews")
+@grip_app.command("migrate-reviews", hidden=True)
 def grip_migrate_reviews_cmd(
     root: Optional[Path] = typer.Argument(None, help="The native store root whose pinned reviews to migrate"),
     root_option: Optional[Path] = STORE_ROOT_OPTION,
@@ -3885,6 +4503,12 @@ def grip_migrate_reviews_cmd(
     except grip_mod.GripCorruptError as exc:
         typer.echo(f"refused: {exc}", err=True)
         raise typer.Exit(code=4)
+    except grip_mod.GripStoreMissing as exc:  # the wrong place, as `store add -C <member>`
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=4)
+    except grip_mod.GripInitError as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=5)
     if json_output:
         typer.echo(json.dumps({"receipt": str(receipt), "rows": rows}))
     else:
@@ -3941,7 +4565,7 @@ def grip_snapshot_cmd(
         _echo_layered(root, layered)
 
 
-@grip_app.command("log")
+@grip_app.command("log", hidden=True)
 def grip_log_cmd(
     max_count: int = typer.Option(10, "--max-count", "-n", help="Max entries to show"),
     root: Optional[Path] = STORE_ROOT_OPTION,
@@ -3978,7 +4602,7 @@ def grip_log_cmd(
         typer.echo(f"{entry['commit']} {entry['message']}")
 
 
-@grip_app.command("diff")
+@grip_app.command("diff", hidden=True)
 def grip_diff_cmd(
     ref_a: str = typer.Argument(None, help="First root commit (default: HEAD~1)"),
     ref_b: str = typer.Argument(None, help="Second root commit (default: HEAD)"),
@@ -4013,7 +4637,7 @@ def grip_diff_cmd(
             typer.echo(f"{marker} {member['name']} {member['old_pin']} -> {member['new_pin']}")
 
 
-@grip_app.command("checkout")
+@grip_app.command("checkout", hidden=True)
 def grip_checkout_cmd(
     ref: str = typer.Argument(..., help="Root commit to materialize the members at"),
     root: Optional[Path] = STORE_ROOT_OPTION,
@@ -4027,7 +4651,7 @@ def grip_checkout_cmd(
     rather than leaving a silent partial tree) and defines no second materialization path. It
     delegates to the same helper materialize uses for exactly that reason.
     """
-    root = _store_root(root)
+    root = _store_root_upward(root, "checkout", "git checkout")
     try:
         resolved, members = _native_store_checkout(root, ref)
     except NativeStoreRefusal as exc:

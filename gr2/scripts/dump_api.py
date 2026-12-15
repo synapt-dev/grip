@@ -8,7 +8,7 @@ same PR; the gate that enforces that is ``tests/test_api_dump.py``.
 Grouping is a core rule (``gr2/api_core.py``) over a fact only this file can
 supply: which command each item belongs to. The walk hands it over for free for
 verbs, flags and positionals; the json table supplies its own verb key; an exit
-code is filed under the group that returns it; and the layout rows, which belong
+code is filed under the group or verb that returns it; and the layout rows, which belong
 to no verb at all, render under ``LAYOUT_GROUP``.
 
 Item kinds emitted here: ``verb``, ``flag``, ``arg``, ``exit``, ``json``,
@@ -159,6 +159,11 @@ def _walked_items() -> list[api_core.Row]:
         # Hidden is the leaf's own flag OR an ancestor group's, which the walk
         # reports as the name of the group that did it.
         hidden = bool(getattr(cmd, "hidden", False)) or hidden_by is not None
+        # A leaf hidden by its OWN flag is marked `(hidden)` even under a hidden
+        # group: the own flag is what makes it an alias (`repo hook-run` under the
+        # hidden `repo` plumbing group), and `(hidden:repo)` would lose that.
+        if getattr(cmd, "hidden", False):
+            hidden_by = None
         # THE GROUP IS THE COMMAND PATH, and this is the only place the tree is
         # in hand -- so nothing downstream has to re-derive a command by
         # splitting a spelling, and an item cannot be filed under a command the
@@ -259,9 +264,9 @@ def _exit_items() -> list[api_core.Row]:
             spelling = f"{group} {code} {reason}"
             if (group, code) in PREFIXED_CODES:
                 spelling += f' prefix:"{grip_cli.STORE_INCOMPLETE_PREFIX}"'
-            # An exit code belongs to the GROUP that returns it rather than to
-            # any one verb inside the group: the table is keyed by group and the
-            # code is shared by everything under it.
+            # An exit code belongs to the group or verb that returns it: a key
+            # naming a group shares the code with everything under it, a key
+            # naming a verb (``review wait``) holds it for that verb alone.
             rows.append(api_core.Row("exit", spelling, False, None, group))
     return rows
 

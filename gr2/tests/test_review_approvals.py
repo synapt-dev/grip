@@ -4,13 +4,19 @@ import hashlib
 import json
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 import pytest
 
 from typer.testing import CliRunner
 
-from gr2.python_cli import approvals, check_records, merge_gate, set_check
+try:
+    from typer._click.utils import strip_ansi
+except ImportError:  # older Typer
+    from click.utils import strip_ansi
+
+from gr2.python_cli import approvals, check_records, merge_gate, next_steps, set_check
 from gr2.python_cli.app import app
 
 runner = CliRunner()
@@ -57,6 +63,10 @@ def world(tmp_path, monkeypatch):
     published = runner.invoke(app, ["review", "publish", "gr:" + rid, "--remote", str(remote)])
     assert published.exit_code == 0, published.output
     git(member, "push", remote, "feature")
+    # Reviewers change by config user.name, so the env name (which review_author_name reads first) is dropped after
+    # setup; the member keeps Author A as its commit author through config.
+    git(member, "config", "user.name", "Author A")
+    monkeypatch.delenv("GIT_AUTHOR_NAME")
     return dict(workspace=workspace, member=member, remote=remote, base=base, head=head, rid=rid)
 
 
@@ -92,6 +102,76 @@ def test_default_approve_counts_two_names_and_refuses_the_author(world):
     assert git(remote, "rev-parse", "main") == base
     print(json.dumps({"proof": "approve_plus_count", "identities": ["Author A", "Approver B", "Approver C"],
                       "review": rid, "tip": tip, "count": observed["count"], "signed": False}))
+
+
+def test_author_alone_is_told_the_solo_merge_and_the_printed_command_merges(world):
+    """An author alone in a workspace reads the self-stamp refusal; its next line names the explicit zero, and that
+    command, run as printed, merges with no approver and says where the zero came from."""
+    import shlex
+    refused = runner.invoke(app, ["review", "approve"])
+    assert refused.exit_code == 2 and "self_approval" in refused.output, refused.output
+    advice = next(x for x in refused.output.splitlines() if x.startswith("next: "))
+    assert "a different approver" in advice, advice  # the second-approver path is still the first one named
+    solo = advice.split("with no other approver: ", 1)[1]
+    argv = shlex.split(solo)
+    assert argv[:3] == ["gr2", "review", "merge"] and argv[-2:] == ["--approvals", "0"], argv
+    check_records.run_check(world["member"], str(world["remote"]), world["head"], "test", [sys.executable, "-c", "pass"])
+    merged = runner.invoke(app, argv[1:])
+    assert merged.exit_code == 0, merged.output
+    receipt = json.loads(merged.stdout)
+    assert receipt["approvals"]["required"] == 0 and receipt["approvals"]["source"] == "--approvals", receipt
+    assert git(world["remote"], "rev-list", "--parents", "-n", "1", "main").split()[1:] == [world["base"], world["head"]]
+
+
+def test_author_alone_under_an_approvals_floor_is_not_told_the_solo_merge(world):
+    """Under grip.toml [approvals] required = 1, --approvals 0 lowers nothing, so the self-stamp refusal names the
+    floor instead of a solo merge that would refuse."""
+    set_policy(world, 1)
+    refused = runner.invoke(app, ["review", "approve"])
+    assert refused.exit_code == 2 and "self_approval" in refused.output, refused.output
+    advice = next(x for x in refused.output.splitlines() if x.startswith("next: "))
+    assert "a different approver" in advice, advice
+    assert "--approvals 0" not in advice and "no other approver" not in advice, advice
+    assert "requires 1 approval(s) (grip.toml [approvals] required)" in advice, advice
+
+
+def test_author_alone_in_a_review_open_lane_reads_the_floor_of_the_store(world, tmp_path):
+    """A `review open` lane stamps against the store it was opened from, so the self-stamp refusal reads that store's
+    grip.toml: under a floor of 1 the lane is not told the solo merge (the lane itself has no grip.toml)."""
+    set_policy(world, 1)
+    lane = tmp_path / "lane"
+    opened = runner.invoke(app, ["review", "open", str(world["workspace"]), "gr:" + world["rid"], "--lane-dir", str(lane)])
+    assert opened.exit_code == 0, opened.output
+    refused = runner.invoke(app, ["review", "stamp", str(lane)])
+    assert refused.exit_code == 2 and "self_approval" in refused.output, refused.output
+    advice = next(x for x in refused.output.splitlines() if x.startswith("next: "))
+    assert "--approvals 0" not in advice and "requires 1 approval(s)" in advice, advice
+
+
+def test_author_alone_in_a_review_open_lane_is_told_a_solo_merge_that_runs_as_printed(world, tmp_path):
+    """With no floor, the lane's solo line names the store and the review id, and runs as printed."""
+    import shlex
+    lane = tmp_path / "lane"
+    opened = runner.invoke(app, ["review", "open", str(world["workspace"]), "gr:" + world["rid"], "--lane-dir", str(lane)])
+    assert opened.exit_code == 0, opened.output
+    refused = runner.invoke(app, ["review", "stamp", str(lane)])
+    assert refused.exit_code == 2 and "self_approval" in refused.output, refused.output
+    advice = next(x for x in refused.output.splitlines() if x.startswith("next: "))
+    argv = shlex.split(advice.split("with no other approver: ", 1)[1])
+    assert "<review id>" not in argv and argv[-2:] == ["--approvals", "0"], argv
+    check_records.run_check(world["member"], str(world["remote"]), world["head"], "test", [sys.executable, "-c", "pass"])
+    merged = runner.invoke(app, argv[1:])
+    assert merged.exit_code == 0, merged.output
+
+
+def test_review_help_names_the_solo_path_in_step_three():
+    out = runner.invoke(app, ["review", "--help"])
+    assert out.exit_code == 0, out.output
+    # CI forces colour (GITHUB_ACTIONS), and a style can split "--approvals"; rich also draws panel borders.
+    text = " ".join(strip_ansi(out.output).replace("\u2502", " ").split())
+    step3 = text[text.index("3. gr2 review stamp"):text.index("4. gr2 check run")]
+    assert "no other approver" in step3 and "--approvals 0" in step3, step3
+    assert "no approvals required in grip.toml" in step3, step3
 
 
 def test_default_merge_reads_workspace_policy_and_counts_two_approvers(world):
@@ -153,7 +233,7 @@ def test_moved_head_cannot_reuse_the_old_chain(world):
     git(world["member"], "commit", "-m", "moved")
     git(world["member"], "push", world["remote"], "feature")
     default = runner.invoke(app, ["review", "merge"])
-    assert default.exit_code == 3 and "review_ambiguous" in default.output, default.output
+    assert default.exit_code == 3 and "review_not_found" in default.output, default.output
     explicit = runner.invoke(app, ["review", "merge", "gr:" + world["rid"]])
     assert explicit.exit_code == 3, explicit.output
     assert json.loads(explicit.stdout)["members"][0]["refused"].startswith("feature_moved")
@@ -277,7 +357,7 @@ def multi(world, tmp_path):
     members = {"member": dict(repo=world["member"], remote=world["remote"], head=world["head"], base=world["base"]),
                "beta": dict(repo=beta, remote=remote, head=head, base=world["base"])}
     rows = [{"key": key, "path": key, "remote": str(m["remote"]), "head": m["head"], "base": m["base"],
-             "ref": "refs/heads/main", "source": str(m["repo"])} for key, m in members.items()]
+             "ref": "refs/heads/main", "source": str(m["repo"]), "visibility": "public"} for key, m in members.items()]
     # The original member was already pushed by world as its feature branch tip, which pins and records
     # pushed_before_pin (1.0521306); no receipt is needed.
     rid = grip.create_review_bind_commit(workspace, rows)
@@ -304,8 +384,9 @@ def test_divergent_remote_tips_refuse_and_approve_repairs_a_linear_partial(multi
     merged = runner.invoke(app, ["review", "merge"])
     assert merged.exit_code == 3, merged.output
     receipt = json.loads(merged.stdout)
-    assert all(row["refused"].startswith("approval_chain_divergent") for row in receipt["members"])
-    assert str(beta) in merged.output and str(multi["remote"]) in merged.output
+    assert all(row["refused"].startswith("approvals_incomplete") for row in receipt["members"])
+    assert all(row["refusal"]["expected"] == tip for row in receipt["members"])
+    assert "not yet on beta" in merged.output and "retry" in merged.output
     assert before == {str(m["remote"]): git(m["remote"], "rev-parse", "main") for m in multi["members"].values()}
     repaired = approve_as(multi, "Approver C")
     assert repaired.exit_code == 0, repaired.output
@@ -365,7 +446,7 @@ def test_lease_race_refuses_then_a_fresh_attempt_appends(world, monkeypatch):
 
 def test_count_refuses_a_tip_that_moves_during_the_walk(monkeypatch):
     root, _ = _sample_link()
-    monkeypatch.setattr(approvals, "_context", lambda *args: (root, {"Author A"}))
+    monkeypatch.setattr(approvals, "_context", lambda *args, **kw: (root, {"Author A"}))
     measurements = iter(({"remote.git": "b" * 40}, {"remote.git": "c" * 40}))
     monkeypatch.setattr(approvals, "_remote_tips", lambda *args: next(measurements))
     monkeypatch.setattr(approvals, "_walk", lambda *args: [])
@@ -376,9 +457,10 @@ def test_count_refuses_a_tip_that_moves_during_the_walk(monkeypatch):
 def test_count_refuses_divergence_without_writes(monkeypatch):
     root, _ = _sample_link()
     tips = {"alpha.git": "b" * 40, "beta.git": "c" * 40}
-    monkeypatch.setattr(approvals, "_context", lambda *args: (root, {"Author A"}))
+    monkeypatch.setattr(approvals, "_context", lambda *args, **kw: (root, {"Author A"}))
     monkeypatch.setattr(approvals, "_remote_tips", lambda *args: tips)
     monkeypatch.setattr(approvals, "_walk", lambda *args: [])
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {tip})  # unrelated fake tips: a fork
     with pytest.raises(approvals.ApprovalRefused, match="approval_chain_divergent"):
         approvals.count_approvals(None, root["review_id"])
 
@@ -417,7 +499,7 @@ def test_bind_verification_failure_stops_before_any_remote(monkeypatch, tmp_path
 def test_author_is_refused_before_remote_measurement(monkeypatch):
     root, _ = _sample_link()
     monkeypatch.setattr(approvals, "_context", lambda *args: (root, {"Author A"}))
-    monkeypatch.setattr(approvals, "_git", lambda *args, **kwargs: "Author A")
+    monkeypatch.setattr(approvals.grip, "review_author_name", lambda *args: "Author A")
     monkeypatch.setattr(approvals, "_remote_tips", lambda *args: pytest.fail("author reached remote measurement"))
     with pytest.raises(approvals.ApprovalRefused, match="self_approval"):
         approvals.approve(Path.cwd(), root["review_id"])
@@ -480,6 +562,74 @@ def test_tip_fetch_must_match_its_advertisement(monkeypatch):
     monkeypatch.setattr(approvals, "_git", changed)
     with pytest.raises(approvals.ApprovalRefused, match="approval_chain_moved"):
         approvals._remote_tips(None, root)
+
+
+def _missing_remote(tmp_path):
+    """A remote that does not exist, named so git echoes a word the refusal must not carry."""
+    workspace = tmp_path / "ws"
+    git(tmp_path, "init", "-q", workspace)
+    return workspace, str(tmp_path / "sekretword-missing.git")
+
+
+def _refuses_by_key(caught, reason):
+    text = str(caught.value)
+    assert text == reason + ": m", text
+    full = "".join(traceback.format_exception(caught.value))
+    assert "sekretword" not in full, full
+    # Not only hidden from printing: git's refusal is not on the exception at all.
+    assert caught.value.__context__ is None and caught.value.__cause__ is None, repr(caught.value.__context__)
+
+
+def test_remote_tips_on_a_missing_remote_names_the_member_not_git(tmp_path):
+    workspace, remote = _missing_remote(tmp_path)
+    root, _ = _sample_link()
+    root["members"][0]["remote"] = remote
+    with pytest.raises(approvals.ApprovalRefused) as caught:
+        approvals._remote_tips(workspace, root)
+    _refuses_by_key(caught, "approval_remote_unreadable")
+
+
+def test_remote_tips_fetch_from_a_missing_remote_names_the_member_not_git(tmp_path, monkeypatch):
+    workspace, remote = _missing_remote(tmp_path)
+    root, _ = _sample_link()
+    root["members"][0]["remote"] = remote
+    ref = approvals.PREFIX + root["review_id"].removeprefix("gr:")
+    original = approvals._git
+    def advertised(repo, *args, **kwargs):
+        if args[0] == "ls-remote": return "b" * 40 + "\t" + ref
+        return original(repo, *args, **kwargs)
+    monkeypatch.setattr(approvals, "_git", advertised)
+    with pytest.raises(approvals.ApprovalRefused) as caught:
+        approvals._remote_tips(workspace, root)
+    _refuses_by_key(caught, "approval_remote_unreadable")
+
+
+def test_reconcile_push_to_a_missing_remote_names_the_member_not_git(tmp_path, monkeypatch):
+    workspace, remote = _missing_remote(tmp_path)
+    git(workspace, "commit", "-q", "--allow-empty", "-m", "tip")
+    tip = git(workspace, "rev-parse", "HEAD")
+    root, _ = _sample_link()
+    root["members"][0]["remote"] = remote
+    root["members"].append({**root["members"][0], "key": "other", "remote": str(workspace)})
+    monkeypatch.setattr(approvals, "_walk", lambda *args: [])
+    monkeypatch.setattr(approvals, "_longest", lambda *args: [tip])
+    with pytest.raises(approvals.ApprovalRefused) as caught:
+        approvals._reconcile(workspace, root, {"Author A"}, {remote: None, str(workspace): tip})
+    _refuses_by_key(caught, "approval_remote_push_refused")
+
+
+def test_approve_push_to_a_missing_remote_names_the_member_not_git(world, tmp_path, monkeypatch):
+    missing = str(tmp_path / "sekretword-missing.git")
+    original = approvals._git
+    def elsewhere(repo, *args, **kwargs):
+        if args[0] == "push":
+            args = tuple(missing if a == str(world["remote"]) else a for a in args)
+        return original(repo, *args, **kwargs)
+    monkeypatch.setattr(approvals, "_git", elsewhere)
+    refused = approve_as(world, "Approver B")
+    assert refused.exit_code == 2, refused.output
+    assert "approval_remote_push_refused: member" in refused.output, refused.output
+    assert "sekretword" not in refused.output, refused.output
 
 
 def test_reader_rejects_nested_member_paths(monkeypatch, tmp_path):
@@ -612,9 +762,21 @@ def test_reconcile_refuses_a_changed_post_publish_measurement(monkeypatch):
 def test_missing_approver_refuses_before_remote_measurement(monkeypatch):
     root, _ = _sample_link()
     monkeypatch.setattr(approvals, "_context", lambda *args: (root, {"Author A"}))
-    monkeypatch.setattr(approvals, "_git", lambda *args, **kwargs: "")
+    monkeypatch.setattr(approvals.grip, "review_author_name", lambda *args: "")
     monkeypatch.setattr(approvals, "_remote_tips", lambda *args: pytest.fail("missing identity reached remote measurement"))
     with pytest.raises(approvals.ApprovalRefused, match="approval_identity_missing"):
+        approvals.approve(Path.cwd(), root["review_id"])
+
+
+def test_invalid_approver_name_refuses_before_remote_measurement(monkeypatch):
+    root, _ = _sample_link()
+    monkeypatch.setattr(approvals, "_context", lambda *args: (root, {"Author A"}))
+    # approve reads the identity through grip.review_author_name, GIT_AUTHOR_NAME first, so the bad name is set there.
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Approver\x1bB")
+    monkeypatch.setattr(approvals, "_git", lambda *args, **kwargs: "Approver\x1bB")
+    monkeypatch.setattr(approvals, "_remote_tips", lambda *args: pytest.fail("invalid identity reached remote measurement"))
+    monkeypatch.setattr(approvals, "_reconcile", lambda *args: pytest.fail("invalid identity reached reconcile"))
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_identity_invalid"):
         approvals.approve(Path.cwd(), root["review_id"])
 
 
@@ -718,6 +880,27 @@ def test_approve_uses_workspace_identity_from_a_member_cwd(world, monkeypatch):
     assert record["approver"]["name"] == "Workspace B"
 
 
+def test_one_person_with_env_and_config_names_apart_cannot_pin_then_approve(world, monkeypatch):
+    workspace, member, remote, base = (world[k] for k in ("workspace", "member", "remote", "base"))
+    (member / "payload").write_text("second\n")
+    git(member, "commit", "-am", "second")
+    head = git(member, "rev-parse", "HEAD")
+    git(member, "push", remote, "feature")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Env X")
+    git(workspace, "config", "user.name", "Config Y")
+    bound = runner.invoke(app, ["review", "bind", "--repo", "member", "--remote", str(remote),
+                               "--base", base, "--head", head, "--ref", "refs/heads/main", "--source", str(member)])
+    assert bound.exit_code == 0, bound.output
+    rid = approvals.current_review(workspace)
+    assert rid != world["rid"]
+    assert approvals._context(workspace, rid, None)[0]["author"] == "Env X"
+    published = runner.invoke(app, ["review", "publish", "gr:" + rid, "--remote", str(remote)])
+    assert published.exit_code == 0, published.output
+    with pytest.raises(approvals.ApprovalRefused, match="self_approval"):
+        approvals.approve(workspace, rid)
+    assert git(remote, "for-each-ref", approvals.PREFIX + rid) == ""
+
+
 @pytest.mark.parametrize("given", [-1, True, "2"])
 def test_invalid_requested_count_refuses(tmp_path, given):
     (tmp_path / "grip.toml").write_text("[approvals]\nrequired=2\n")
@@ -758,9 +941,14 @@ def test_git_adapter_keeps_input_timeout_and_raw_text(monkeypatch, tmp_path):
     monkeypatch.setattr(approvals.gitops, "run", launch)
     assert approvals._git(tmp_path, "hash-object", "--stdin", data="payload", raw=True) == "  result\n"
     assert approvals._git(tmp_path, "status") == "result"
+    for _, _, kwargs in seen:
+        env = kwargs.pop("env")
+        assert (env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"]) == ("1", "/dev/null")
+        assert env["PATH"] == approvals.os.environ["PATH"]
+    true_history = ("-c", "core.commitGraph=false")
     assert seen == [
-        (tmp_path, ("hash-object", "--stdin"), {"input": "payload", "timeout": 60, "raise_timeout": True}),
-        (tmp_path, ("status",), {"input": None, "timeout": 60, "raise_timeout": True}),
+        (tmp_path, (*true_history, "hash-object", "--stdin"), {"input": "payload", "timeout": 60, "raise_timeout": True}),
+        (tmp_path, (*true_history, "status"), {"input": None, "timeout": 60, "raise_timeout": True}),
     ]
 
 
@@ -1009,6 +1197,65 @@ def test_stamp_after_the_target_moved_refuses_base_moved_and_writes_nothing(worl
     assert _approval_refs(world["remote"]) == "", "no approval may be pushed for a review that cannot merge"
 
 
+@pytest.mark.parametrize("past", [False, True], ids=["tip_is_head", "one_past_head"])
+def test_stamp_after_the_target_fast_forwarded_to_the_head_refuses_head_already_on_target(world, past):
+    """A writer moved main to the reviewed head (or one past it) with no merge commit. base_moved's line sent the
+    stamper to update, which pins the same head and refuses head_already_on_remote: merge's answer instead."""
+    tip = world["head"]
+    if past:
+        tip = git(world["remote"], "commit-tree", git(world["remote"], "rev-parse", f"{tip}^{{tree}}"), "-p", tip,
+                  "-m", "past")
+    git(world["remote"], "update-ref", "refs/heads/main", tip)
+    if past:
+        git(world["member"], "fetch", "-q", world["remote"], "main")  # the tip object is held here
+    result = approve_as(world, "Approver B")
+    assert result.exit_code == 2, result.output
+    assert (f"head_already_on_target: member: the reviewed head {world['head']} is already in main at {tip}"
+            in result.output.splitlines()), result.output
+    advice = next(x for x in result.output.splitlines() if x.startswith("next: "))
+    assert advice == next_steps._nothing_to_merge() and "review update" not in advice, advice
+    assert "base_moved" not in result.output, result.output
+    assert _approval_refs(world["remote"]) == "", "no approval may be pushed for a review already on its target"
+
+
+def test_stamp_with_a_past_tip_not_held_here_keeps_base_moved(world):
+    """The ancestry read needs the tip object; one not fetched cannot be proved to hold the head."""
+    tip = git(world["remote"], "commit-tree", git(world["remote"], "rev-parse", f"{world['head']}^{{tree}}"), "-p",
+              world["head"], "-m", "past")
+    git(world["remote"], "update-ref", "refs/heads/main", tip)
+    result = approve_as(world, "Approver B")
+    assert result.exit_code == 2 and "base_moved: member:" in result.output, result.output
+    assert "head_already_on_target" not in result.output, result.output
+
+
+def test_stamp_after_a_real_base_move_keeps_base_moved_when_ancestry_says_no(world, monkeypatch):
+    """A tip held here that does not hold the head: the ancestry read answers False, and the stamp stays base_moved."""
+    moved = _advance(world["member"], world["remote"], world["base"])
+    answers = []
+    real = approvals.gitops.is_ancestor
+    monkeypatch.setattr(approvals.gitops, "is_ancestor", lambda *a, **k: answers.append(real(*a, **k)) or answers[-1])
+    result = approve_as(world, "Approver B")
+    assert answers == [False], answers
+    assert result.exit_code == 2 and "base_moved: member:" in result.output, result.output
+    assert moved[:12] in result.output and "head_already_on_target" not in result.output, result.output
+    assert _approval_refs(world["remote"]) == "", "no approval may be pushed for a review that cannot merge"
+
+
+def test_stamp_when_the_ancestry_read_fails_keeps_base_moved(world, monkeypatch):
+    """A tip that does hold the head, but git could not tell (None): only a proved yes reads head_already_on_target."""
+    tip = git(world["remote"], "commit-tree", git(world["remote"], "rev-parse", f"{world['head']}^{{tree}}"), "-p",
+              world["head"], "-m", "past")
+    git(world["remote"], "update-ref", "refs/heads/main", tip)
+    git(world["member"], "fetch", "-q", world["remote"], "main")
+    calls = []
+    monkeypatch.setattr(approvals.gitops, "is_ancestor", lambda *a, **k: calls.append(a) or None)
+    result = approve_as(world, "Approver B")
+    assert len(calls) == 1, calls
+    assert result.exit_code == 2 and "base_moved: member:" in result.output, result.output
+    assert "head_already_on_target" not in result.output, result.output
+    assert _approval_refs(world["remote"]) == "", "no approval may be pushed for a review that cannot merge"
+
+
 def test_control_stamp_with_the_target_at_the_base_succeeds(world):
     result = approve_as(world, "Approver B")
     assert result.exit_code == 0, result.output
@@ -1025,6 +1272,30 @@ def test_stamp_succeeds_while_another_branch_still_sits_at_the_base(world):
     assert result.exit_code == 0, result.output
 
 
+def test_stamp_with_an_unreadable_member_remote_refuses_by_name_and_writes_nothing(world):
+    """The base check's ls-remote fails (the remote is gone): a refusal naming the member and a next line, not
+    git's raw message, and no approval pushed."""
+    gone = world["remote"].with_name("gone.git")
+    world["remote"].rename(gone)
+    result = approve_as(world, "Approver B")
+    gone.rename(world["remote"])
+    assert result.exit_code == 2, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == "approval_remote_unreadable: member", result.output
+    assert lines[1].startswith("next: no stamp was written;") and str(world["remote"]) in lines[1], result.output
+    assert "does not appear" not in result.output, result.output
+    assert _approval_refs(world["remote"]) == ""
+
+
+def test_unreadable_remote_with_a_credential_is_never_printed(tmp_path):
+    remote = "https://user:sekret@127.0.0.1:1/x.git"
+    with pytest.raises(approvals.ApprovalRefused) as caught:
+        approvals._refuse_moved_base(tmp_path, "member", remote, "0" * 40, "gr:r", tmp_path, "1" * 40)
+    shown = f"{caught.value}\n{caught.value.next_step}"
+    assert str(caught.value) == "approval_remote_unreadable: member" and "sekret" not in shown, shown
+    assert shown.splitlines()[1].startswith("next: no stamp was written;"), shown
+
+
 @pytest.mark.parametrize("moved, still", [("beta", "member"), ("member", "beta")])
 def test_stamp_names_only_the_member_whose_target_moved(multi, moved, still):
     """Both orders: beta sorts first and member last, so a check of the first member alone fails one of them."""
@@ -1036,3 +1307,284 @@ def test_stamp_names_only_the_member_whose_target_moved(multi, moved, still):
     assert f"base_moved: {moved}:" in refusal and f"{still}:" not in refusal, refusal
     for m in multi["members"].values():
         assert _approval_refs(m["remote"]) == "", m["remote"]
+
+
+FIVE = ("api", "app", "core", "store", "svc")
+
+
+def _five(monkeypatch, tips):
+    root, _ = _sample_link()
+    root = {**root, "members": [{**root["members"][0], "key": k, "remote": k + ".git"} for k in FIVE]}
+    reads = iter(tips if isinstance(tips, list) else [tips, tips])
+    monkeypatch.setattr(approvals, "_context", lambda *args, **kw: (root, {"Author A"}))
+    monkeypatch.setattr(approvals, "_remote_tips", lambda *args: next(reads))
+    monkeypatch.setattr(approvals, "_walk", lambda *args: [{"approver": "Approver B"}])
+    # fake tips are unrelated commits: each is its own only ancestor, so two of them are a fork
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {tip})
+    return root
+
+
+def test_a_chain_missing_on_one_member_while_the_rest_agree_is_incomplete(monkeypatch):
+    tips = {k + ".git": "b" * 40 for k in FIVE} | {"svc.git": None}
+    root = _five(monkeypatch, tips)
+    with pytest.raises(approvals.ApprovalRefused, match="^approvals_incomplete: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert "4 of 5" in str(refused.value) and "not yet on svc" in str(refused.value)
+    assert "api" not in str(refused.value).split("not yet on", 1)[1]
+    assert (refused.value.expected, refused.value.observed) == ("b" * 40, None)
+
+
+@pytest.mark.parametrize("tips", [
+    {"api.git": "b" * 40, "app.git": "b" * 40, "core.git": "b" * 40, "store.git": "b" * 40, "svc.git": "c" * 40},
+    {"api.git": "b" * 40, "app.git": None, "core.git": "b" * 40, "store.git": None, "svc.git": "c" * 40},
+], ids=["last-differs", "with-missing"])
+def test_two_different_tips_are_divergent_with_both_tips_named(monkeypatch, tips):
+    root = _five(monkeypatch, tips)
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_chain_divergent: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == ("b" * 40, "c" * 40)
+
+
+def test_one_chain_on_every_member_counts(monkeypatch):
+    root = _five(monkeypatch, {k + ".git": "b" * 40 for k in FIVE})
+    assert approvals.count_approvals(None, root["review_id"])["count"] == 1
+
+
+def test_a_stamp_finishing_between_two_reads_is_incomplete_then_counts(monkeypatch):
+    late = {k + ".git": "b" * 40 for k in FIVE} | {"svc.git": None}
+    done = {k + ".git": "b" * 40 for k in FIVE}
+    root = _five(monkeypatch, [late, done, done])  # the refusal stops after its first read
+    with pytest.raises(approvals.ApprovalRefused, match="^approvals_incomplete: "):
+        approvals.count_approvals(None, root["review_id"])
+    assert approvals.count_approvals(None, root["review_id"])["count"] == 1
+
+
+@pytest.mark.parametrize("second, code, heads", [
+    ({k + ".git": "b" * 40 for k in FIVE} | {"svc.git": None}, "approvals_incomplete", ("b" * 40, None)),
+    ({k + ".git": "b" * 40 for k in FIVE} | {"svc.git": "c" * 40}, "approval_chain_divergent", ("b" * 40, "c" * 40)),
+], ids=["second-read-missing", "second-read-forked"])
+def test_a_chain_that_splits_during_the_walk_is_named_by_the_second_read(monkeypatch, second, code, heads):
+    agree = {k + ".git": "b" * 40 for k in FIVE}
+    root = _five(monkeypatch, [agree, second])
+    with pytest.raises(approvals.ApprovalRefused, match=f"^{code}: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == heads
+
+
+def test_a_link_on_some_members_extending_the_rest_is_incomplete_at_the_longest_tip(monkeypatch):
+    tips = {"api.git": "b" * 40, "app.git": "c" * 40, "core.git": "b" * 40, "store.git": None, "svc.git": "b" * 40}
+    root = _five(monkeypatch, tips)
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {"b" * 40, "c" * 40} if tip == "c" * 40 else {tip})
+    with pytest.raises(approvals.ApprovalRefused, match="^approvals_incomplete: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert "at " + "c" * 12 + " is on 1 of 5 members, not yet on api, core, store, svc" in str(refused.value)
+    assert (refused.value.expected, refused.value.observed) == ("c" * 40, None)
+
+
+@pytest.mark.parametrize("order, heads", [
+    (("a", "b", "c"), ("b", "c")),
+    (("b", "a", "c"), ("b", "c")),
+    (("c", "a", "b"), ("c", "b")),
+    (("b", "a", "b", "c"), ("b", "c")),
+    (("a", "b", "c", "d"), ("b", "c")),
+], ids=["behind-first", "behind-middle", "behind-middle-reversed", "fork-tip-on-two-members", "three-way-fork"])
+def test_a_fork_with_a_member_behind_it_is_named_by_the_two_fork_tips(monkeypatch, order, heads):
+    tips = {k + ".git": tip * 40 for k, tip in zip(FIVE, order)}
+    root = _five(monkeypatch, tips)
+    root["members"] = root["members"][:len(order)]
+    # b, c and d each build on a: a fork, with the member on a behind every side
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {"a" * 40, tip})
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_chain_divergent: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == tuple(h * 40 for h in heads)
+
+
+@pytest.mark.parametrize("order, heads", [
+    (("b", "c", "d"), ("c", "d")),
+    (("d", "b", "c"), ("d", "c")),
+], ids=["behind-one-side-first", "behind-one-side-middle"])
+def test_a_member_behind_one_side_of_a_fork_is_not_named(monkeypatch, order, heads):
+    tips = {k + ".git": tip * 40 for k, tip in zip(FIVE, order)}
+    root = _five(monkeypatch, tips)
+    root["members"] = root["members"][:len(order)]
+    # b and c build on a; d builds on b: the member on b is behind one side of the fork only
+    chain = {"b": "ab", "c": "ac", "d": "abd"}
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {t * 40 for t in chain[tip[0]]})
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_chain_divergent: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == tuple(h * 40 for h in heads)
+
+
+_ANCESTORS = approvals._ancestors
+
+
+@pytest.mark.parametrize("order, chain", [
+    (("b", "c"), {"b": "bc", "c": "bc"}),
+    (("a", "b", "c"), {"a": "a", "b": "bc", "c": "bc"}),
+], ids=["two-tips-each-others-ancestor", "a-third-tip-outside-the-cycle"])
+def test_tips_in_a_cycle_are_divergent_and_name_no_fork_tips(monkeypatch, order, chain):
+    tips = {k + ".git": tip * 40 for k, tip in zip(FIVE, order)}
+    root = _five(monkeypatch, tips)
+    root["members"] = root["members"][:len(order)]
+    # an ancestry no commit graph can hold: b and c are each other's ancestor
+    monkeypatch.setattr(approvals, "_ancestors", lambda workspace, tip: {t * 40 for t in chain[tip[0]]})
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_chain_divergent: ") as refused:
+        approvals.count_approvals(None, root["review_id"])
+    assert str(refused.value) == "approval_chain_divergent: " + approvals.canonical(tips)
+    assert (refused.value.expected, refused.value.observed) == (None, None)
+
+
+def _fork(repo, monkeypatch):
+    for key, value in {"GIT_AUTHOR_NAME": "Author A", "GIT_AUTHOR_EMAIL": "a@example.invalid",
+                       "GIT_COMMITTER_NAME": "Author A", "GIT_COMMITTER_EMAIL": "a@example.invalid",
+                       "GIT_CONFIG_NOSYSTEM": "1"}.items():
+        monkeypatch.setenv(key, value)
+    git(repo.parent, "init", "-q", repo.name)
+    empty = git(repo, "write-tree")
+    a = git(repo, "commit-tree", "-m", "a", empty)
+    b = git(repo, "commit-tree", "-m", "b", "-p", a, empty)
+    c = git(repo, "commit-tree", "-m", "c", "-p", a, empty)
+    return {"a": a, "b": b, "c": c}
+
+
+@pytest.mark.parametrize("local", ["none", "grafts", "replace"])
+@pytest.mark.parametrize("order", [("b", "c"), ("a", "b", "c")], ids=["fork-tips", "fork-tips-and-base"])
+def test_a_local_graft_or_replace_cycle_does_not_change_how_a_fork_reads(tmp_path, monkeypatch, local, order):
+    repo = tmp_path / "ws"
+    oid = _fork(repo, monkeypatch)
+    if local == "grafts":
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "grafts").write_text(f"{oid['b']} {oid['c']}\n{oid['c']} {oid['b']}\n")
+    elif local == "replace":
+        git(repo, "replace", "--graft", oid["b"], oid["c"])
+        git(repo, "replace", "--graft", oid["c"], oid["b"])
+    if local != "none":
+        # the cycle is live for plain git: each fork tip lists the other
+        assert oid["c"] in git(repo, "rev-list", oid["b"]) and oid["b"] in git(repo, "rev-list", oid["c"])
+    tips = {k + ".git": oid[t] for k, t in zip(FIVE, order)}
+    root = _five(monkeypatch, tips)
+    root["members"] = root["members"][:len(order)]
+    monkeypatch.setattr(approvals, "_ancestors", _ANCESTORS)
+    with pytest.raises(approvals.ApprovalRefused, match="^approval_chain_divergent: ") as refused:
+        approvals.count_approvals(repo, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == (oid["b"], oid["c"])
+
+
+def test_a_linear_chain_with_a_local_replace_cycle_still_reads_incomplete(tmp_path, monkeypatch):
+    repo = tmp_path / "ws"
+    oid = _fork(repo, monkeypatch)
+    # b already builds on a; a replacement that puts b under a closes the cycle
+    git(repo, "replace", "--graft", oid["a"], oid["b"])
+    assert oid["b"] in git(repo, "rev-list", oid["a"])
+    tips = {"api.git": oid["a"], "app.git": oid["b"]}
+    root = _five(monkeypatch, tips)
+    root["members"] = root["members"][:2]
+    monkeypatch.setattr(approvals, "_ancestors", _ANCESTORS)
+    with pytest.raises(approvals.ApprovalRefused, match="^approvals_incomplete: ") as refused:
+        approvals.count_approvals(repo, root["review_id"])
+    assert (refused.value.expected, refused.value.observed) == (oid["b"], None)
+
+
+def _merge(multi):
+    merged = runner.invoke(app, ["review", "merge"])
+    return merged, json.loads(merged.stdout)
+
+
+def test_merge_refuses_a_chain_still_landing_then_merges_when_the_stamp_finishes(multi):
+    set_policy(multi, 1)
+    made = approve_as(multi, "Approver B")
+    assert made.exit_code == 0, made.output
+    tip = json.loads(made.stdout)["tip"]
+    ref = approvals.PREFIX + multi["rid"]
+    beta = multi["members"]["beta"]["remote"]
+    git(beta, "update-ref", "-d", ref)
+    rec = set_check.run_set_check(multi["workspace"], multi["rid"], "set", [sys.executable, "-c", "pass"])
+    assert rec.get("result") == "pass", rec
+    merged, receipt = _merge(multi)
+    assert merged.exit_code == 3, merged.output
+    for row in receipt["members"]:
+        assert row["refusal"]["code"] == "approvals_incomplete", row
+        assert row["refusal"]["expected"] == tip
+    assert "not yet on beta" in merged.output and "next: " in merged.output and "retry" in merged.output
+    git(multi["workspace"], "push", beta, tip + ":" + ref)  # the stamp's last push lands
+    merged, receipt = _merge(multi)
+    assert merged.exit_code == 0, merged.output
+    assert receipt["approvals"]["count"] == 1
+
+
+def test_merge_names_both_tips_of_a_forked_chain(multi):
+    set_policy(multi, 1)
+    made = approve_as(multi, "Approver B")
+    assert made.exit_code == 0, made.output
+    tip = json.loads(made.stdout)["tip"]
+    previous = json.loads(git(multi["workspace"], "show", tip + ":approval.json"))
+    ref = approvals.PREFIX + multi["rid"]
+    forks = []
+    for name, member in zip(("Approver C", "Approver D"), multi["members"].values()):
+        record = {**previous, "approver": {"name": name, "key_id": ""}, "prev": approvals.digest(previous)}
+        fork = _write_link(multi, record, tip)
+        git(multi["workspace"], "push", member["remote"], fork + ":" + ref)
+        forks.append(fork)
+    rec = set_check.run_set_check(multi["workspace"], multi["rid"], "set", [sys.executable, "-c", "pass"])
+    assert rec.get("result") == "pass", rec
+    merged, receipt = _merge(multi)
+    assert merged.exit_code == 3, merged.output
+    for row in receipt["members"]:
+        assert row["refusal"]["code"] == "approval_chain_divergent", row
+        assert sorted([row["refusal"]["expected"], row["refusal"]["observed"]]) == sorted(forks)
+
+
+def test_merge_reads_a_second_approval_still_landing_as_incomplete_then_counts_it(multi):
+    set_policy(multi, 1)
+    made = approve_as(multi, "Approver B")
+    assert made.exit_code == 0, made.output
+    tip = json.loads(made.stdout)["tip"]
+    previous = json.loads(git(multi["workspace"], "show", tip + ":approval.json"))
+    ref = approvals.PREFIX + multi["rid"]
+    record = {**previous, "approver": {"name": "Approver C", "key_id": ""}, "prev": approvals.digest(previous)}
+    second = _write_link(multi, record, tip)
+    beta = multi["members"]["beta"]["remote"]
+    for key, member in multi["members"].items():
+        if key != "beta":  # the second stamp's first push lands; beta still has only B's link
+            git(multi["workspace"], "push", member["remote"], second + ":" + ref)
+    rec = set_check.run_set_check(multi["workspace"], multi["rid"], "set", [sys.executable, "-c", "pass"])
+    assert rec.get("result") == "pass", rec
+    merged, receipt = _merge(multi)
+    assert merged.exit_code == 3, merged.output
+    for row in receipt["members"]:
+        assert row["refusal"]["code"] == "approvals_incomplete", row
+        assert row["refusal"]["expected"] == second
+    assert "1 of 2" in merged.output and "not yet on beta" in merged.output and "retry" in merged.output
+    git(multi["workspace"], "push", beta, second + ":" + ref)  # the second stamp's last push lands
+    merged, receipt = _merge(multi)
+    assert merged.exit_code == 0, merged.output
+    assert receipt["approvals"]["count"] == 2
+
+
+def test_a_pr_chain_tip_reached_through_a_replaced_tag_reads_the_real_links(tmp_path, monkeypatch):
+    for key in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{key}_NAME", "Author A")
+        monkeypatch.setenv(f"GIT_{key}_EMAIL", "a@example.invalid")
+    store, head = tmp_path / "store", "1" * 40
+    git(tmp_path, "init", "-q", store)
+
+    def link(name):
+        body = json.dumps({"repo": "api", "head": head, "approver": {"name": name}})
+        blob = subprocess.run(["git", "-C", str(store), "hash-object", "-w", "--stdin"], input=body,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(["git", "-C", str(store), "mktree"], input=f"100644 blob {blob}\tapproval.json\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        return git(store, "commit-tree", tree, "-m", name)
+
+    real, other = link("Real Approver"), link("Never Approved")
+    git(store, "tag", "-a", "-m", "real", "real", real)
+    git(store, "tag", "-a", "-m", "other", "other", other)
+    git(store, "update-ref", approvals.PR_PREFIX + head, git(store, "rev-parse", "real"))
+    git(store, "replace", "-f", git(store, "rev-parse", "real"), git(store, "rev-parse", "other"))
+    # the replacement is live for plain git: the PR ref now peels to the other commit
+    assert git(store, "rev-parse", approvals.PR_PREFIX + head + "^{commit}") == other
+    got = approvals.pr_head_approvals(store, "api", head)
+    assert [link["approver"]["name"] for link in got["links"]] == ["Real Approver"]
+    assert (got["tip"], got["count"]) == (real, 1)
+    # a head with no PR ref still reads as no chain
+    assert approvals.pr_head_approvals(store, "api", "2" * 40)["tip"] is None

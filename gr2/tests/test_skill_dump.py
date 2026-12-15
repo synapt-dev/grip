@@ -34,7 +34,20 @@ def _generator():
 
 def test_skill_dump_is_current():
     assert SKILL.read_text(encoding="utf-8") == _generator().render(), (
-        "api/skill.md is stale: run `python scripts/dump_skill.py > api/skill.md` from gr2/")
+        "api/skill.md is stale: run `python scripts/dump_skill.py --write` from gr2/")
+
+
+def test_the_bundled_agent_guide_is_current():
+    # `gr2 help agent` prints this copy; it must be the same render as api/skill.md.
+    assert (GR2 / "gr2" / "AGENT_GUIDE.md").read_text(encoding="utf-8") == _generator().render(), (
+        "gr2/AGENT_GUIDE.md is stale: run `python scripts/dump_skill.py --write` from gr2/")
+
+
+def test_write_writes_both_files_from_one_render(tmp_path):
+    skill, guide = tmp_path / "skill.md", tmp_path / "AGENT_GUIDE.md"
+    generator = _generator()
+    generator.write(skill, guide)
+    assert skill.read_bytes() == guide.read_bytes() == generator.render().encode("utf-8")
 
 
 def test_skill_keeps_its_population():
@@ -47,7 +60,7 @@ def test_skill_keeps_its_population():
 
 def test_the_defaults_and_next_steps_that_cost_runs_are_present():
     text = _generator().render()
-    assert "`--ref` [default: refs/heads/dev]" in text
+    assert "`--ref`: Target ref whose live head must equal --base (default: the remote's HEAD branch" in text
     after = text.split("### head_already_on_remote\n\n", 1)[1]
     assert after.startswith("next: pin a head before you push it")
 
@@ -62,11 +75,12 @@ def test_options_without_help_do_not_grow():
 # The exact codes, written out by hand: a floor let a renamed row pass. Change this set
 # in the same PR as next_steps.py, in front of a reader.
 EXPECTED_CODES = {
-    "approvals_insufficient", "approvals_unset", "base_moved", "check_absent", "check_fail", "check_set*",
-    "check_set_fail",
-    "feature_moved", "head_already_on_remote", "head_behind_remote_branch", "head_not_fetched", "not_received",
+    "ancestry_unmeasurable", "approvals_incomplete", "approvals_insufficient", "approvals_unset", "at_base_not_ancestor", "at_base_tip_unfetchable", "at_base_unreachable", "base_moved", "check_absent", "check_fail", "check_set*",
+    "check_set_fail", "declared_set_pin_unreviewed",
+    "feature_moved", "head_already_on_remote", "head_already_on_target", "head_behind_remote_branch", "head_not_fetched", "not_received",
     "platform_head_moved_after_merge", "platform_head_unmeasured_after_merge", "platform_pr_ambiguous", "platform_pr_not_ready", "platform_unmeasurable",
-    "remote_branch_diverged", "review_not_on_member_remote", "self_approval",
+    "push_failed", "push_rejected", "push_unconfirmed", "remote_branch_diverged", "review_not_on_member_remote", "self_approval", "target_deleted_at_push",
+    "target_moved_at_push", "target_unread_at_push",
 }
 
 
@@ -110,3 +124,16 @@ def test_the_skill_name_differs_from_the_gitgrip_skill():
     if not (GR2.parent / "Cargo.toml").is_file():
         pytest.skip(f"{GR2.parent} is not the grip repo (a gr2-only tree), so {GITGRIP_SKILL} is not here")
     assert _frontmatter(GR2 / "api" / "skill.intro.md")["name"] != _frontmatter(GITGRIP_SKILL)["name"]
+
+
+def test_the_verb_map_names_the_bare_review_pin_first():
+    """Agents copy the first command the map names for a job. When the pin row named
+    `--rows-json` first, they hand-built a rows file even though a bare pin infers the rows
+    from each member checkout; the bare form must come first."""
+    rows = [line for line in SKILL.read_text(encoding="utf-8").splitlines()
+            if line.startswith("| pin a review")]
+    assert len(rows) == 1, rows
+    right = rows[0].split("|")[2]
+    first = right.split("`")[1]
+    assert first == "gr2 review pin <workspace>", rows[0]
+    assert "--rows-json" not in right.split(first)[0], rows[0]

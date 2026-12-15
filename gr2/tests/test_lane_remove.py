@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -497,6 +498,27 @@ def test_a_remote_whose_tags_cannot_be_listed_is_not_removed(tmp_path: Path) -> 
     _refused_untouched(ws, repo, _remove(ws), "lane_unpushed_unknown", "cannot list dead's tags")
 
 
+def test_a_remote_named_like_an_option_is_refused_before_any_fetch(tmp_path: Path) -> None:
+    ws, repo = _pushed_exited_lane(tmp_path)
+    marker = tmp_path / "marker"
+    # `fetch --all` hands each name to a child fetch with no "--": this name ran its command, then the lane was removed.
+    name = f"--upload-pack=touch${{IFS}}{marker};git-upload-pack"
+    _git(repo, "config", f"remote.{name}.url", _git(repo, "remote", "get-url", "origin"))
+    _refused_untouched(ws, repo, _remove(ws), "lane_unpushed_unknown", "begins with '-'")
+    assert not marker.exists(), "the remote's name never ran as a command"
+
+
+def test_remote_tag_shas_reads_a_remote_named_like_an_option_as_a_name(tmp_path: Path) -> None:
+    from gr2.python_cli.app import _remote_tag_shas
+    _, repo, tagged = _lane_with_a_commit_only_a_pushed_tag_holds(tmp_path)
+    # The name holds no "/", so git reads it as a configured remote; without "--" ls-remote ran it in the repo.
+    name = "--upload-pack=touch${IFS}marker;git-upload-pack"
+    _git(repo, "config", f"remote.{name}.url", _git(repo, "remote", "get-url", "origin"))
+    _git(repo, "remote", "remove", "origin")
+    assert tagged in _remote_tag_shas(repo), "the remote is asked by its name and answers with its tags"
+    assert not (repo / "marker").exists(), "the remote's name never ran as a command"
+
+
 def test_lane_list_names_a_tag_only_commit_unchecked_not_unpushed(tmp_path: Path) -> None:
     """The list does not fetch or ask remotes, so a commit only a tag holds is UNKNOWN there, never 'unpushed'."""
     ws, _, tagged = _lane_with_a_commit_only_a_pushed_tag_holds(tmp_path)
@@ -675,3 +697,99 @@ def test_a_stray_file_in_a_native_lane_root_is_still_named(tmp_path: Path, monke
     assert f"lane_has_unlisted_content: {root / '.grip' / 'mine'}" in result.output, result.output
     assert f"lane_has_unlisted_content: {root / '.git'}" not in result.output, result.output
     assert (root / "notes.txt").is_file()
+
+
+def test_a_remote_inside_the_checkout_root_does_not_hold_a_tagged_commit(tmp_path: Path) -> None:
+    """A remote resolving into the directory remove deletes advertises the lane's own tags; the commit stays listed."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path)
+    _git(repo, "remote", "add", "self", str(repo))
+    assert tagged in _git(repo, "ls-remote", "--tags", "self")
+    _refused_untouched(ws, repo, _remove(ws), "lane_has_unpushed_commit", tagged[:12])
+
+
+def test_a_remote_spelled_file_localhost_inside_the_checkout_root_does_not_hold_a_tagged_commit(tmp_path: Path) -> None:
+    """file://localhost/<path> names /<path>, not a path relative to the repo; the lane's own tag stays listed."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path)
+    _git(repo, "remote", "add", "self", f"file://localhost{repo}")
+    assert tagged in _git(repo, "ls-remote", "--tags", "self")
+    _refused_untouched(ws, repo, _remove(ws), "lane_has_unpushed_commit", tagged[:12])
+
+
+def test_a_remote_spelled_file_otherhost_inside_the_checkout_root_does_not_hold_a_tagged_commit(tmp_path: Path) -> None:
+    """Off Windows git ignores the host of file://otherhost/<path> and reads /<path>; the lane's own tag stays listed."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path)
+    _git(repo, "remote", "add", "self", f"file://otherhost{repo}")
+    assert tagged in _git(repo, "ls-remote", "--tags", "self")
+    _refused_untouched(ws, repo, _remove(ws), "lane_has_unpushed_commit", tagged[:12])
+
+
+def test_a_remote_spelled_file_localhost_outside_the_checkout_root_holds_a_tagged_commit(tmp_path: Path) -> None:
+    """file://localhost/<path> outside the lane is asked, not read as a path under the repo: its tag holds the commit."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path)
+    keep = tmp_path / "keep.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(repo), str(keep))
+    _git(repo, "push", "-q", str(keep), "refs/tags/0.5.0")
+    _git(repo, "remote", "add", "keep", f"file://localhost{keep}")
+    assert tagged in _git(repo, "ls-remote", "--tags", "keep")
+
+    result = _remove(ws)
+
+    assert result.exit_code == 0, result.output
+    assert not repo.exists(), "the lane's clone is gone"
+
+
+@pytest.mark.parametrize("url", ["C:/x", "C:\\x"])
+def test_a_drive_path_remote_url_is_local(url: str) -> None:
+    assert gr2_app._remote_url_local_path(url) == url
+
+
+@pytest.mark.parametrize("url", ["host:path", "git@host:o/r", "https://host/o/r"])
+def test_a_scp_like_or_network_remote_url_is_not_local(url: str) -> None:
+    assert gr2_app._remote_url_local_path(url) is None
+
+
+@pytest.mark.parametrize("url", ["file://localhost/abs", "file:///abs"])
+def test_a_file_url_with_no_host_or_localhost_names_the_absolute_path(url: str) -> None:
+    assert gr2_app._remote_url_local_path(url) == "/abs"
+
+
+def test_a_file_url_naming_another_host_is_a_share_on_windows(monkeypatch) -> None:
+    monkeypatch.setattr(gr2_app.os, "name", "nt")
+    assert gr2_app._remote_url_local_path("file://otherhost/abs") is None
+
+
+def test_a_file_url_naming_another_host_names_the_absolute_path_off_windows(monkeypatch) -> None:
+    monkeypatch.setattr(gr2_app.os, "name", "posix")
+    assert gr2_app._remote_url_local_path("file://otherhost/abs") == "/abs"
+
+
+@pytest.mark.parametrize("url", ["file:///C:/x", "file://localhost/C:/x"])
+def test_a_file_url_naming_a_drive_path_is_that_drive_path_on_windows(url: str, monkeypatch) -> None:
+    monkeypatch.setattr(gr2_app.os, "name", "nt")
+    assert gr2_app._remote_url_local_path(url) == "C:/x"
+
+
+def test_a_file_url_names_its_percent_decoded_path() -> None:
+    assert gr2_app._remote_url_local_path("file:///tmp/a%20b") == "/tmp/a b"
+
+
+def test_a_percent_encoded_file_url_inside_the_checkout_root_does_not_hold_a_tagged_commit(tmp_path: Path) -> None:
+    """git decodes a file URL's percent escapes, so file://<lane path with %20> is the lane; its own tag stays listed."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path / "a b")
+    assert " " in str(repo)
+    _git(repo, "remote", "add", "self", "file://" + urllib.parse.quote(str(repo)))
+    assert "%20" in _git(repo, "remote", "get-url", "self")
+    assert tagged in _git(repo, "ls-remote", "--tags", "self")
+    _refused_untouched(ws, repo, _remove(ws), "lane_has_unpushed_commit", tagged[:12])
+
+
+def test_a_sibling_remote_inside_the_checkout_root_does_not_hold_a_tagged_commit(tmp_path: Path) -> None:
+    """A bare clone beside the lane repo, inside the checkout root, holds the lane's tag; remove deletes it too,
+    so it holds nothing elsewhere. Measures removing= at lane remove: the repo itself is not the remote here."""
+    ws, repo, tagged = _lane_with_a_local_tag_commit(tmp_path)
+    sibling = lane_proto.lane_checkout_root(ws, "atlas", "x") / "mirror.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(repo), str(sibling))
+    _git(repo, "push", "-q", str(sibling), "refs/tags/0.5.0")
+    _git(repo, "remote", "add", "sibling", str(sibling))
+    assert tagged in _git(repo, "ls-remote", "--tags", "sibling")
+    _refused_untouched(ws, repo, _remove(ws), f"lane_has_unpushed_commit: app {tagged}")

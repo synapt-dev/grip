@@ -39,9 +39,11 @@ def _remote_values(repo: Path, remote: str, refs: list[str]) -> dict[str, str]:
     gitops.plain_remote(remote, lambda why: PushRefused(refs[0], why))
     proc = gitops.run(repo, "ls-remote", "--", remote, *refs)
     if proc.returncode:
-        raise PushRefused(refs[0], f"ls-remote {remote} failed: {proc.stderr.strip()[:200]}")
+        raise PushRefused(refs[0], f"ls-remote {gitops._shown_arg(remote)} failed: {proc.stderr.strip()[:200]}")
     out = {}
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\n"):
+        if not line:
+            continue
         sha, name = line.split("\t", 1)
         if not name.endswith("^{}"):
             out[name] = sha
@@ -68,13 +70,13 @@ def push(repo: Path, refs: list[str], *, org: str, remote: str = "origin", atomi
     for r in refs:
         old = tracked[r]
         if old and old != local[r] and not may_rewind(r) and \
-                gitops.run(repo, "merge-base", "--is-ancestor", old, local[r]).returncode != 0:
-            kind = "rewind" if gitops.run(repo, "merge-base", "--is-ancestor", local[r], old).returncode == 0 else "rewrite"
+                gitops.is_ancestor(repo, old, local[r]) is not True:
+            kind = "rewind" if gitops.is_ancestor(repo, local[r], old) is True else "rewrite"
             raise PushRefused(r, f"{kind}: {local[r]} does not descend from the remote's {old} (allow_rewind to take it)")
     args = ["push", "--porcelain"] + (["--atomic"] if atomic else [])
     args += [f"--force-with-lease={r}:{tracked[r] or ''}" for r in refs]
     args += ["--", remote] + [f"{r}:{r}" for r in refs]
     proc = gitops.run(repo, *args)
     if proc.returncode:
-        raise PushRejected(f"push to {remote} turned away: {(proc.stdout + proc.stderr).strip()[-400:]}")
+        raise PushRejected(f"push to {gitops._shown_arg(remote)} turned away: {(proc.stdout + proc.stderr).strip()[-400:]}")
     return local

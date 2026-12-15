@@ -157,6 +157,39 @@ def test_divergent_push_refuses_without_rewriting_the_remote(tmp_path: Path) -> 
     assert _git(remote, "rev-parse", "refs/heads/main").stdout.strip() == remote_advanced
 
 
+def test_push_cli_rejected_push_prints_the_refusal_sentence_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gr2.python_cli.app import app
+    from gr2.python_cli.push import push_current_branch
+
+    repo = _init_repo(tmp_path / "repo")
+    remote = _bare(tmp_path / "remote.git")
+    _git(repo, "remote", "add", "upstream", str(remote))
+    push_current_branch(repo, set_upstream=True)
+
+    other = tmp_path / "other"
+    subprocess.run(
+        ["git", "clone", str(remote), str(other)], check=True, capture_output=True, text=True
+    )
+    _git(other, "config", "user.name", "Other")
+    _git(other, "config", "user.email", "other@example.com")
+    _commit(other, "remote advance")
+    _git(other, "push", "origin", "main")
+    _commit(repo, "local divergence")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, ["push", "--repo-path", str(repo)])
+
+    assert result.exit_code == 1, result.output
+    lines = [line for line in _strip_ansi(result.output).splitlines() if line.strip()]
+    assert lines[0] == "Error: rejected: main on upstream (fetch first)", lines
+    assert "Done" not in lines, lines
+    hints = [i for i, line in enumerate(lines) if line.startswith("hint:")]
+    to_line = next(i for i, line in enumerate(lines) if line.startswith("To "))
+    assert hints and max(hints) < to_line, lines
+
+
 def test_acknowledged_push_without_matching_receipt_evidence_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -175,9 +208,9 @@ def test_acknowledged_push_without_matching_receipt_evidence_refuses(
             return subprocess.CompletedProcess(["git", *args], 0, "upstream\n", "")
         if args == ("rev-parse", "--verify", "HEAD"):
             return subprocess.CompletedProcess(["git", *args], 0, "a" * 40 + "\n", "")
-        if args[:3] == ("push", "--porcelain", "upstream"):
+        if args[:4] == ("push", "--porcelain", "--", "upstream"):
             return subprocess.CompletedProcess(["git", *args], 0, "", "")
-        if args[:3] == ("ls-remote", "--heads", "upstream"):
+        if args[:4] == ("ls-remote", "--heads", "--", "upstream"):
             return subprocess.CompletedProcess(["git", *args], 0, "", "")
         raise AssertionError(args)
 
@@ -210,7 +243,7 @@ def test_force_with_lease_is_threaded_to_git_without_raw_force(
         if args[0] == "push":
             push_args = args
             return subprocess.CompletedProcess(["git", *args], 0, "", "")
-        if args[:3] == ("ls-remote", "--heads", "upstream"):
+        if args[:4] == ("ls-remote", "--heads", "--", "upstream"):
             row = "a" * 40 + "\trefs/heads/main\n"
             return subprocess.CompletedProcess(["git", *args], 0, row, "")
         raise AssertionError(args)

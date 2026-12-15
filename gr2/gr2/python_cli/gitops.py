@@ -1,10 +1,117 @@
 from __future__ import annotations
 
 import os
+import re
+import signal
 import subprocess
+import sys
+import unicodedata
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 from . import next_steps
+
+
+# fsck's name rules ported from git: fsck.c fsck_tree, path.c is_ntfs_dotgit and is_ntfs_dot_generic,
+# utf8.c is_hfs_dotgit. A Windows or macOS checkout reads each such name as the repository's own entry.
+HFS_IGNORED = frozenset([*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
+def _is_hfs_dot(name: str, needle: str) -> bool:
+    """HFS+ drops these code points and folds ASCII case, so ".g\u200cit" opens .git."""
+    folded = "".join(c for c in name if ord(c) not in HFS_IGNORED)
+    return folded.isascii() and folded.lower() == "." + needle
+
+
+def _ntfs_tail(rest: str) -> bool:
+    """NTFS drops trailing spaces and dots, and reads ":<stream>" as a stream of the name before it."""
+    return rest.split(":", 1)[0].strip(" .") == ""
+
+
+def _is_ntfs_dotgit(name: str) -> bool:
+    """git ends this name at a backslash as well as at ':' (is_xplatform_dir_sep), and fsck checks every part after a backslash again; _is_ntfs_dot does neither."""
+    for part in name.split("\\"):
+        for head in (".git", "git~1"):
+            if part[:len(head)].isascii() and part[:len(head)].lower() == head and _ntfs_tail(part[len(head):]):
+                return True
+    return False
+
+
+def _is_ntfs_dot(name: str, needle: str, short_prefix: str) -> bool:
+    """`.<needle>`, its short name (six letters, ~1 to ~4), or the hashed fall-back short name."""
+    lowered = lambda s: s.isascii() and s.lower()
+    if name[:1] == "." and lowered(name[1:1 + len(needle)]) == needle:
+        return _ntfs_tail(name[1 + len(needle):])
+    if lowered(name[:6]) == needle[:6] and name[6:7] == "~" and "1" <= name[7:8] <= "4" and name[7:8]:
+        return _ntfs_tail(name[8:])
+    i, saw_tilde = 0, False
+    while i < 8:
+        c = name[i:i + 1]
+        if not c:
+            return False
+        if saw_tilde:
+            if not "0" <= c <= "9":
+                return False
+        elif c == "~":
+            i += 1
+            if not "1" <= name[i:i + 1] <= "9" or not name[i:i + 1]:
+                return False
+            saw_tilde = True
+        elif i >= 6 or not c.isascii() or c.lower() != short_prefix[i]:
+            return False
+        i += 1
+    return _ntfs_tail(name[8:])
+
+
+def submodule_name_bad(name: str) -> bool:
+    """True when git refuses ``name`` as a submodule name: git's check_submodule_name ported whole. The name is bad when
+    it is empty or holds a ``..`` part, a part being cut at EITHER separator (``/`` or ``\\``) on every platform."""
+    if not name:
+        return True
+
+    def dotdot_at(i: int) -> bool:
+        return name.startswith("..", i) and (i + 2 == len(name) or name[i + 2] in "/\\")
+
+    return dotdot_at(0) or any(c in "/\\" and dotdot_at(i + 1) for i, c in enumerate(name))
+
+
+def fsck_bad_name(name: str) -> str | None:
+    """The message id git fsck reports for a tree or gitlink entry named ``name``, or None when fsck accepts
+    the name. A tree built here holds no entry fsck would reject."""
+    if not name:
+        return "emptyName"
+    if name == ".":
+        return "hasDot"
+    if name == "..":
+        return "hasDotdot"
+    if _is_hfs_dot(name, "git") or _is_ntfs_dotgit(name):
+        return "hasDotgit"
+    # fsck checks the name after every backslash again for .gitmodules (not .gitattributes).
+    tails = [name, *(name[i + 1:] for i, c in enumerate(name) if c == "\\")]
+    if _is_hfs_dot(name, "gitmodules") or any(_is_ntfs_dot(t, "gitmodules", "gi7eba") for t in tails):
+        return "gitmodulesBlob"
+    if _is_hfs_dot(name, "gitattributes") or _is_ntfs_dot(name, "gitattributes", "gi7d29"):
+        return "gitattributesBlob"
+    return None
+
+
+# One table for unsafe text, two public names. Both refuse Cc (C0, DEL, C1 such as U+0085 and the one-byte CSI U+009B),
+# Zl and Zp (U+2028, U+2029) and Cf, which holds the bidi controls (U+202A..U+202E, U+2066..U+2069, LRM, RLM, ALM) and
+# the zero-width and invisible characters (U+200B, WJ, BOM, SHY): printed raw, one can rewrite or hide what a reader
+# sees, and a NUL handed to a path or a git argument raises. A person's name keeps only U+200C ZWNJ and U+200D ZWJ,
+# which Persian and Kurdish names are written with; an identifier (a remote, a path, a ref) refuses those too.
+_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_NAME_KEEPS = frozenset({"\u200c", "\u200d"})
+
+
+def unsafe_in_name(text: str) -> bool:
+    """True if a person's name carries a Cc, Cf, Zl or Zp character other than U+200C ZWNJ and U+200D ZWJ."""
+    return any(c not in _NAME_KEEPS and unicodedata.category(c) in _UNSAFE_CATEGORIES for c in text)
+
+
+def unsafe_in_identifier(text: str) -> bool:
+    """True if a remote, path or ref carries any Cc, Cf, Zl or Zp character (bidi controls are Cf)."""
+    return any(unicodedata.category(c) in _UNSAFE_CATEGORIES for c in text)
 
 
 _SSH_GITHUB_PREFIX = "git@github.com:"
@@ -61,9 +168,112 @@ DEFAULT_TIMEOUT = 600.0
 class GitError(RuntimeError):
     """A git command exited non-zero. Carries the return code and git's own message."""
 
-    def __init__(self, args: tuple[str, ...], returncode: int, stderr: str):
+    def __init__(self, args: tuple[str, ...], returncode: int, stderr: str, secrets: frozenset[str] = frozenset()):
         self.git_args, self.returncode, self.stderr = args, returncode, stderr
-        super().__init__(f"git {' '.join(args[:2])}: {stderr}".rstrip(": "))
+        shown = [next_steps._shown(_masked(_shown_arg(arg), secrets)) for arg in args[:2]]
+        super().__init__(f"git {' '.join(shown)}: {_masked(_shown_stderr(args, stderr), secrets)}".rstrip(": "))
+
+
+_CREDENTIAL_SHOWN = "<a remote with a credential>"
+#: A credential value shorter than this is not masked, so a two-letter token does not shred ordinary words.
+_MIN_SECRET = 4
+_QUERY_PAIR = re.compile(r"""([A-Za-z0-9_.-]+)=([^&;#\s'"()<>]*)""")
+
+
+def credential_values(argv, cwd: Path | None = None) -> frozenset[str]:
+    """Every credential VALUE a git call could echo back: the userinfo password (and a non-ssh userinfo user),
+    each credential-named query value and any fragment, taken from the call's arguments and from every
+    `remote.*.url` / `remote.*.pushurl` of the repository at `cwd`, each raw, percent-decoded and re-encoded.
+    A git or server message may echo a value in a shape no pattern expects; masking the values catches it."""
+    from .grip import _CREDENTIAL_PARAMS  # lazy, as _shown_arg
+
+    texts = [str(arg) for arg in argv]
+    if cwd is not None:
+        proc = run(cwd, "config", "--get-regexp", r"^remote\..*\.(push)?url$", timeout=30)
+        texts += [line.split(" ", 1)[1] for line in proc.stdout.splitlines() if " " in line]
+    found: set[str] = set()
+    for text in texts:
+        if "://" in text:
+            try:
+                parts = urlsplit(text.split("::", 1)[-1] if "::" in text.split("://", 1)[0] else text)
+                found.add(parts.password or "")
+                if parts.scheme.lower() not in {"ssh", "git+ssh", "ssh+git"}:
+                    found.add(parts.username or "")
+            except ValueError:
+                pass
+        if "#" in text and "://" in text:
+            found.add(text.split("#", 1)[1])
+        if "?" in text:
+            for name, value in _QUERY_PAIR.findall(text.split("?", 1)[1]):
+                if name.strip().lower().replace("-", "_") in _CREDENTIAL_PARAMS:
+                    found.add(value)
+    values = {form for value in found for form in (value, unquote(value), quote(unquote(value), safe=""))}
+    return frozenset(value for value in values if len(value) >= _MIN_SECRET)
+
+
+def _masked(text: str, secrets: frozenset[str]) -> str:
+    """`text` with every known credential value replaced by the placeholder, longest first, then every run
+    that DECODES to a value: each character written as itself or as its percent-encoded UTF-8 bytes, hex in
+    either case, so an echo in an encoding credential_values did not build is masked too."""
+    ordered = sorted(secrets, key=len, reverse=True)
+    for value in ordered:
+        text = text.replace(value, _CREDENTIAL_SHOWN)
+    if "%" not in text:
+        return text
+
+    def encoded(char: str) -> str:
+        hexed = (f"{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        return "".join("%" + "".join(f"[{d}{d.lower()}]" if d.isalpha() else d for d in pair) for pair in hexed)
+
+    for value in ordered:
+        pattern = re.compile("".join(f"(?:{re.escape(char)}|{encoded(char)})" for char in value))
+        text = pattern.sub(_CREDENTIAL_SHOWN, text)
+    return text
+
+
+def shown_git_text(args, text: str, cwd: Path | None = None) -> str:
+    """git's output for a call run with `args` (in `cwd`) as GitError would show it, for a caller that puts it in its own message."""
+    return _masked(_shown_stderr(args, text), credential_values(args, cwd))
+# git's own rule for an scp-form address: a colon before the first slash (so `./a:b` stays a local path)
+_SCP_ADDRESS = re.compile(r"[^/]*:")
+
+
+def _strip_userinfo(url: str) -> str:
+    from .migration import _strip_url_userinfo  # lazy: migration imports this module's importers
+
+    return _strip_url_userinfo(url)
+
+
+def _shown_arg(arg: str) -> str:
+    """An argument as an error message may show it: a URL loses its userinfo, and a URL that still carries a
+    credential after that (a token in the query, an unparsable address) is named, not shown. An scp-form address
+    (user@host:path, which git reaches over ssh) that carries a credential is named too. Any other argument is
+    returned as written."""
+    from .grip import url_has_credentials  # lazy, as above
+
+    if "://" not in arg:
+        return _CREDENTIAL_SHOWN if _SCP_ADDRESS.match(arg) and url_has_credentials(arg) else arg
+    if not url_has_credentials(arg):
+        return arg
+    stripped = _strip_userinfo(arg)
+    return _CREDENTIAL_SHOWN if url_has_credentials(stripped) else stripped
+
+
+def _shown_stderr(args, stderr: str) -> str:
+    """git's stderr for a command run with `args`, each argument that carries a credential replaced as `_shown_arg`
+    shows it. git strips userinfo from the URLs it prints, not a credential in the query, so both forms are replaced.
+    A remote named in `args` prints the URL from git's config, so every URL in the stderr is shown as `_shown_arg`
+    shows it too. git prints an scp-form address without its `user@` (`'host:x.git?access_token=...'`), so every
+    word with a colon and no `://` is shown as `_shown_arg` shows it as well; a word with no credential stays."""
+    for arg in args:
+        if (redacted := _shown_arg(str(arg))) != str(arg):
+            stderr = stderr.replace(str(arg), redacted).replace(_strip_userinfo(str(arg)), redacted)
+    stderr = _URL_IN_TEXT.sub(lambda m: _shown_arg(m.group(0)), stderr)
+    return _SCP_IN_TEXT.sub(lambda m: m.group(0) if "://" in m.group(0) else _shown_arg(m.group(0)), stderr)
+
+
+_URL_IN_TEXT = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+""")
+_SCP_IN_TEXT = re.compile(r"""[^\s'"/]+:[^\s'"]*""")
 
 
 # Git's global options that take their value as the next word; `--opt=value` forms are one word.
@@ -102,16 +312,118 @@ def _child_env(env: dict | None) -> dict | None:
     return child
 
 
+#: The git commands that talk to a remote, whose failure output can carry a URL with a credential in it.
+NETWORK = frozenset({"clone", "fetch", "ls-remote", "push", "pull", "remote", "submodule"})
+
+
+def _repo_dir(args, cwd: Path | None) -> Path | None:
+    """The repository a git call runs in, read from git's own global options in `args` as git reads them.
+
+    Every `-C` is applied in order from `cwd`: a relative one joins the path so far, an absolute one replaces it, an
+    empty one is skipped (`git -C W -C repo` runs in W/repo). The last `--git-dir` / `--git-dir=` then applies on top."""
+    here, git_dir = cwd, None
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        word = args[i]
+        if word in _GLOBAL_WITH_VALUE and i + 1 < len(args):
+            value = args[i + 1]
+            if word == "-C" and value:
+                here = here / value if here is not None else Path(value)
+            elif word == "--git-dir":
+                git_dir = value
+            i += 2
+            continue
+        if word.startswith("--git-dir="):
+            git_dir = word[len("--git-dir="):]
+        i += 1
+    if git_dir is not None:
+        return here / git_dir if here is not None else Path(git_dir)
+    return here
+
+
+_POSIX = os.name == "posix"  # sessions and killpg exist only here
+
+
+def _own_group(env: dict | None) -> bool:
+    """True when git cannot prompt, so it may lead its own session without losing the terminal.
+
+    A process outside the terminal's foreground group that reads /dev/tty gets SIGTTIN and stops, so a call that
+    could prompt (a credential or host-key question) keeps today's group and today's single-pid kill. Off POSIX
+    there is no session or killpg, so every call keeps today's kill."""
+    if not _POSIX:
+        return False
+    if (os.environ if env is None else env).get("GIT_TERMINAL_PROMPT") == "0":
+        return True
+    stdin = sys.stdin
+    try:
+        return stdin is None or not stdin.isatty()
+    except (AttributeError, ValueError):
+        return True
+
+
+def _kill_group(pid: int) -> None:
+    # macOS refuses killpg with EPERM when the group's only member is a zombie (git exited at the deadline):
+    # nothing live is left to kill, so that is the same as a group already gone.
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_group(argv: list[str], *, cwd: Path | None, input, env: dict | None, text: bool,
+               timeout: float | None) -> subprocess.CompletedProcess:
+    """subprocess.run, except git leads its own session and an expiry kills the whole group.
+
+    Killing git alone leaves what it started (an upload-pack, ssh, a credential helper) running, reparented."""
+    with subprocess.Popen(argv, cwd=cwd, env=env, text=text, start_new_session=True,
+                          stdin=subprocess.PIPE if input is not None else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            stdout, stderr = proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc.pid)
+            proc.kill()
+            # A descendant in its own session can hold the pipes open forever, so the drain is bounded (as run() waits).
+            try:
+                proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe and not pipe.closed:
+                        pipe.close()
+                proc.wait()
+            raise
+        except BaseException:
+            # An interrupt (Ctrl-C) no longer reaches git's own session from the terminal, so it is killed here.
+            _kill_group(proc.pid)
+            raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
 def _spawn(argv: list[str], *, cwd: Path | None, input, binary: bool, env: dict | None,
            timeout: float | None, raise_timeout: bool) -> subprocess.CompletedProcess:
     """The one place gr2 starts git: an expiry is rc 124 with empty output unless the caller asks for the raise.
 
-    A clone is never bounded, whichever helper asked for it: its duration scales with the repository."""
-    if command_of(argv) == "clone":
+    A clone is never bounded, whichever helper asked for it: its duration scales with the repository.
+    A failed text call of a NETWORK command comes back with its stdout and stderr masked as shown_git_text masks
+    them, because callers put git's output in a message as it is (often `stderr or stdout`)."""
+    command = command_of(argv)
+    if command == "clone":
         timeout = None
     try:
-        return subprocess.run(argv, cwd=cwd, input=input, env=_child_env(env), capture_output=True, text=not binary,
-                              check=False, timeout=timeout)
+        child_env = _child_env(env)
+        if timeout is not None and _own_group(child_env):
+            proc = _run_group(argv, cwd=cwd, input=input, env=child_env, text=not binary, timeout=timeout)
+        else:
+            proc = subprocess.run(argv, cwd=cwd, input=input, env=child_env, capture_output=True, text=not binary,
+                                  check=False, timeout=timeout)
+        # `config` (which credential_values runs to read the remote urls) is not in NETWORK, so this cannot recurse.
+        if proc.returncode == 0 or binary or command not in NETWORK:
+            return proc
+        args = logical_argv(argv)[1:]
+        repo = _repo_dir(args, cwd)
+        return subprocess.CompletedProcess(proc.args, proc.returncode,
+                                           shown_git_text(args, proc.stdout, repo) if proc.stdout else proc.stdout,
+                                           shown_git_text(args, proc.stderr, repo) if proc.stderr else proc.stderr)
     except subprocess.TimeoutExpired:
         if raise_timeout:
             raise
@@ -140,14 +452,15 @@ def run(
                   raise_timeout=raise_timeout)
 
 
-def start(cwd: Path, *args: str) -> subprocess.Popen:
+def start(cwd: Path, *args: str, env: dict | None = None) -> subprocess.Popen:
     """One long-lived git process with binary pipes on stdin and stdout, for a caller that streams many
     requests through one command (``cat-file --batch``). The same flags as run(); no timeout, because the
-    caller owns its lifetime and must close it. stderr is discarded: batch commands answer on stdout."""
+    caller owns its lifetime and must close it. stderr is discarded: batch commands answer on stdout.
+    `env`, as for run(), replaces the inherited environment."""
     try:
         return subprocess.Popen(["git", *NO_AUTO, "-C", str(cwd), *args],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                env=_child_env(None))
+                                env=_child_env(env))
     except FileNotFoundError as exc:
         if exc.filename == "git":
             raise GitMissingError("git is not on PATH; install git, then run the verb again") from None
@@ -165,10 +478,12 @@ def run_argv(argv: list[str], *, cwd: Path | None = None, input: str | bytes | N
 
 
 def clone(*args: str, cwd: Path | None = None, binary: bool = False, env: dict | None = None,
-          timeout: float | None = None) -> subprocess.CompletedProcess:
+          timeout: float | None = None, config: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """`git clone <args>`: the one place gr2 clones. Unbounded by default, because a clone's
-    duration scales with the repository, not with anything gr2 controls."""
-    return run_argv(["git", "clone", *args], cwd=cwd, binary=binary, env=env, timeout=timeout)
+    duration scales with the repository, not with anything gr2 controls. `config` pins key=value
+    pairs with `-c` ahead of `clone`, so they rule over the user's global for this clone only."""
+    pins = [arg for pair in config for arg in ("-c", pair)]
+    return run_argv(["git", *pins, "clone", *args], cwd=cwd, binary=binary, env=env, timeout=timeout)
 
 
 def logical_argv(argv) -> list[str]:
@@ -186,24 +501,25 @@ def check(proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
     return proc
 
 
-def _raise(proc: subprocess.CompletedProcess, args: tuple[str, ...], error: type[Exception] | None) -> None:
+def _raise(proc: subprocess.CompletedProcess, args: tuple[str, ...], error: type[Exception] | None,
+           cwd: Path | None = None) -> None:
     if proc.returncode:
         err = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
-        exc = GitError(args, proc.returncode, err.strip())
+        exc = GitError(args, proc.returncode, err.strip(), credential_values([*proc.args, *args], cwd))
         raise exc if error is None else error(str(exc))
 
 
 def out(cwd: Path, *args: str, error: type[Exception] | None = None, strip: bool = True, **kw) -> str:
     """Text stdout of one git command; a non-zero exit raises GitError, or `error` when given."""
     proc = run(cwd, *args, **kw)
-    _raise(proc, args, error)
+    _raise(proc, args, error, cwd)
     return proc.stdout.strip() if strip else proc.stdout
 
 
 def out_bytes(cwd: Path, *args: str, error: type[Exception] | None = None, **kw) -> bytes:
     """Raw stdout bytes of one git command (stdin may be bytes); a non-zero exit raises like out()."""
     proc = run(cwd, *args, binary=True, **kw)
-    _raise(proc, args, error)
+    _raise(proc, args, error, cwd)
     return proc.stdout
 
 
@@ -221,6 +537,88 @@ def plain_remote(remote: str, error: type[Exception] = RuntimeError) -> str:
     return positional(remote, "remote", error)
 
 
+class LsRemoteMalformed(ValueError):
+    """An ls-remote answer holding a line that is not a row (no tab, or an oid that is not 40 or 64 lowercase hex):
+    a fault, never an absent ref."""
+
+
+_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def ls_remote_rows(listing: str, symref: bool = False) -> list[tuple[str, str]]:
+    """(oid, name) per row of ls-remote output, split on "\n" only: str.splitlines and str.split() also cut at U+2028
+    and U+0085, which a ref name may hold. A non-empty line without a tab, or whose oid is not 40 (sha1) or 64 (sha256)
+    lowercase hex, raises LsRemoteMalformed: dropping it would read a garbled answer as "the remote does not hold that
+    ref", and keeping it would hand a caller a tip git never named, so each caller turns it into its own fault. Only a
+    caller that asked ``--symref`` passes ``symref=True``, and then a "ref: <target>" row stands in place of an oid."""
+    rows = []
+    for line in listing.split("\n"):
+        if not line:
+            continue
+        if "\t" not in line:
+            raise LsRemoteMalformed(f"ls-remote answered a line that is not a row: {line[:80]!r}")
+        oid, name = line.split("\t", 1)
+        if not (_OID.fullmatch(oid) or (symref and oid.startswith("ref: "))):
+            raise LsRemoteMalformed(f"ls-remote answered a row whose oid is not an object id: {line[:80]!r}")
+        rows.append((oid, name))
+    return rows
+
+
+def remote_head_branch(cwd: Path, url: str, timeout: float | None = 5.0) -> str | None:
+    """The branch a remote's HEAD names, as ``ls-remote --symref <url> HEAD`` reports it, or None when the remote
+    cannot be read, names no HEAD, or names something that is not a plain branch. Only the row named exactly HEAD
+    counts (ls-remote matches "HEAD" by tail, so refs/heads/a/HEAD is listed too), and only the refs/heads/ PREFIX is
+    stripped, so a branch such as release/1.x survives whole."""
+    proc = git(cwd, "ls-remote", "--symref", "--", url, "HEAD", timeout=timeout)
+    if proc.returncode != 0:
+        return None
+    try:
+        rows = ls_remote_rows(proc.stdout, symref=True)
+    except LsRemoteMalformed:
+        return None
+    heads = [left for left, name in rows if name == "HEAD" and left.startswith("ref:")]
+    if len(heads) != 1:
+        return None
+    ref = heads[0].removeprefix("ref: ")
+    if ref == heads[0] or " " in ref or not ref.startswith("refs/heads/") or ref == "refs/heads/":
+        return None
+    return ref.removeprefix("refs/heads/")
+
+
+def ls_tree_rows(listing: str) -> list[tuple[str, str, str, str]]:
+    """(mode, type, oid, name) per entry of ``git ls-tree -z`` output, split on NUL. Without -z git C-quotes a name
+    that holds a tab, newline, quote or backslash (and, under core.quotePath, any non-ASCII byte), so the quoted text
+    would be read as the name; str.splitlines also cuts at U+2028 and U+0085, which a name may hold. A non-empty entry
+    without a tab or without three meta fields raises ValueError rather than be dropped."""
+    rows = []
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        meta, tab, name = entry.partition("\t")
+        fields = meta.split(" ")
+        if not tab or len(fields) != 3:
+            raise ValueError(f"ls-tree answered an entry that is not a row: {entry[:80]!r}")
+        rows.append((fields[0], fields[1], fields[2], name))
+    return rows
+
+
+def ls_remote_oid(listing: str, ref: str) -> str | None:
+    """The oid of the one ls-remote row whose name is exactly ``ref``, or None when no row names it. ls-remote matches
+    its pattern by tail, so refs/heads/a/<ref> answers too and may sort first: the first row is an order, not the asked
+    ref. Two rows naming ``ref`` raise ValueError rather than pick one."""
+    oids = [oid for oid, name in ls_remote_rows(listing) if name == ref]
+    if len(oids) > 1:
+        raise ValueError(f"ls-remote listed {len(oids)} rows named {ref!r}")
+    return oids[0] if oids else None
+
+
+def for_each_ref_rows(listing: str) -> list[str]:
+    """The non-empty rows of for-each-ref output, split on "\n" only. A ref name cannot hold "\n" (or any control
+    character), but it may hold U+2028 and U+0085, which str.splitlines also cuts at and str.strip/str.split() also
+    eat; each caller splits its own --format fields from the row."""
+    return [line for line in listing.split("\n") if line]
+
+
 def git(
     cwd: Path, *args: str, timeout: float | None = DEFAULT_TIMEOUT
 ) -> subprocess.CompletedProcess[str]:
@@ -235,6 +633,43 @@ def git(
     necessary rather than nice.
     """
     return run(cwd, *args, timeout=timeout, via_cwd=True)
+
+
+#: A replace ref (refs/replace/<sha>) swaps one object for another on every read, so a tip replaced by a commit
+#: whose parent is X would read as descending from X; a line "<tip> <X>" in .git/info/grafts gives the tip X as a
+#: parent the same way, and GIT_NO_REPLACE_OBJECTS does not turn grafts off. An ancestry answer gr2 acts on reads
+#: the real history: no replace refs, an empty graft file in place of info/grafts, and no commit-graph (real_history_run).
+REAL_HISTORY_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+
+
+def real_history_run(cwd: Path, *args: str, env: dict | None = None, **kw) -> subprocess.CompletedProcess:
+    """run() for a git read whose answer depends on history (an ancestry check, a merge-base, a rev-list or log
+    range, a diff between two commits), read in the real history: replace refs, grafts and commit-graph files
+    ignored. Every other keyword as in run()."""
+    # Any graft file, even an empty one, makes git print a deprecation hint on stderr ahead of its own error. A
+    # commit-graph file (this repo's or an alternate's) stores parents of its own that git trusts over the objects, so
+    # the walk reads the commit objects instead. REAL_HISTORY_ENV goes last so a caller's GIT_GRAFT_FILE cannot win.
+    return run(cwd, "-c", "advice.graftFileDeprecated=false", "-c", "core.commitGraph=false", *args,
+               env={**(os.environ if env is None else env), **REAL_HISTORY_ENV}, **kw)
+
+
+def ancestry_proc(repo: Path, ancestor: str, descendant: str, *, via_cwd: bool = False) -> subprocess.CompletedProcess:
+    """`git merge-base --is-ancestor ancestor descendant` in the real history (real_history_run), for a caller that
+    reports git's own stderr; rc 0 is yes, 1 is no, anything else is "could not tell". `via_cwd` as in run()."""
+    return real_history_run(repo, "merge-base", "--is-ancestor", ancestor, descendant, via_cwd=via_cwd)
+
+
+def is_ancestor(repo: Path, ancestor: str, descendant: str, *, via_cwd: bool = False) -> bool | None:
+    """True when `ancestor` is an ancestor of `descendant` in the real history (replace refs, grafts and
+    commit-graph files ignored), False when it is not, None when git could not tell (a missing object, a bad name, a
+    timeout, or a no from a shallow clone)."""
+    rc = ancestry_proc(repo, ancestor, descendant, via_cwd=via_cwd).returncode
+    if rc == 1:
+        # A shallow clone cuts the walk at .git/shallow (GIT_GRAFT_FILE does not lift it), so rc 1 there is "not
+        # inside the truncated graph", not "not an ancestor". Only a full history can say no.
+        shallow = run(repo, "rev-parse", "--is-shallow-repository", via_cwd=via_cwd)
+        return False if shallow.returncode == 0 and shallow.stdout.strip() == "false" else None
+    return True if rc == 0 else None
 
 
 def is_git_repo(path: Path) -> bool:
@@ -417,7 +852,8 @@ def remote_origin_url(path: Path) -> str | None:
     proc = git(path, "config", "--get", "remote.origin.url")
     if proc.returncode != 0:
         return None
-    value = proc.stdout.strip()
+    # git's one line terminator only: str.strip() would drop U+0085 and U+001C..U+001F before the identity check.
+    value = proc.stdout.removesuffix("\n")
     return value or None
 
 
@@ -451,6 +887,89 @@ def conflicting_files(path: Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _cache_git(cache_repo_root: Path, args: list[str]):
+    """Every git run on an existing repo cache that can run a hook goes through here, with the cache's hooks switched off. A config allowlist
+    cannot see an executable file such as <cache>/hooks/reference-transaction, which the refresh fetch would run with no
+    config key at all; `core.hooksPath=/dev/null` names a path that cannot hold a hook, so git runs none and errors on
+    none."""
+    return run_argv(["git", "-c", "core.hooksPath=/dev/null", "--git-dir", str(cache_repo_root), *args])
+
+
+def _refuse_planted_cache_remotes(cache_repo_root: Path) -> None:
+    """A repo cache holds one remote, origin. Any `remotes.*` group key or any other remote's key is state gr2
+    never writes, so the cache is refused as corrupt, naming the KEY (never its value, which may be a URL)."""
+    from .grip import GripCorruptError  # lazy, as _shown_arg
+
+    proc = _cache_git(cache_repo_root, ["config", "--null", "--name-only", "--get-regexp", r"^remotes?\."]
+    )
+    if proc.returncode not in (0, 1):
+        raise GripCorruptError(f"cannot read repo cache config {cache_repo_root}: {(proc.stderr or '').strip()[:160]}")
+    for key in (proc.stdout or "").split("\0"):
+        if not key:
+            continue
+        if key.startswith("remotes.") or not key.startswith("remote.origin.") or key.count(".") != 2:
+            shown = ascii(key) if unsafe_in_identifier(key) else key
+            raise GripCorruptError(f"repo cache {cache_repo_root} holds a remote gr2 never writes: config key {shown}")
+
+
+# The only keys a repo cache's OWN config may hold; every other key is refused before the refresh fetch, naming the
+# first one (sorted) and never its value. A denylist cannot name the keys nobody thought of (include.path,
+# uploadpack.*Hook, protocol.*.allow), so this is an allowlist: what `git clone --mirror` writes (core.* for a bare
+# repo, plus the two core keys git writes on a case-insensitive or macOS filesystem) and what gr2 writes itself
+# (`remote set-url origin`). No core key that names a program (hooksPath, fsmonitor, sshCommand, askPass, editor,
+# pager, gitProxy) is here. `config --list` does not follow include.path, so include.* and includeIf.* are refused
+# by not being allowed, not judged through. Sections and key names arrive lowercased; the subsection keeps its case.
+_CACHE_ALLOWED_KEYS = frozenset(
+    {
+        "core.repositoryformatversion",
+        "core.filemode",
+        "core.bare",
+        "core.ignorecase",
+        "core.precomposeunicode",
+        "remote.origin.url",
+        "remote.origin.fetch",
+        "remote.origin.mirror",
+        "remote.origin.tagopt",
+        # gr2 writes this itself on every review mirror (the review read lane and open-gr), so a later blobless read
+        # of the mirror may filter; a boolean, it names no program.
+        "uploadpack.allowfilter",
+        # A user's init.defaultRefFormat or a sha256 source makes `clone --mirror` write these; held to the values
+        # below, since any other value names a format this check has not seen.
+        "extensions.refstorage",
+        "extensions.objectformat",
+    }
+)
+_CACHE_ALLOWED_VALUES = {
+    "extensions.refstorage": frozenset({"files", "reftable"}),
+    "extensions.objectformat": frozenset({"sha1", "sha256"}),
+}
+
+
+def _refuse_cache_keys_outside_allowlist(cache_repo_root: Path) -> None:
+    from .grip import GripCorruptError  # lazy, as _shown_arg
+
+    proc = _cache_git(cache_repo_root, ["config", "--local", "--list", "--null"])
+    if proc.returncode != 0:
+        raise GripCorruptError(f"cannot read repo cache config {cache_repo_root}: {(proc.stderr or '').strip()[:160]}")
+    # With --null each entry is "key\nvalue" (or a bare key); a key whose value is outside its listed values is
+    # refused like an unlisted key.
+    entries = [entry.partition("\n") for entry in (proc.stdout or "").split("\0") if entry]
+    disallowed = sorted(
+        {
+            key
+            for key, _, value in entries
+            if key not in _CACHE_ALLOWED_KEYS or value.lower() not in _CACHE_ALLOWED_VALUES.get(key, {value.lower()})
+        }
+    )
+    if disallowed:
+        key = disallowed[0]
+        shown = ascii(key) if unsafe_in_identifier(key) else key
+        raise GripCorruptError(
+            f"repo cache {cache_repo_root} holds a config key gr2 does not allow: config key {shown}; a cache holds"
+            f" objects only, so removing {cache_repo_root} makes gr2 seed a fresh one"
+        )
+
+
 def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | None = None) -> bool:
     """Ensure a local bare mirror exists for a repo URL.
 
@@ -466,25 +985,46 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     An EXISTING cache self-heals the same way before refreshing: its origin is
     repointed to the effective url first (a cache seeded before this fix
     existed, or by a human whose own SSH works, must not keep failing on every
-    later refresh), then ``remote update --prune`` runs.
+    later refresh), then the effective url is fetched with the mirror refspec.
 
-    Returns True if a cache was created, False if it already existed and was refreshed.
+    Returns True if a cache was created, False if it already existed and was refreshed, or already held a mirror of
+    another repo (origin neither url nor the effective url) and was left untouched.
     """
     effective_url = _effective_remote_url(url)
 
     if cache_repo_root.exists():
-        if not is_git_dir(cache_repo_root):
+        bare_proc = _cache_git(cache_repo_root, ["rev-parse", "--is-bare-repository"])
+        if bare_proc.returncode != 0 or bare_proc.stdout.strip() != "true":
             raise SystemExit(f"repo cache path exists but is not a git dir: {cache_repo_root}")
 
+        # A cache path names a repo by its last path segment, so it can already hold a mirror of ANOTHER repo with
+        # the same name. Fetching this url into it would mix two repos' refs and prune the other's; `remote update`
+        # refreshed such a mirror from its own origin. Read origin before the heal (set-url would overwrite it) and
+        # leave a mirror whose origin is neither url nor effective_url untouched: callers then find this repo's
+        # objects missing from it and fall back to the remote.
+        origin_proc = _cache_git(cache_repo_root, ["config", "--get-all", "remote.origin.url"])
+        if origin_proc.stdout.splitlines() not in ([url], [effective_url]):
+            return False
+
         if effective_url != url:
-            remote_proc = run_argv(["git", "--git-dir", str(cache_repo_root), "remote", "set-url", "origin", effective_url])
+            remote_proc = _cache_git(cache_repo_root, ["remote", "set-url", "origin", effective_url])
             if remote_proc.returncode != 0:
                 raise SystemExit(
-                    f"failed to repoint repo cache origin to {effective_url}:\n"
+                    f"failed to repoint repo cache origin to {_shown_arg(effective_url)}:\n"
                     f"{remote_proc.stderr or remote_proc.stdout}"
                 )
 
-        proc = run_argv(["git", "--git-dir", str(cache_repo_root), "remote", "update", "--prune"])
+        # The refresh fetches the effective URL with the mirror's own refspec, never a remote NAME. `remote update`
+        # fetched EVERY remote on the mirror, so a remote planted there named `--upload-pack=<cmd>` reached git's
+        # argv as an option and ran <cmd> on every `sync run`; and `fetch -- origin` still expands a
+        # `remotes.origin` group, whose members git fetches in child processes with no `--` (and a group naming
+        # origin itself recurses without end). A URL argument never consults remotes.* or remote.*.
+        if not effective_url or effective_url.startswith("-") or unsafe_in_identifier(effective_url):
+            raise SystemExit(f"refusing to refresh repo cache {cache_repo_root}: url is option-shaped or holds a control character")
+        _refuse_planted_cache_remotes(cache_repo_root)
+        _refuse_cache_keys_outside_allowlist(cache_repo_root)
+        proc = _cache_git(cache_repo_root, ["fetch", "--prune", "--", effective_url, "+refs/*:refs/*"]
+        )
         if proc.returncode != 0:
             raise SystemExit(f"failed to refresh repo cache {cache_repo_root}:\n{proc.stderr or proc.stdout}")
         return False
@@ -502,22 +1042,25 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     seed_source = str(local_source) if seed_from_local else effective_url
 
     cache_repo_root.parent.mkdir(parents=True, exist_ok=True)
-    proc = clone("--mirror", "--", seed_source, str(cache_repo_root))
+    # An empty template, so a user's init.templateDir config (gc.auto, hooks) is not copied into the cache;
+    # the remote named origin and a umask share mode, so a user's clone.defaultRemoteName or
+    # core.sharedRepository cannot write keys the refresh refuses or skips.
+    proc = clone("--mirror", "--template=", "--origin", "origin", "--", seed_source, str(cache_repo_root),
+                 config=("core.sharedRepository=umask",))
     if proc.returncode != 0:
-        raise SystemExit(f"failed to seed repo cache {seed_source} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
+        raise SystemExit(f"failed to seed repo cache {_shown_arg(seed_source)} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
 
     if seed_from_local:
         # The mirror's origin must be the URL that will actually work for a
         # later refresh (`remote update`), not necessarily the raw spec url --
         # an unreachable SSH url here would just move today's seed failure
         # to every future refresh instead.
-        remote_proc = run_argv(
-            ["git", "--git-dir", str(cache_repo_root), "remote", "set-url", "origin", effective_url],
+        remote_proc = _cache_git(cache_repo_root, ["remote", "set-url", "origin", effective_url],
         )
         if remote_proc.returncode != 0:
             raise SystemExit(
                 f"seeded repo cache from local checkout {local_source} but failed to repoint "
-                f"origin to {effective_url}:\n{remote_proc.stderr or remote_proc.stdout}"
+                f"origin to {_shown_arg(effective_url)}:\n{remote_proc.stderr or remote_proc.stdout}"
             )
     return True
 
@@ -537,7 +1080,7 @@ def clone_repo(url: str, target_repo_root: Path, *, reference_repo_root: Path | 
     reference = ["--reference-if-able", str(reference_repo_root)] if reference_repo_root is not None else []
     proc = clone(*reference, "--", url, str(target_repo_root))
     if proc.returncode != 0:
-        raise SystemExit(f"failed to clone {url} -> {target_repo_root}:\n{proc.stderr or proc.stdout}")
+        raise SystemExit(f"failed to clone {_shown_arg(url)} -> {target_repo_root}:\n{proc.stderr or proc.stdout}")
     return True
 
 

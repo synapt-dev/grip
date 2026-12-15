@@ -42,10 +42,19 @@ def _mark(tmp_path, monkeypatch):
     return mark
 
 
+def _prove_armed(text, mark, cwd=None):
+    """Run the armed text once UNQUOTED and see MARK appear, then remove it: without this, a fixture that lost its
+    GR2_TEST_MARK would run a bare `touch`, create nothing, and every "no marker" assertion would pass vacuously."""
+    subprocess.run(["bash", "-c", text], capture_output=True, text=True, cwd=cwd)
+    assert mark.exists(), f"the armed text did not create the marker: {text}"
+    mark.unlink()
+
+
 def _armed(tmp_path, world, monkeypatch):
     """A target branch whose name is a shell command that would create MARK, made on both remotes."""
     mark = _mark(tmp_path, monkeypatch)
     into = "x;touch${IFS}" + MARK_VAR
+    _prove_armed(into, mark)
     base = git(world["remote"], "rev-parse", "main")
     git(world["remote"], "update-ref", f"refs/heads/{into}", base)
     return mark, into, base
@@ -76,6 +85,7 @@ def _clone_with_metachars(tmp_path, monkeypatch):
     """A clone, its remote and a member url whose paths each hold `;`, so every value in the command is armed."""
     mark = _mark(tmp_path, monkeypatch)
     arm = "a;touch${IFS}" + MARK_VAR + ";b"
+    _prove_armed(arm, mark)
     remote = tmp_path / f"remote{arm}.git"
     seed = tmp_path / "seed"
     git(tmp_path, "init", "--bare", "-q", "-b", "main", remote)
@@ -106,7 +116,9 @@ def test_every_value_of_a_no_matching_remote_command_is_quoted(tmp_path, _git_id
 
 def test_every_value_of_a_failed_fetch_command_is_quoted(tmp_path, _git_identity, monkeypatch):
     mark, into, remote, repo, _ = _clone_with_metachars(tmp_path, monkeypatch)
-    git(repo, "remote", "rename", "origin", "o;touch${IFS}" + MARK_VAR)
+    arm = "o;touch${IFS}" + MARK_VAR
+    _prove_armed(arm, mark)
+    git(repo, "remote", "rename", "origin", arm)
     name = git(repo, "remote").strip()
     lock = repo / ".git" / "refs" / "remotes" / name / f"{into}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +176,9 @@ def test_control_a_plain_target_prints_the_same_git_command_as_before(world, tmp
 def test_an_option_shaped_url_is_never_read_as_an_option(tmp_path, _git_identity, monkeypatch):
     mark, into, remote, repo, _ = _clone_with_metachars(tmp_path, monkeypatch)
     url = f"--upload-pack=touch {mark}"
+    subprocess.run(["git", "-C", str(repo), "fetch", url, str(remote)], capture_output=True, text=True)
+    assert mark.exists(), f"git did not read the url as an option: {url}"
+    mark.unlink()
 
     failed = merge_gate._refresh_tracking(repo, url, into)
 
@@ -181,6 +196,7 @@ class TestAClonePathHoldingAShellCommand:
     def tmp_path(self, tmp_path_factory):
         armed = tmp_path_factory.mktemp("w") / "a;touch${IFS}MARK;b"
         armed.mkdir()
+        _prove_armed(f"true {armed}", armed.parent / "MARK", cwd=armed.parent)
         return armed
 
     def test_the_unreadable_clone_line_names_that_exact_path_and_runs_with_no_marker(self, world, tmp_path,
@@ -206,7 +222,9 @@ class TestAClonePathHoldingAShellCommand:
 
 def _armed_value(tmp_path, name):
     mark = tmp_path / f"MARK{name}"
-    return mark, f"{name};touch " + str(mark)
+    armed = f"{name};touch " + str(mark)
+    _prove_armed(armed, mark)
+    return mark, armed
 
 
 def test_a_partial_lane_names_the_record_workspace_and_review_quoted(tmp_path, monkeypatch):
@@ -214,6 +232,7 @@ def test_a_partial_lane_names_the_record_workspace_and_review_quoted(tmp_path, m
     workspace = tmp_path / armed
     workspace.mkdir(parents=True)  # the name holds the marker path, so its slashes nest
     rid = "abc;touch " + str(mark)
+    _prove_armed(rid, mark)
     monkeypatch.setattr(merge_gate, "_toplevel", lambda p: p)
     monkeypatch.setattr(merge_gate, "_store_inside", lambda *_a: True)
     monkeypatch.setattr(approvals.grip, "verify_review_commit", lambda *_a: {"tree_matches": True, "rows": [{"key": "k"}]})
@@ -258,6 +277,8 @@ def test_a_read_pr_diff_line_names_the_pr_values_quoted(tmp_path, monkeypatch):
     path = tmp_path / armed
     opened = read_review.ReadReview(path=path, url="u", head="h;touch " + str(mark), base="b$(touch " + str(mark) + ")",
                                     stat="")
+    _prove_armed(opened.head, mark)
+    _prove_armed(opened.base, mark)
     monkeypatch.setattr(read_review, "open_read_review", lambda *_a, **_k: opened)
 
     result = runner.invoke(app, ["review", "read-pr", "o/r", "1", "--dir", str(path)])

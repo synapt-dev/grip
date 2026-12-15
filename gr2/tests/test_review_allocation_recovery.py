@@ -142,3 +142,49 @@ def test_expected_mirror_source_linkage_and_wrong_source_refusal(tmp_path, monke
         allocation._legacy_transport_source(member, expected)
     subprocess.run(["git", "-C", str(mirror), "remote", "set-url", "origin", str(source)], check=True, capture_output=True)
     assert allocation._legacy_transport_source(member, expected) == expected
+
+
+@pytest.mark.parametrize("site", ["origin", "source"])
+@pytest.mark.parametrize("tail", ["\x1f", "\u0085"])
+def test_legacy_mirror_git_output_carries_control_raw_to_the_identity_check(tmp_path, monkeypatch, site, tail):
+    # Both reads take git's stdout minus its one newline; a str.strip() would drop \x1f and U+0085 before the check.
+    from gr2.python_cli.review import ReviewError
+
+    workspace, member = _owned(tmp_path)
+    source = tmp_path / "source"
+    subprocess.run(["git", "clone", "-q", str(member), str(source)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(source), "remote", "set-url", "origin", str(source)], check=True, capture_output=True)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    mirror = cache / "source.git"
+    subprocess.run(["git", "clone", "-q", "--mirror", str(source), str(mirror)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(member), "remote", "add", "origin", str(mirror)], check=True, capture_output=True)
+    monkeypatch.setenv("SYNAPT_REVIEW_CACHE_ROOT", str(cache))
+    expected = "local:" + str(source.resolve())
+    assert allocation._legacy_transport_source(member, expected) == expected
+    repo, url = (member, str(mirror) + tail) if site == "origin" else (mirror, str(source) + tail)
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", url], check=True, capture_output=True)
+    read = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"], check=True, capture_output=True, text=True)
+    assert read.stdout == url + "\n"
+    with pytest.raises(ReviewError, match="remote_control_character"):
+        allocation._legacy_transport_source(member, expected)
+
+
+def test_close_of_an_absent_lane_names_the_state_and_the_next_step(tmp_path, monkeypatch):
+    """A hand-removed lane still refuses (its record may be all that guards a moved tree), but the refusal says
+    what is wrong and what to do, not legacy adoption or reopen."""
+    import shutil
+
+    workspace, target = _owned(tmp_path)
+    pending = allocation.allocation_path(workspace, target)
+    original = pending.read_bytes()
+    shutil.rmtree(target)
+    attempts = []
+    monkeypatch.setattr(og, "rmtree_or_refuse", lambda path: attempts.append(path))
+    with pytest.raises(og.OpenGrReviewError) as refused:
+        og.close_open_gr_lane(target, workspace_root=workspace)
+    message = str(refused.value)
+    assert f"{target.resolve()} is absent" in message and "move it back" in message, message
+    assert "close" in message and "legacy adoption" not in message and "--forget" not in message, message
+    assert attempts == []
+    assert pending.read_bytes() == original

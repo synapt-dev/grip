@@ -1,10 +1,18 @@
 """The read-only review verbs. `review blockers` is the merge gate's preflight and stops before any build or
 push; `review stamps` reads the approval chain. Neither moves a remote ref."""
 import json
+from pathlib import Path
+
+import pytest
 
 from gr2.python_cli import approvals
 from gr2.python_cli.app import app
 from tests.test_review_approvals import approve_as, git, runner, set_policy, world  # noqa: F401  (world is a fixture)
+
+
+def old(row):
+    """A member row without the live-branch fields (rowed in test_review_stamps_moved.py): the shape before them."""
+    return {k: v for k, v in row.items() if k not in ("moved_since_pin", "branch_head", "feature", "unmeasured")}
 
 
 def refs(remote):
@@ -59,7 +67,7 @@ def test_stamps_reads_who_and_when_and_writes_nothing(world):
     assert out["count"] == approvals.count_approvals(world["workspace"], world["rid"])["count"] == 2
     assert {s["approver"] for s in out["stamps"]} == {"Approver B", "Approver C"}
     assert all(s["created_at"].endswith("Z") and len(s["link"]) == 40 for s in out["stamps"])
-    assert out["members"] == [{"key": out["members"][0]["key"], "head": world["head"]}]
+    assert [old(m) for m in out["members"]] == [{"key": out["members"][0]["key"], "head": world["head"]}]
     assert (out["required"], out["required_state"]) == (None, "unset")  # dev refuses approvals_unset; the read reports it
     assert refs(world["remote"]) == before
 
@@ -243,8 +251,8 @@ def test_since_my_stamp_on_the_current_pin_is_unchanged(world):
     assert result.exit_code == 0, result.output
     out = json.loads(result.stdout)
     assert out["changed"] is False and out["stamped_review"] == out["review_id"] == "gr:" + world["rid"]
-    assert out["members"] == [{"key": "member", "stamped_head": world["head"], "current_head": world["head"],
-                               "changed": False, "range": None, "commits": [], "paths": []}]
+    assert [old(m) for m in out["members"]] == [{"key": "member", "stamped_review": out["stamped_review"], "stamped_at": out["stamped_at"], "stamped_head": world["head"],
+                               "current_head": world["head"],                               "changed": False, "range": None, "commits": [], "paths": []}]
 
 
 def test_since_my_stamp_without_my_stamp_refuses_no_stamp(world):
@@ -317,7 +325,7 @@ def test_since_my_stamp_names_a_member_added_after_the_stamp_as_new(world):
     out = json.loads(result.stdout)
     assert out["stamped_review"] == "gr:" + world["rid"] and out["changed"] is True
     rows = {m["key"]: m for m in out["members"]}
-    assert rows["other"] == {"key": "other", "stamped_head": None, "current_head": head, "changed": True,
+    assert old(rows["other"]) == {"key": "other", "stamped_review": None, "stamped_at": None, "stamped_head": None, "current_head": head, "changed": True,
                              "range": None, "commits": [], "paths": ["added"]}
     assert rows["member"]["changed"] is True and rows["member"]["range"] == f"{world['head']}..{moved}"
 
@@ -339,6 +347,240 @@ def test_since_my_stamp_on_a_rebased_head_has_no_range_and_the_tree_diff(world):
     assert bound.exit_code == 0, bound.output
     result = since(world)
     assert result.exit_code == 0, result.output
-    [m] = json.loads(result.stdout)["members"]
-    assert m == {"key": "member", "stamped_head": world["head"], "current_head": head, "changed": True,
+    out = json.loads(result.stdout)
+    [m] = out["members"]
+    assert old(m) == {"key": "member", "stamped_review": out["stamped_review"], "stamped_at": out["stamped_at"], 
+                 "stamped_head": world["head"], "current_head": head, "changed": True,
                  "range": None, "commits": [], "paths": ["payload", "rebased"]}
+
+
+@pytest.mark.parametrize("graft", ["replace-graft", "grafts-file"])
+def test_since_my_stamp_on_a_rebased_head_ignores_a_local_graft_onto_the_stamped_head(world, graft):
+    """A local graft or replace object making the stamped head a parent of the rebased one invents no range."""
+    assert approve_as(world, "Approver B").exit_code == 0
+    member = world["member"]
+    git(member, "reset", "-q", "--hard", world["base"])
+    (member / "rebased").write_text("rebased\n")
+    git(member, "add", "rebased")
+    git(member, "commit", "-m", "rebased")
+    head = git(member, "rev-parse", "HEAD")
+    git(member, "push", "-f", world["remote"], "feature")
+    git(world["workspace"], "config", "user.name", "Author A")
+    bound = runner.invoke(app, ["review", "bind", "--repo", "member", "--remote", str(world["remote"]),
+                               "--base", world["base"], "--head", head, "--ref", "refs/heads/main",
+                               "--source", str(member)])
+    assert bound.exit_code == 0, bound.output
+    if graft == "replace-graft":
+        git(member, "replace", "--graft", head, world["head"])
+    else:
+        (Path(git(member, "rev-parse", "--absolute-git-dir")) / "info" / "grafts").write_text(
+            f"{head} {world['head']}\n")
+    result = since(world)
+    assert result.exit_code == 0, result.output
+    [m] = json.loads(result.stdout)["members"]
+    assert {k: m[k] for k in ("stamped_head", "current_head", "range", "commits", "paths")} == {
+        "stamped_head": world["head"], "current_head": head, "range": None, "commits": [],
+        "paths": ["payload", "rebased"]}
+
+
+def plant_unreadable_bind(world):
+    """A commit under the review prefix whose tree is not a pinned review: listed by the store, unreadable as a bind."""
+    ws = world["workspace"]
+    tree = approvals._git(ws, "mktree", data="")
+    bad = approvals._git(ws, "commit-tree", tree, "-m", "not a bind", data="").strip()
+    git(ws, "update-ref", "refs/dev.synapt.grip/__reviews__/" + bad, bad)
+    return bad
+
+
+def test_since_my_stamp_skips_and_names_an_unreadable_bind(world):
+    """Two reviews in the store, one unreadable: the good one is still read, and the bad one is named, not fatal."""
+    assert approve_as(world, "Approver B").exit_code == 0
+    bad = plant_unreadable_bind(world)
+    git(world["workspace"], "config", "user.name", "Approver B")
+    out = approvals.since_my_stamp(world["workspace"], "gr:" + world["rid"])
+    assert out["stamped_review"] == out["review_id"] == "gr:" + world["rid"] and out["changed"] is False
+    assert [s["review_id"] for s in out["skipped"]] == ["gr:" + bad] and out["skipped"][0]["reason"]
+    assert out["since_may_be_older"] is True
+    assert out["since_may_be_older_reason"] == "an unreadable bind may hold a newer stamp of yours"
+
+
+def test_since_my_stamp_on_a_clean_store_carries_no_doubt(world):
+    assert approve_as(world, "Approver B").exit_code == 0
+    git(world["workspace"], "config", "user.name", "Approver B")
+    out = approvals.since_my_stamp(world["workspace"], "gr:" + world["rid"])
+    assert out["stamped_review"] == "gr:" + world["rid"]
+    assert not {"skipped", "since_may_be_older", "since_may_be_older_reason"} & set(out)
+
+
+def test_since_my_stamp_on_the_unreadable_bind_itself_still_refuses(world):
+    from gr2.python_cli import grip
+    assert approve_as(world, "Approver B").exit_code == 0
+    bad = plant_unreadable_bind(world)
+    git(world["workspace"], "config", "user.name", "Approver B")
+    with pytest.raises(grip.GripCorruptError):
+        approvals.since_my_stamp(world["workspace"], "gr:" + bad)
+
+
+def test_since_my_stamp_refused_still_carries_the_doubt(world):
+    plant_unreadable_bind(world)
+    git(world["workspace"], "config", "user.name", "Nobody Stamped")
+    out = approvals.since_my_stamp(world["workspace"], "gr:" + world["rid"])
+    assert out["refused"].startswith("no_stamp")
+    assert out["since_may_be_older"] is True and out["skipped"]
+
+
+def bind_rows(world, rows):
+    """Bind one pin of (key, remote, head, clone) rows on the world's base, as the author, then push each feature."""
+    path = world["workspace"].parent / "rows.json"
+    path.write_text(json.dumps([{"key": k, "remote": str(r), "base": world["base"], "head": h, "ref": "refs/heads/main",
+                                 "source": str(c)} for k, r, h, c in rows]))
+    git(world["workspace"], "config", "user.name", "Author A")
+    before = {pin for pin, _ in approvals.grip.list_review_binds(world["workspace"])}
+    bound = runner.invoke(app, ["review", "bind", "--rows-json", str(path)])
+    assert bound.exit_code == 0, bound.output
+    for _, r, _, c in rows:
+        git(c, "push", r, "feature")
+    [pin] = {pin for pin, _ in approvals.grip.list_review_binds(world["workspace"])} - before
+    return pin
+
+
+def commit_file(clone, name):
+    (clone / name).write_text(name + "\n")
+    git(clone, "add", name)
+    git(clone, "commit", "-m", name)
+    return git(clone, "rev-parse", "HEAD")
+
+
+def test_since_my_stamp_measures_each_member_from_my_stamp_on_that_member(world):
+    """My newest stamp is on a pin without `member`; my older stamp on `member` is still the point it moved from."""
+    assert approve_as(world, "Approver B").exit_code == 0  # stamp 1: member at world head
+    remote, seed = world["remote"].parent / "other.git", world["remote"].parent / "other-seed"
+    git(remote.parent, "init", "--bare", "-b", "main", remote)
+    git(remote.parent, "clone", "-q", "-b", "main", world["remote"], seed)
+    git(seed, "push", remote, "main")
+    other = world["workspace"] / "other"
+    git(world["workspace"], "clone", remote, other)
+    git(other, "checkout", "-b", "feature")
+    other_head = commit_file(other, "added")
+    pin = "gr:" + bind_rows(world, [("other", remote, other_head, other)])
+    published = runner.invoke(app, ["review", "publish", pin, "--remote", str(remote)])
+    assert published.exit_code == 0, published.output
+    git(world["workspace"], "config", "user.name", "Approver B")
+    stamped = runner.invoke(app, ["review", "approve", pin])  # stamp 2, newer: other only
+    assert stamped.exit_code == 0, stamped.output
+    moved = commit_file(world["member"], "second")
+    other_moved = commit_file(other, "more")
+    bind_rows(world, [("member", world["remote"], moved, world["member"]), ("other", remote, other_moved, other)])
+    result = since(world)
+    assert result.exit_code == 0, result.output
+    rows = {m["key"]: m for m in json.loads(result.stdout)["members"]}
+    assert old(rows["member"]) == {"key": "member", "stamped_review": "gr:" + world["rid"],
+                              "stamped_at": rows["member"]["stamped_at"], "stamped_head": world["head"],
+                              "current_head": moved, "changed": True,
+                              "range": f"{world['head']}..{moved}", "commits": [moved], "paths": ["second"]}
+    assert rows["other"]["range"] == f"{other_head}..{other_moved}" and rows["other"]["paths"] == ["more"]
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["main-moved", "stale-branch-at-old-base"])
+def test_since_my_stamp_after_a_rebase_onto_a_moved_main_names_only_what_the_feature_changed(world, stale):
+    """Main moved and the same feature change was rebased onto it: main's files are not the feature's moves. With a
+    branch left at the old base too (the stamp's moved-base check passes there): no file of main's is named."""
+    assert approve_as(world, "Approver B").exit_code == 0
+    member = world["member"]
+    if stale:
+        git(member, "push", world["remote"], f"{world['base']}:refs/heads/release")
+    git(member, "checkout", "-q", "main")
+    moved_base = commit_file(member, "mainline")
+    git(member, "push", world["remote"], "main")
+    git(member, "checkout", "-q", "feature")
+    git(member, "rebase", "-q", "main")
+    head = git(member, "rev-parse", "HEAD")
+    git(member, "push", "-f", world["remote"], "feature")
+    git(world["workspace"], "config", "user.name", "Author A")
+    bound = runner.invoke(app, ["review", "bind", "--repo", "member", "--remote", str(world["remote"]),
+                               "--base", moved_base, "--head", head, "--ref", "refs/heads/main",
+                               "--source", str(member)])
+    assert bound.exit_code == 0, bound.output
+    result = since(world)
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.stdout)
+    [m] = out["members"]
+    assert old(m) == {"key": "member", "stamped_review": out["stamped_review"], "stamped_at": out["stamped_at"], 
+                 "stamped_head": world["head"], "current_head": head, "changed": True,
+                 "range": None, "commits": [], "paths": []}
+
+
+def test_since_my_stamp_after_a_rebase_onto_a_moved_main_names_a_feature_file_that_changed(world):
+    """The same rebase, plus an edit to the reviewed file: that file is named, main's is not."""
+    assert approve_as(world, "Approver B").exit_code == 0
+    member = world["member"]
+    git(member, "checkout", "-q", "main")
+    moved_base = commit_file(member, "mainline")
+    git(member, "push", world["remote"], "main")
+    git(member, "checkout", "-q", "feature")
+    git(member, "rebase", "-q", "main")
+    (member / "payload").write_text("reviewed \n")  # whitespace only: still a change the reviewer never read
+    git(member, "commit", "-qam", "edit")
+    head = git(member, "rev-parse", "HEAD")
+    git(member, "push", "-f", world["remote"], "feature")
+    git(world["workspace"], "config", "user.name", "Author A")
+    bound = runner.invoke(app, ["review", "bind", "--repo", "member", "--remote", str(world["remote"]),
+                               "--base", moved_base, "--head", head, "--ref", "refs/heads/main",
+                               "--source", str(member)])
+    assert bound.exit_code == 0, bound.output
+    [m] = json.loads(since(world).stdout)["members"]
+    assert m["range"] is None and m["paths"] == ["payload"]
+
+
+def test_since_my_stamp_names_a_reviewed_file_whose_change_landed_on_the_moved_main(world):
+    """Main took the reviewed change itself: the feature no longer changes that file, which is a move to name."""
+    assert approve_as(world, "Approver B").exit_code == 0
+    member = world["member"]
+    git(member, "checkout", "-q", "main")
+    (member / "payload").write_text("reviewed\n")
+    git(member, "commit", "-qam", "landed")
+    moved_base = git(member, "rev-parse", "HEAD")
+    git(member, "push", world["remote"], "main")
+    git(member, "checkout", "-q", "-B", "feature", "main")
+    head = commit_file(member, "extra")
+    git(member, "push", "-f", world["remote"], "feature")
+    git(world["workspace"], "config", "user.name", "Author A")
+    bound = runner.invoke(app, ["review", "bind", "--repo", "member", "--remote", str(world["remote"]),
+                               "--base", moved_base, "--head", head, "--ref", "refs/heads/main",
+                               "--source", str(member)])
+    assert bound.exit_code == 0, bound.output
+    result = since(world)
+    assert result.exit_code == 0, result.output
+    [m] = json.loads(result.stdout)["members"]
+    assert m["range"] is None and m["paths"] == ["extra", "payload"]
+
+
+def test_since_my_stamp_rows_name_their_own_stamp_pin_and_time(world):
+    """member stamped on pin 1, other on the newer pin 2: each row names the pin and time of its own stamp."""
+    assert approve_as(world, "Approver B").exit_code == 0  # stamp 1: member, on world's pin
+    pin1 = "gr:" + world["rid"]
+    remote, seed = world["remote"].parent / "other.git", world["remote"].parent / "other-seed"
+    git(remote.parent, "init", "--bare", "-b", "main", remote)
+    git(remote.parent, "clone", "-q", "-b", "main", world["remote"], seed)
+    git(seed, "push", remote, "main")
+    other = world["workspace"] / "other"
+    git(world["workspace"], "clone", remote, other)
+    git(other, "checkout", "-b", "feature")
+    other_head = commit_file(other, "added")
+    pin2 = "gr:" + bind_rows(world, [("other", remote, other_head, other)])
+    published = runner.invoke(app, ["review", "publish", pin2, "--remote", str(remote)])
+    assert published.exit_code == 0, published.output
+    git(world["workspace"], "config", "user.name", "Approver B")
+    stamped = runner.invoke(app, ["review", "approve", pin2])  # stamp 2, newer: other only
+    assert stamped.exit_code == 0, stamped.output
+    moved = commit_file(world["member"], "second")
+    other_moved = commit_file(other, "more")
+    bind_rows(world, [("member", world["remote"], moved, world["member"]), ("other", remote, other_moved, other)])
+    result = since(world)
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.stdout)
+    assert pin1 != pin2 and out["stamped_review"] == pin2
+    rows = {m["key"]: m for m in out["members"]}
+    assert rows["member"]["stamped_head"] == world["head"] and rows["other"]["stamped_head"] == other_head
+    assert {k: r.get("stamped_review") for k, r in rows.items()} == {"member": pin1, "other": pin2}
+    assert rows["other"]["stamped_at"] == out["stamped_at"] != rows["member"]["stamped_at"] is not None

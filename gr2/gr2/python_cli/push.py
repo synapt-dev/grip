@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gitops import git
+from .gitops import LsRemoteMalformed, git, is_ancestor, ls_remote_oid, ls_remote_rows
 from .review_records import lane_paths_for_repo, read_review_records_for_guard, review_record_pointer_path
 
 
@@ -98,7 +99,7 @@ def _head_sha(repo: Path) -> str:
 def _remote_branch_sha(repo: Path, remote: str, branch: str) -> str:
     ref = f"refs/heads/{branch}"
     try:
-        result = git(repo, "ls-remote", "--heads", remote, ref)
+        result = git(repo, "ls-remote", "--heads", "--", remote, ref)
     except OSError as exc:
         raise PushEvidenceError(
             f"push was acknowledged but remote receipt evidence was unavailable: {exc}"
@@ -108,8 +109,10 @@ def _remote_branch_sha(repo: Path, remote: str, branch: str) -> str:
         raise PushEvidenceError(
             detail or "push was acknowledged but the remote branch could not be queried"
         )
-    rows = [line.split() for line in result.stdout.splitlines() if line.strip()]
-    matches = [parts[0] for parts in rows if len(parts) == 2 and parts[1] == ref]
+    try:
+        matches = [sha for sha, name in ls_remote_rows(result.stdout) if name == ref]
+    except LsRemoteMalformed as exc:
+        raise PushEvidenceError(f"push was acknowledged but remote receipt evidence was unreadable: {exc}") from None
     if len(matches) != 1:
         raise PushEvidenceError(
             f"push was acknowledged but remote '{remote}' did not provide exactly one receipt for {ref}"
@@ -140,6 +143,34 @@ def _porcelain_up_to_date(stdout: str) -> bool:
     return bool(flags) and all(flag == "=" for flag in flags)
 
 
+_PORCELAIN_SUMMARY = re.compile(r"\[([^\]]+)\](?: \((.+)\))?")
+
+
+def _push_refusal(stdout: str, stderr: str, remote: str) -> str:
+    """A failed push as one sentence parsed from git's porcelain '!' line, then git's hint lines, then
+    git's other lines verbatim. Only the bare "Done" line is dropped (porcelain's end marker, not a
+    reason). When no '!' line parses, git's lines are returned as they came, so none are lost."""
+    lines = [
+        line
+        for part in (stdout.strip(), stderr.strip())
+        for line in part.splitlines()
+        if line != "Done"
+    ]
+    for line in stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or fields[0] != "!":
+            continue
+        ref = fields[1].partition(":")[2]
+        summary = _PORCELAIN_SUMMARY.fullmatch(fields[2])
+        if not ref or summary is None:
+            continue
+        reason = f" ({summary.group(2)})" if summary.group(2) else ""
+        sentence = f"{summary.group(1)}: {ref.removeprefix('refs/heads/')} on {remote}{reason}"
+        hints = [line for line in lines if line.startswith("hint:")]
+        return "\n".join([sentence, *hints, *(line for line in lines if not line.startswith("hint:"))])
+    return "\n".join(lines)
+
+
 def push_current_branch(
     repo: Path,
     *,
@@ -160,7 +191,8 @@ def push_current_branch(
         args.append("--set-upstream")
     if force_with_lease:
         args.append("--force-with-lease")
-    args.extend([selected_remote, branch])
+    # "--": git takes a remote named "--receive-pack=..." (`git remote add -- <name>`); unfenced it is an option.
+    args.extend(["--", selected_remote, branch])
     try:
         pushed = git(repo, *args)
     except OSError as exc:
@@ -168,7 +200,7 @@ def push_current_branch(
     if pushed.returncode != 0:
         # --porcelain puts the per-ref reason ("[rejected] (fetch first)") on stdout and git's
         # error and hints on stderr; the refusal carries both.
-        detail = "\n".join(part for part in (pushed.stdout.strip(), pushed.stderr.strip()) if part)
+        detail = _push_refusal(pushed.stdout, pushed.stderr, selected_remote)
         raise PushError(detail or f"git push failed with exit {pushed.returncode}")
 
     remote_sha = _remote_branch_sha(repo, selected_remote, branch)
@@ -214,21 +246,24 @@ def _lane_branch_uncovered(repo: Path, receipt: PushReceipt, lane_branch: str) -
         return None
     where = f"{receipt.remote}/{lane_branch}"
     not_on = f"head {receipt.local_sha} is not on {where}; push it first"
-    listed = git(repo, "ls-remote", "--heads", receipt.remote, f"refs/heads/{lane_branch}")
+    listed = git(repo, "ls-remote", "--heads", "--", receipt.remote, f"refs/heads/{lane_branch}")
     if listed.returncode != 0:
         return f"cannot tell whether head {receipt.local_sha} is on {where}: ls-remote failed"
-    if not listed.stdout.strip():
+    try:
+        tip = ls_remote_oid(listed.stdout, f"refs/heads/{lane_branch}")
+    except ValueError:
+        return f"cannot tell whether head {receipt.local_sha} is on {where}: ls-remote answered a malformed listing"
+    if tip is None:
         return not_on
-    tip = listed.stdout.split()[0]
-    ancestry = git(repo, "merge-base", "--is-ancestor", receipt.local_sha, tip)
-    if ancestry.returncode not in (0, 1):
-        fetched = git(repo, "fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", receipt.remote, f"refs/heads/{lane_branch}")
+    ancestry = is_ancestor(repo, receipt.local_sha, tip, via_cwd=True)
+    if ancestry is None:
+        fetched = git(repo, "fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--", receipt.remote, f"refs/heads/{lane_branch}")
         if fetched.returncode != 0:
             return f"cannot tell whether head {receipt.local_sha} is on {where}: its tip could not be fetched"
-        ancestry = git(repo, "merge-base", "--is-ancestor", receipt.local_sha, tip)
-        if ancestry.returncode not in (0, 1):
+        ancestry = is_ancestor(repo, receipt.local_sha, tip, via_cwd=True)
+        if ancestry is None:
             return f"cannot tell whether head {receipt.local_sha} is on {where}: ancestry could not be read"
-    return None if ancestry.returncode == 0 else not_on
+    return None if ancestry else not_on
 
 
 def push_lane(
@@ -246,6 +281,13 @@ def push_lane(
     pushed stay pushed; the rows say which landed. After each successful push, the coverage question
     the store's root push will ask is asked here, so a lane push cannot report success that the
     root push later refuses."""
+    from gr2.prototypes import lane_workspace_prototype as lane_proto
+
+    with lane_proto.lane_read_scope():
+        return _push_lane(workspace_root, owner_unit, lane_name, remote, set_upstream, force_with_lease)
+
+
+def _push_lane(workspace_root, owner_unit, lane_name, remote, set_upstream, force_with_lease) -> list[LaneRepoPush]:
     from gr2.prototypes import lane_workspace_prototype as lane_proto
 
     from .commit import _lane_repo_targets

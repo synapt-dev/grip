@@ -104,7 +104,7 @@ def _walk(repo: Path, member: str, old: str, new: str, remote: str) -> str:
                 raise CannotVerify(f"cannot verify {member}: {sha} not held"
                                    f" (fetch from {remote}: {(got.stderr or 'nothing fetched').strip()[:160]})")
     def descends(a: str, b: str) -> bool:
-        proc = gitops.run(repo, "merge-base", "--is-ancestor", a, b)
+        proc = gitops.ancestry_proc(repo, a, b)
         if proc.returncode not in (0, 1):
             raise CannotVerify(f"cannot verify {member}: the walk from {a} to {b} stopped: {proc.stderr.strip()[:160]}")
         return proc.returncode == 0
@@ -114,18 +114,36 @@ def _walk(repo: Path, member: str, old: str, new: str, remote: str) -> str:
 
 
 def _pins_of(repo: Path, commit: str) -> dict[str, str]:
-    out = gitops.run(repo, "ls-tree", "-r", f"{commit}:{PINS}")
+    out = gitops.run(repo, "ls-tree", "-r", "-z", f"{commit}:{PINS}")
     if out.returncode:
         return {}
     pins = {}
-    for line in out.stdout.splitlines():
+    for line in out.stdout.split("\0"):
+        if not line:
+            continue
         meta, path = line.split("\t", 1)
         pins[path] = meta.split()[2]
     return pins
 
 
+def _check_pins(pins: dict[str, str]) -> None:
+    """Each pin path becomes nested tree entries, one per component; a component git fsck rejects is refused
+    here, by pin, before any tree is written. So is a pin under another pin: one name would be both a gitlink and a
+    tree in the same tree, the duplicate entry fsck's verify_ordered rejects."""
+    for path in pins:
+        for part in path.split("/"):
+            bad = gitops.fsck_bad_name(part)
+            if bad:
+                raise ValueError(f"pin {path!r} has an entry git fsck rejects ({bad}): {part!r}")
+        parts = path.split("/")
+        for k in range(1, len(parts)):
+            if "/".join(parts[:k]) in pins:
+                raise ValueError(f"pin {path!r} is under pin {'/'.join(parts[:k])!r}; a name cannot be both")
+
+
 def _tree_with_pins(repo: Path, base_tree: str, pins: dict[str, str]) -> str:
     """base_tree plus a ``pins`` tree of gitlinks, nested by path component."""
+    _check_pins(pins)
     def build(entries: dict[str, str]) -> str:
         children: dict[str, dict[str, str]] = {}
         lines = []
@@ -137,13 +155,15 @@ def _tree_with_pins(repo: Path, base_tree: str, pins: dict[str, str]) -> str:
                 lines.append(f"160000 commit {sha}\t{first}")
         for name, sub in children.items():
             lines.append(f"040000 tree {build(sub)}\t{name}")
-        return _run(repo, "mktree", data="".join(line + "\n" for line in sorted(lines, key=lambda l: l.split("\t")[1]))).strip()
+        return _run(repo, "mktree", "-z",
+                    data="".join(line + "\0" for line in sorted(lines, key=lambda l: l.split("\t", 1)[1]))).strip()
 
-    top = [line for line in _run(repo, "ls-tree", base_tree).splitlines() if line]
+    top = [line for line in _run(repo, "ls-tree", "-z", base_tree).split("\0") if line]
     if any(line.split("\t", 1)[1] == PINS for line in top):
         raise ValueError(f"the record already has a top-level {PINS!r} entry; a shadow cannot pin beside it")
     top.append(f"040000 tree {build(pins)}\t{PINS}")
-    return _run(repo, "mktree", data="".join(line + "\n" for line in sorted(top, key=lambda l: l.split("\t")[1]))).strip()
+    return _run(repo, "mktree", "-z",
+                data="".join(line + "\0" for line in sorted(top, key=lambda l: l.split("\t", 1)[1]))).strip()
 
 
 def cut(repo: Path, stook: str, members: list[str], *, org: str, remote: str = "origin",

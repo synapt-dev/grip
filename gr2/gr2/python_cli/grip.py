@@ -5,18 +5,23 @@ workspace state as content-addressable objects in a dedicated .grip/ repo.
 """
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 import re
 import ipaddress
+import unicodedata
 import socket
 from urllib.parse import parse_qsl, urlsplit
 
 from . import gitops, next_steps
+from .clone_exec import IncompleteRemoval, rmtree_or_refuse
 from .gitops import git
 from .layout import GRIP_DIR, LANE_CONTROL_PREFIX, LANE_VENV, grip_dir as _layout_grip_dir
-from .workspace_guidance import init_unless_inside_workspace
+from .workspace_guidance import full_mode_not_yet_sentence, init_unless_inside_workspace, is_full_mode_root
 
 
 # ---------------------------------------------------------------------------
@@ -26,6 +31,11 @@ from .workspace_guidance import init_unless_inside_workspace
 
 class GripInitError(Exception):
     """Raised when .grip/ repo is missing or not properly initialized."""
+
+
+class GripStoreMissing(GripInitError):
+    """No `.grip/` at the root a verb was given: the verb ran in the wrong place (a member checkout,
+    or a directory outside any workspace), not on a store it could not read."""
 
 
 class AlphaRootRefused(GripInitError):
@@ -38,11 +48,28 @@ class StoreSetupRefused(GripInitError):
     (no sibling git repositories, a pin not on its upstream, ...). The reason is `store init`'s own."""
 
 
+class LegacyBindsLeftBehind(GripInitError):
+    """A bind at a full-mode root whose `.grip/.git` still holds the binds an older gr2 kept there. The root's
+    own `.git` is its store; binding beside the old one would leave two records, so the caller moves one."""
+
+
+class Gr1RootRefused(GripInitError):
+    """A bind (or create-project) on a root that is still a gr1 workspace (it holds a gr1 manifest).
+    Setting up the native store there would migrate a desk root, which is a decision made per root,
+    never a side effect of a review; nothing is written and the caller is told the step."""
+
+
 class ReviewStoreAbsent(GripInitError):
     """A native store root with no review store: nothing has been bound here yet.
 
     This is the state of every fresh `store init` root, not a setup mistake, so it is
     reported as "nothing bound" and never as advice to run the verb that was just run."""
+
+
+class FullRootReadRefused(ReviewStoreAbsent):
+    """A read at a full-mode root after `workspace init`: its pins are in the root's `.git`, which the read does
+    not take yet, so the message is the full-mode sentence. Kept a ReviewStoreAbsent so a caller that reads
+    "nothing bound" as an empty state goes on as it did before the spec existed."""
 
 
 class GripCorruptError(Exception):
@@ -108,7 +135,7 @@ def _apply_range_in_lane(lane: Path, range_patch: str, committers: str | None) -
 
     with tempfile.TemporaryDirectory() as td:
         mbox = Path(td) / "range.patch"
-        mbox.write_text(range_patch)
+        mbox.write_bytes(_range_bytes(range_patch))
         if committers is None:
             p = _run("am", "--empty=keep", str(mbox))
             if p.returncode != 0:
@@ -137,8 +164,106 @@ def _apply_range_in_lane(lane: Path, range_patch: str, committers: str | None) -
                 raise _RangeApplyError("am", p.stderr.strip()[:160])
 
 
+def _shallow_base_into(lane: Path, remote: str, base: str) -> bool:
+    """Fetch only `base` (one commit, no blobs) from `remote` into a new repo at `lane`; False when the remote
+    will not serve it that way, so the caller falls back to a clone. `base` must be a full sha: a ref name would
+    land in FETCH_HEAD, not under the name the caller resolves."""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+        return False
+    lane.mkdir(parents=True)
+    for args in (("init", "--quiet"), ("remote", "add", "origin", remote),
+                 ("fetch", "--quiet", "--depth", "1", "--filter=blob:none", "origin", base)):
+        if gitops.run(lane, *args).returncode != 0:
+            return False
+    return True
+
+
+def _range_paths(lane: Path, range_patch: str) -> list[str] | None:
+    """Every path the range touches, both sides of a rename, read by git itself (`apply --numstat -z`), so a
+    quoted, renamed or binary path comes out exact. None when git cannot read the range that way."""
+    p = gitops.run(lane, "apply", "--numstat", "-z", input=_range_bytes(range_patch), binary=True)
+    if p.returncode != 0:
+        return None
+    toks, paths, i = _range_text(p.stdout).split("\0"), [], 0
+    while i < len(toks):
+        rec = toks[i]
+        i += 1
+        if not rec:
+            continue
+        fields = rec.split("\t", 2)
+        if len(fields) != 3:
+            return None
+        if fields[2]:
+            paths.append(fields[2])
+        elif i + 1 < len(toks):  # a rename or copy: the two paths follow as their own records
+            paths += [toks[i], toks[i + 1]]
+            i += 2
+        else:
+            return None
+    # numstat names a rename or copy by its new path only; the source the apply reads is in the header git wrote
+    for line in range_patch.splitlines():
+        m = re.match(r"(?:rename|copy) from (.+)$", line)
+        if m:
+            src = _git_unquote(m.group(1))
+            if src is None:
+                return None
+            paths.append(src)
+    return sorted(set(paths)) or None
+
+
+def _git_unquote(text: str) -> str | None:
+    """A path as git writes it in a patch header: bare, or C-quoted ("...", with \\ \" \t \n and octal byte
+    escapes) when it holds a character git quotes. None when the quoting is not one git writes."""
+    if not text.startswith('"'):
+        return text
+    if len(text) < 2 or not text.endswith('"'):
+        return None
+    body, out, i = text[1:-1], bytearray(), 0
+    simple = {"\\": b"\\", '"': b'"', "t": b"\t", "n": b"\n", "r": b"\r", "a": b"\a", "b": b"\b", "f": b"\f", "v": b"\v"}
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+        elif body[i + 1:i + 2] in simple:
+            out += simple[body[i + 1]]
+            i += 2
+        elif re.fullmatch(r"[0-7]{3}", body[i + 1:i + 4]):
+            out.append(int(body[i + 1:i + 4], 8))
+            i += 4
+        else:
+            return None
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _sparse_pattern(path: str) -> str:
+    """A no-cone sparse pattern (gitignore syntax) matching exactly `path` from the root: each character gitignore
+    reads as glob, escape, negation or comment is escaped, and trailing spaces, which gitignore strips, are kept."""
+    out = re.sub(r"([\\*?\[\]!#])", r"\\\1", path)
+    stripped = out.rstrip(" ")
+    return "/" + stripped + "\\ " * (len(out) - len(stripped))
+
+
+def _sparse_to_range_paths(lane: Path, range_patch: str) -> bool:
+    """Limit the checkout to the paths the range touches; False (with the whole tree left in place) when it
+    cannot, so the caller's checkout is today's full one."""
+    paths = _range_paths(lane, range_patch)
+    if not paths or any("\n" in x or "\r" in x for x in paths):
+        return False
+    patterns = "".join(_sparse_pattern(x) + "\n" for x in paths)
+    if gitops.run(lane, "sparse-checkout", "set", "--no-cone", "--stdin",
+                  input=patterns.encode("utf-8", "surrogateescape"), binary=True).returncode != 0:
+        gitops.run(lane, "sparse-checkout", "disable")
+        return False
+    return True
+
+
 def _carry_objects_from_range(workspace: Path, remote: str, base: str, range_patch: str,
-                              committers: str | None = None, expected_head: str | None = None) -> dict[str, str]:
+                              committers: str | None = None, expected_head: str | None = None,
+                              at_base_of: str | None = None) -> dict[str, str]:
     """Derive the carried objects for a project-review pin from a frozen RANGE.
 
     The producer of a gate review holds the range.patch (the frozen artifact), not a
@@ -159,9 +284,21 @@ def _carry_objects_from_range(workspace: Path, remote: str, base: str, range_pat
         raise GripCorruptError("project review range is empty")
     with tempfile.TemporaryDirectory() as td:
         lane = Path(td) / "recon"
-        clone = gitops.clone("--quiet", remote, str(lane))
-        if clone.returncode != 0:
-            raise GripCorruptError(f"cannot clone {remote} to derive review head-tree: {clone.stderr.strip()[:160]}")
+        # The pin keeps only the range, its metadata and the head-tree, so it needs the base commit and the blobs
+        # the checkout and `git am` touch, never the remote's whole history: a full clone of a large repo was a
+        # 1.1 GB, many-minute download on every pin. So the plain path fetches the base alone. Everything else keeps
+        # today's full clone: --at-base asks whether the base is an ancestor of another ref (history, and a partial
+        # clone would fetch a missing tip lazily around the refusal below), and a remote that will not serve the base
+        # by sha may refuse a partial clone's lazy blob fetches too.
+        shallow = not at_base_of and _shallow_base_into(lane, remote, base)
+        if not shallow:
+            try:
+                rmtree_or_refuse(lane)
+            except IncompleteRemoval as exc:
+                raise GripCorruptError(f"cannot clear the partial review reconstruction before cloning: {exc}") from exc
+            clone = gitops.clone("--quiet", remote, str(lane))
+            if clone.returncode != 0:
+                raise GripCorruptError(f"cannot clone {gitops._shown_arg(remote)} to derive review head-tree: {clone.stderr.strip()[:160]}")
 
         def _lg(*a: str, allow_fail: bool = False) -> subprocess.CompletedProcess[str]:
             p = gitops.run(lane, "-c", "user.name=grip-review", "-c", "user.email=review@grip", *a)
@@ -169,13 +306,34 @@ def _carry_objects_from_range(workspace: Path, remote: str, base: str, range_pat
                 raise GripCorruptError(f"range reconstruction failed ({' '.join(a)}): {p.stderr.strip()[:160]}")
             return p
 
+        # A clone carries branches and tags only; a ref outside them (refs/review/x) needs its tip fetched by sha.
+        if at_base_of and _lg("cat-file", "-e", f"{at_base_of}^{{commit}}", allow_fail=True).returncode != 0:
+            if _lg("fetch", "--quiet", "origin", at_base_of, allow_fail=True).returncode != 0:
+                raise GripReviewRefused("at_base_tip_unfetchable", at_base_of, remote)
         if _lg("rev-parse", "--verify", f"{base}^{{commit}}", allow_fail=True).returncode != 0:
+            if at_base_of:
+                raise GripReviewRefused("at_base_unreachable", base, remote)
             raise GripCorruptError(f"base {base} not reachable on {remote} to derive review head-tree")
+        # --at-base: the frozen base must be history the ref has passed through, not any commit the remote holds.
+        if at_base_of and gitops.is_ancestor(lane, base, at_base_of) is not True:
+            raise GripReviewRefused("at_base_not_ancestor", base, at_base_of)
+        # A shallow base is checked out sparse, to the paths the range touches: a full checkout would fetch every
+        # blob of the base tree, which on a large repo is most of what the full clone cost.
+        sparse = shallow and _sparse_to_range_paths(lane, range_patch)
         _lg("checkout", "--detach", base)
         try:
             _apply_range_in_lane(lane, range_patch, committers)
         except _RangeApplyError as exc:
-            raise GripCorruptError(f"range reconstruction failed ({exc.op}): {exc.detail}") from exc
+            if not sparse:
+                raise GripCorruptError(f"range reconstruction failed ({exc.op}): {exc.detail}") from exc
+            # A path the sparse set missed: redo the apply on the whole base tree, which is today's apply.
+            _lg("am", "--abort", allow_fail=True)
+            _lg("sparse-checkout", "disable")
+            _lg("checkout", "--force", "--detach", base)
+            try:
+                _apply_range_in_lane(lane, range_patch, committers)
+            except _RangeApplyError as exc2:
+                raise GripCorruptError(f"range reconstruction failed ({exc2.op}): {exc2.detail}") from exc2
         head_sha = _lg("rev-parse", "HEAD").stdout.strip()
         head_tree = _lg("rev-parse", "HEAD^{tree}").stdout.strip()
         if committers is not None and expected_head is not None and head_sha != expected_head:
@@ -267,11 +425,7 @@ def project_review_carried_keys(workspace: Path, commit: str) -> set[str]:
     Guards the absent-objects case so a plain project-review commit is not an error."""
     _validate_bind_store(workspace)
     commit = _resolve_bound(workspace, commit)
-    root = {
-        line.strip()
-        for line in _bind_git(workspace, "ls-tree", "--name-only", commit).stdout.splitlines()
-        if line.strip()
-    }
+    root = _bind_root_names(workspace, commit)
     return _tree_keys(workspace, commit, "objects") if "objects" in root else set()
 
 
@@ -314,6 +468,16 @@ def read_project_review_commit(workspace: Path, commit: str) -> list[dict[str, s
     return decoded
 
 
+def project_review_id(workspace: Path, commit: str, *, full_root_reads: bool = False) -> str | None:
+    """The full id when a bound commit is project-review KIND (what `review create-project` writes), else None.
+    Reads the kind only; `read_project_review_commit` decodes the record. ``full_root_reads`` as in
+    `show_review_commit`."""
+    _validate_bind_store(workspace, full_root_reads=full_root_reads)
+    full = _resolve_bound(workspace, commit)
+    schema = _bind_git(workspace, "show", f"{full}:.grip/schema")
+    return full if schema.returncode == 0 and schema.stdout.strip() == _PROJECT_REVIEW_SCHEMA else None
+
+
 # ---------------------------------------------------------------------------
 # kind=workspace: a lane's resolved repository state captured as one gr commit.
 # Same section-5 shape as the review kind, different .grip/kind. Records the
@@ -337,6 +501,8 @@ def create_workspace_commit(workspace: Path, repos: list[dict[str, str]]) -> str
             raise GripCorruptError(f"invalid or duplicate workspace repo key: {key!r}")
         seen.add(key)
         _refuse_remote_credentials(key, repo.get("remote", ""))
+        if repo.get("remote", "").startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in repo.get("remote", "")):
+            raise GripCorruptError(f"invalid workspace repository: {key} remote is not a remote")
         fields: list[str] = []
         for name, value in (("remote", repo.get("remote", "")), ("path", repo.get("path", "")), ("commit", repo.get("commit", "")), ("base", repo.get("base", ""))):
             if not value or (name in {"commit", "base"} and not _SHA40.match(value)):
@@ -362,6 +528,8 @@ def read_workspace_commit(workspace: Path, commit: str) -> list[dict[str, str]]:
     for key, fields in sorted(rows.items()):
         if set(fields) != {"remote", "path", "commit", "base"} or not _SHA40.match(fields["commit"]) or not _SHA40.match(fields["base"]):
             raise GripCorruptError(f"invalid workspace repository tree: {key}")
+        if fields["remote"].startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in fields["remote"]):
+            raise GripCorruptError(f"invalid workspace repository tree: {key} remote is not a remote")
         decoded.append({"key": key, "remote": fields["remote"], "path": fields["path"], "commit": fields["commit"], "base": fields["base"]})
     return decoded
 
@@ -500,20 +668,24 @@ def _norm_text(value: str) -> str:
 
 def _remote_head(workspace: Path, remote: str, ref: str) -> str:
     """The live head of one ref on a remote, or '' if absent. A ref name like
-    refs/heads/<branch>; ls-remote is read-only and needs no local ref."""
-    matches = _remote_ref_matches(workspace, remote, ref)
-    return matches[0][0] if matches else ""
+    refs/heads/<branch>; ls-remote is read-only and needs no local ref. Only the row named exactly
+    ``ref`` counts: a lookalike such as refs/heads/a/<ref> may sort first, and two exact rows refuse."""
+    exact = [tip for tip, name in _remote_ref_matches(workspace, remote, ref) if name == ref]
+    if len(exact) > 1:
+        raise GripReviewRefused("remote_unreadable", ref, f"ls-remote listed {len(exact)} rows named {ref}")
+    return exact[0] if exact else ""
 
 
 def _remote_ref_matches(workspace: Path, remote: str, ref: str) -> list[tuple[str, str]]:
     """(tip, full name) of every ref ls-remote matches for ``ref``, in its order. ls-remote matches
     whole path components from the end, so `trunk` names refs/heads/trunk, refs/heads/a/trunk and
     refs/tags/trunk alike."""
-    proc = _bind_git(workspace, "ls-remote", "--", remote, ref)
+    args = ("ls-remote", "--", remote, ref)
+    proc = _bind_git(workspace, *args)
     if proc.returncode != 0:
-        raise GripReviewRefused("remote_unreadable", ref, proc.stderr.strip()[:120])
+        raise GripReviewRefused("remote_unreadable", ref, gitops.shown_git_text(args, proc.stderr.strip(), workspace)[:120])
     out = []
-    for row in proc.stdout.strip().splitlines():
+    for row in (r for r in proc.stdout.split("\n") if "\t" in r):
         sha, _, name = row.partition("\t")
         out.append((sha, name))
     return out
@@ -537,20 +709,24 @@ def _head_present_on_remote(workspace: Path, remote: str, head: str) -> bool:
     """True if the head SHA is already an object any ref on the remote points at.
     A pre-push branch's head is present at no ref; a re-freeze of an already
     pushed head is refused unless a prior ratify receipt is named."""
-    proc = _bind_git(workspace, "ls-remote", "--", remote)
+    args = ("ls-remote", "--", remote)
+    proc = _bind_git(workspace, *args)
     if proc.returncode != 0:
-        raise GripReviewRefused("remote_unreadable", remote, proc.stderr.strip()[:120])
-    return any(row.split("\t", 1)[0] == head for row in proc.stdout.splitlines())
+        raise GripReviewRefused("remote_unreadable", gitops._shown_arg(remote),
+                                gitops.shown_git_text(args, proc.stderr.strip(), workspace)[:120])
+    return any(row.split("\t", 1)[0] == head for row in proc.stdout.split("\n"))
 
 
 def _remote_ref_tips(workspace: Path, remote: str) -> dict[str, str]:
     """Every ref on the remote and its tip, read by ls-remote at the moment of the call. Pin judges
     a pushed head by these, never by a refs/remotes tracking copy in some clone, which may be stale."""
-    proc = _bind_git(workspace, "ls-remote", "--", remote)
+    args = ("ls-remote", "--", remote)
+    proc = _bind_git(workspace, *args)
     if proc.returncode != 0:
-        raise GripReviewRefused("remote_unreadable", remote, proc.stderr.strip()[:120])
+        raise GripReviewRefused("remote_unreadable", gitops._shown_arg(remote),
+                                gitops.shown_git_text(args, proc.stderr.strip(), workspace)[:120])
     tips: dict[str, str] = {}
-    for row in proc.stdout.splitlines():
+    for row in proc.stdout.split("\n"):
         sha, _, name = row.partition("\t")
         if name:
             tips[name] = sha
@@ -594,9 +770,9 @@ def _judge_remote_branch(workspace: Path, remote: str, source: str, head: str, r
         _source_capture(source, "fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--", remote, upstream)
         if gitops.run(Path(source), "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:
             raise GripReviewRefused("remote_unreadable", f"{upstream} {tip}", "the remote branch moved during the pin")
-    if gitops.run(Path(source), "merge-base", "--is-ancestor", tip, head).returncode == 0:
+    if gitops.is_ancestor(Path(source), tip, head) is True:
         return
-    if gitops.run(Path(source), "merge-base", "--is-ancestor", head, tip).returncode == 0:
+    if gitops.is_ancestor(Path(source), head, tip) is True:
         raise GripReviewRefused("head_behind_remote_branch", head, f"{upstream} {tip}")
     raise GripReviewRefused("remote_branch_diverged", head, f"{upstream} {tip}")
 
@@ -609,12 +785,12 @@ def _source_capture(source: str, *args: str) -> str:
     live base, so bind derives the range, the fuller metadata, and the head tree
     from the source that actually holds the head. Read-only; a failure refuses
     the bind rather than writing a partial object."""
-    proc = gitops.run(Path(source), *args)
+    proc = gitops.run(Path(source), *args, binary=True)
     if proc.returncode != 0:
         raise GripReviewRefused(
-            "source_unreadable", f"{source} git {' '.join(args)}", proc.stderr.strip()[:160]
+            "source_unreadable", f"{source} git {' '.join(args)}", _range_text(proc.stderr).strip()[:160]
         )
-    return proc.stdout
+    return _range_text(proc.stdout)
 
 
 def _flattened_range(source: str, base: str, head: str, merge_count: int) -> str:
@@ -648,7 +824,7 @@ def _carry_objects(workspace: Path, source: str, base: str, head: str) -> dict[s
     if merges:
         # A flattened range rebuilds the head's tree, so it must contain the base: otherwise the rebuild lacks what the
         # base gained since the author's last merge, and a passing set check would attest a combination never tested.
-        if gitops.run(Path(source), "merge-base", "--is-ancestor", base, head).returncode != 0:
+        if gitops.is_ancestor(Path(source), base, head) is not True:
             exc = GripReviewRefused("base_not_ancestor_of_head", base, head)
             exc.add_note("next: merge the target again (git merge origin/<branch>), resolve, and bind the new head")
             raise exc
@@ -680,7 +856,7 @@ def _run_policy_hook(policy_hook: list[str] | None, scan_items: list[tuple[str, 
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         for name, content in scan_items:
-            (Path(td) / name).write_text(content)
+            (Path(td) / name).write_bytes(_range_bytes(content))
         proc = subprocess.run(
             [*policy_hook, td], capture_output=True, text=True, check=False
         )
@@ -690,6 +866,16 @@ def _run_policy_hook(policy_hook: list[str] | None, scan_items: list[tuple[str, 
                 (proc.stdout + proc.stderr).strip()[:200],
             )
         return f"clean: {' '.join(policy_hook)} exit 0"
+
+
+def _range_text(data: bytes) -> str:
+    """A range read as bytes, carried as str without losing a byte: a hunk that is not UTF-8 (a binary file,
+    Latin-1 text) rides as surrogates, and _range_bytes gives back exactly the bytes git wrote."""
+    return data.decode("utf-8", "surrogateescape")
+
+
+def _range_bytes(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
 
 
 def _range_terminal_head(range_patch: str) -> str | None:
@@ -705,6 +891,23 @@ def _range_terminal_head(range_patch: str) -> str | None:
             if _SHA40.match(cand):
                 found = cand
     return found
+
+
+def _merge_head_next_step(remote: str, head: str, from_head: str) -> str:
+    """The next step under range_head_mismatch. A head that is a merge has no patch form: format-patch writes the
+    merged commits and never the merge, so its range ends at another commit, and --from-range cannot carry it.
+    --source can (a range holding a merge is carried as one tree diff, base..head), and any git directory that holds
+    the head and the base will do: a reader names this host's review mirror of the remote, which holds a pushed
+    head once fetched, and an author the clone the head was made in."""
+    import shlex
+    from . import review_ephemeral
+    mirror = str(review_ephemeral.review_cache_root() / f"{review_ephemeral.mirror_basename(remote)}.git")
+    return (f"next: if {head[:12]} is a merge, it has no patch form: format-patch writes the merged commits, never "
+            f"the merge, so this range ends at {from_head[:12]}. Pin it with --source and a repository that holds "
+            f"the head and the base, which carries base..head as one tree diff. A reader can name this host's review "
+            f"mirror of the remote, {shlex.quote(mirror)}, after fetching the pushed head into it: git -C {shlex.quote(mirror)} fetch origin "
+            f"(gr2 makes that mirror the first time it opens a review of this remote). An author can name the clone "
+            f"the head was made in.")
 
 
 def create_review_bind_commit(
@@ -724,7 +927,8 @@ def _bind_review_rows(
     workspace: Path, rows: list[dict[str, str]], *, ratified: str | None = None,
     policy_hook: list[str] | None = None,
 ) -> str:
-    created = _validate_bind_store(workspace, create=True)
+    range_only = bool(rows) and all(row.get("range_patch") and not row.get("source") for row in rows)
+    created = _validate_bind_store(workspace, create=True, range_only=range_only)
     return _guarded_bind(workspace, created, lambda: _bind_review_rows_body(
         workspace, rows, ratified=ratified, policy_hook=policy_hook))
 
@@ -755,6 +959,7 @@ def _bind_review_rows_body(
     seen: set[str] = set()
     pushed_before: dict[str, str] = {}
     ratified_by: dict[str, str] = {}
+    at_base: dict[str, str] = {}
     # A named receipt is resolved before any row is read, so an id that names nothing refuses on its own.
     receipt = _ratified_receipt(workspace, ratified) if ratified else None
     for row in sorted(rows, key=lambda item: item.get("key", "")):
@@ -762,23 +967,47 @@ def _bind_review_rows_body(
         # The same rule the readers apply, so the writer never makes a record its readers refuse.
         if not plain_member_key(key):
             raise GripCorruptError(f"invalid review key: {key!r}")
-        if key in seen:
+        if member_key_fold(key) in seen:
             raise GripCorruptError(f"duplicate review key: {key!r}")
-        seen.add(key)
+        seen.add(member_key_fold(key))
         remote, path, head, base, ref = (
             row.get("remote", ""), row.get("path", ""), row.get("head", ""),
             row.get("base", ""), row.get("ref", ""),
         )
+        if not ref and remote:
+            # No --ref given: the remote's own HEAD branch, never an assumed name the remote may not hold.
+            # The pin's own ls-remote bound: a slow remote must not read as one that names no branch.
+            branch = gitops.remote_head_branch(_bind_dir(workspace), remote, timeout=gitops.DEFAULT_TIMEOUT)
+            if branch is None:
+                # None is also "cannot read the remote": ask once more, so that case refuses remote_unreadable with
+                # git's own words instead of advising a --ref that would meet the same unreadable remote.
+                _remote_ref_matches(workspace, remote, "HEAD")
+                raise GripReviewRefused("target_ref_missing", f"{key}: a HEAD branch on {gitops._shown_arg(remote)}",
+                                        "none named; pass --ref <branch>")
+            ref = "refs/heads/" + branch
         for name, value, sha in (("remote", remote, False), ("path", path, False),
                                  ("commit", head, True), ("base", base, True), ("ref", ref, False)):
-            if not value or (sha and not _SHA40.match(value)):
+            if not value:
                 raise GripReviewRefused("invalid_field", f"{key}/{name}", value)
+            if sha and not _SHA40.match(value):
+                # Say what the field needs: an abbreviated sha reads as "expected 'grip/base'" otherwise.
+                raise GripReviewRefused("invalid_field", f"{key}/{name} as a full 40-hex commit sha", value)
 
         _refuse_remote_credentials(key, remote)
         _refuse_option_shaped_remote(key, remote)
         # Refusal 1: base must be the live remote head of the target ref.
         observed, target = _pin_target(workspace, remote, ref, f"{key}/ref")
-        if base != observed:
+        if not observed:  # no such ref on the remote: that is a missing branch, not a stale base
+            raise GripReviewRefused("target_ref_missing", f"{key}: {ref} on {gitops._shown_arg(remote)}",
+                                    "absent; pass --ref <branch>")
+        # --at-base (a frozen range only): pin at the base the range was cut on, read-only, when the ref has moved
+        # past it; the base is recorded as at-base in the bind's message, so nothing is rebased to make it pass.
+        if row.get("at_base"):
+            if not row.get("range_patch"):
+                raise GripReviewRefused("at_base_needs_range", key, "--at-base pins a frozen range only")
+            if base != observed:  # at the live tip the pin is an ordinary one; no trailer
+                at_base[key] = base
+        elif base != observed:
             raise GripReviewRefused("base_not_live_head", base, observed)
         # Refusal 2: head must not already be on the remote (unless ratified), except as the tip of a
         # branch other than --ref: then the bytes on the remote ARE the head, and the bind records
@@ -799,6 +1028,11 @@ def _bind_review_rows_body(
             _judge_remote_branch(workspace, remote, row["source"], head, target, tips)
         if pushed_at:  # a fact about the order, recorded under --ratified too
             upstream = _head_branch(row["source"], target) if row.get("source") else None
+            if upstream not in pushed_at and len(pushed_at) > 1:
+                # Several branches hold the head and no source upstream names one: record none rather than guess.
+                tracked = f" (--source tracks {upstream})" if upstream else ""
+                raise GripReviewRefused("pushed_branch_ambiguous", f"--source <the clone whose branch it is>{tracked}",
+                                        ", ".join(pushed_at))
             pushed_before[key] = upstream if upstream in pushed_at else pushed_at[0]
 
         title = _norm_text(row.get("title", ""))
@@ -810,6 +1044,10 @@ def _bind_review_rows_body(
         # tag, an unusual branch name) is left out, and that review defaults the way an older one does.
         if _PINNED_TARGET.fullmatch(target):
             member["target"] = target
+        # Only a declared member records it; an undeclared one gets no field, so publish reads it public.
+        visibility = _member_visibility(row)
+        if visibility:
+            member["visibility"] = visibility
 
         # (a): carry the frozen set inside the object. A row with a source repo
         # carries range.patch + fuller metadata + head-tree so a pre-push head
@@ -839,9 +1077,16 @@ def _bind_review_rows_body(
             if from_head is None:
                 raise GripReviewRefused("range_no_from_header", key, "range.patch carries no From <sha> header")
             if from_head != head:
-                raise GripReviewRefused("range_head_mismatch", head, from_head)
-            obj = _carry_objects_from_range(workspace, remote, base, range_patch)
+                exc = GripReviewRefused("range_head_mismatch", head, from_head)
+                exc.add_note(_merge_head_next_step(remote, head, from_head))
+                raise exc
+            obj = _carry_objects_from_range(workspace, remote, base, range_patch,
+                                            at_base_of=observed if row.get("at_base") else None)
         if obj is not None:
+            size = len(_range_bytes(obj["range.patch"]))
+            if size > fd.MAX_BLOB_BYTES:
+                # Refused here, before anything is written, so the store never holds a record its own reader refuses.
+                raise GripReviewRefused("range_patch_over_limit", f"<= {fd.MAX_BLOB_BYTES} bytes", f"{size} bytes")
             member.update(range_patch=obj["range.patch"], metadata=obj["metadata"], head_tree=obj["head-tree"])
             scan_items.append((f"{key}.range.patch", obj["range.patch"]))
         evidence = row.get("evidence")
@@ -858,11 +1103,13 @@ def _bind_review_rows_body(
     repo = _bind_dir(workspace)
     root_tree = fd.write_tree(repo, fd.encode(record))
     # Verify the tree as written before it is committed: invalid bytes never reach a commit or a ref.
-    fd.verify_tree(repo, root_tree)
+    with fd.BatchReader(repo) as reader:
+        fd.verify_tree(repo, root_tree, reader=reader)
     # The order is recorded in the bind's own message, so it is part of the gr id; the review
     # schema (a pinned copy) is unchanged. One trailer per member pinned after its push.
     trailers = [f"{_PUSHED_BEFORE_PIN} {key} {branch}" for key, branch in sorted(pushed_before.items())]
     trailers += [f"{_RATIFIED_BY} {key} {rid}" for key, rid in sorted(ratified_by.items())]
+    trailers += [f"{_AT_BASE} {key} {sha}" for key, sha in sorted(at_base.items())]
     message = "grip review bind" + ("\n\n" + "\n".join(trailers) if trailers else "")
     commit = _bind_commit_tree(workspace, root_tree, message=message)
     return _publish_bind(workspace, commit, "grip review bind", ref=_review_ref_v1(commit))
@@ -870,6 +1117,7 @@ def _bind_review_rows_body(
 
 _PUSHED_BEFORE_PIN = "Pushed-before-pin:"
 _RATIFIED_BY = "Ratified-by:"
+_AT_BASE = "At-base:"
 
 
 def _bind_trailers(workspace: Path, commit: str, name: str) -> dict[str, str]:
@@ -912,31 +1160,46 @@ def _receipt_covers(workspace: Path, receipt: tuple[str, dict[str, object]], key
 
 
 def _review_bind_author(workspace: Path) -> str:
-    """The binder's configured Git name, shared with the unsigned approval identity.
-    Never infer it from member commit authors or from the commit-tree fallback."""
-    proc = _bind_git(workspace, "config", "--get", "user.name")
-    name = proc.stdout.strip()
-    if proc.returncode != 0 or not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+    """The binder's Git author name: GIT_AUTHOR_NAME when set, else
+    the configured user.name, the order git itself uses. Never infer it from member commit authors, from the
+    commit-tree fallback, or from git's own guess (the login and host name)."""
+    name = review_author_name(workspace)
+    if not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise GripReviewRefused(
-            "bind_author_unavailable", "a Git user.name in the workspace root",
-            f"none set in {workspace}; run git config user.name 'Your Name' there (GIT_AUTHOR_NAME is not read), "
-            "then retry")
+            "bind_author_unavailable", "a Git user.name in the workspace root, or GIT_AUTHOR_NAME",
+            f"none set in {workspace}; run export GIT_AUTHOR_NAME='Your Name' (this shell only), "
+            "or git config --global user.name 'Your Name', then retry")
     return name
+
+
+def review_author_name(workspace: Path) -> str:
+    """The one review identity, read the same way by the pin author, approve and since_my_stamp: GIT_AUTHOR_NAME
+    when set, else the workspace root's user.name; empty when neither is set (never git's guessed name)."""
+    name = env_author_name()
+    if name:
+        return name
+    proc = _bind_git(workspace, "config", "--get", "user.name")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def env_author_name() -> str:
+    """GIT_AUTHOR_NAME, which git reads before any config; empty when unset."""
+    return os.environ.get("GIT_AUTHOR_NAME", "").strip()
 
 
 def verify_review_commit(workspace: Path, commit: str) -> dict[str, object]:
     """Re-derive the review gr commit from its own objects and report what was measured (see
     `_verify_review_commit_in_store`). On a native root the id must be a bound review."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     return _verify_review_commit_in_store(workspace, _resolve_bound(workspace, commit))
 
 
 def list_review_binds(workspace: Path) -> list[tuple[str, str]]:
     """Every review bind in the workspace root's `.git` as (commit, committed-at), oldest first. Read-only."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     out = _bind_git(workspace, "for-each-ref", "--format=%(refname)\t%(committerdate:iso-strict)", _REVIEW_REF_PREFIX)
     rows: dict[str, str] = {}
-    for line in out.stdout.splitlines():
+    for line in gitops.for_each_ref_rows(out.stdout):
         ref, _, when = line.partition("\t")
         if ref.startswith(_REVIEW_REF_PREFIX):
             parsed = _review_ref_id(ref)
@@ -952,24 +1215,31 @@ def list_review_binds(workspace: Path) -> list[tuple[str, str]]:
     return sorted(rows.items(), key=lambda r: (r[1], r[0]))
 
 
-def show_review_commit(workspace: Path, commit: str, *, migrate: bool = True) -> dict[str, object]:
+def show_review_commit(workspace: Path, commit: str, *, migrate: bool = True,
+                       facts: BindFacts | None = None, visibility: bool = False,
+                       full_root_reads: bool = False) -> dict[str, object]:
     """What a bound review contains, read-only: per member the repository, the commit range (base and head), the
     title and body it was bound with, and the files its range changes. The id is the bind's own, as ``gr:<sha>``
     or a bare sha; a commit that is not a bind is refused the way `verify` refuses it. ``migrate=False`` is
-    receive's read (see `_validate_bind_store`)."""
-    _validate_bind_store(workspace, migrate=migrate)
-    commit = _resolve_bound(workspace, commit)
-    if _is_field_tree_bind(workspace, commit):
-        view = _field_tree_view(workspace, commit)
+    receive's read (see `_validate_bind_store`). ``facts`` (see `bind_facts`) skips re-reading what a caller
+    already resolved. ``full_root_reads=True`` is `review show`'s read at a full root (spec 13.5 item 8); the other
+    callers (stamps, approvals, receive, the merge gate) keep the full-mode refusal until their own builds."""
+    _validate_bind_store(workspace, migrate=migrate, full_root_reads=full_root_reads)
+    commit = facts.commit if facts is not None else _resolve_bound(workspace, commit)
+    if _is_field_tree_bind(workspace, commit, facts):
+        view = _field_tree_view(workspace, commit, facts)
         pushed = _pushed_before_pin(workspace, commit)
         ratified_by = _bind_trailers(workspace, commit, _RATIFIED_BY)
+        at_base = _bind_trailers(workspace, commit, _AT_BASE)
         return {"id": f"gr:{commit}", **({"author": view["author"]} if "author" in view else {}), "members": [{
             "key": key, "remote": m["repo"]["remote"], "path": m["repo"]["path"],
             "base": m["repo"]["base"], "head": m["repo"]["commit"], "title": m["title"], "body": m["body"],
             "files": _range_files(None if m["objects"] is None else m["objects"]["range.patch"]),
             **({"pushed_before_pin": pushed[key]} if key in pushed else {}),
             **({"ratified_by": ratified_by[key]} if key in ratified_by else {}),
+            **({"at_base": at_base[key]} if key in at_base else {}),
             **({"target": m["target"]} if "target" in m else {}),
+            **({"visibility": m["repo"]["visibility"]} if visibility and m["repo"].get("visibility") else {}),
         } for key, m in sorted(view["members"].items())]}
     if _bind_git(workspace, "show", f"{commit}:.grip/schema").stdout.strip() != _REVIEW_BIND_SCHEMA:
         raise GripCorruptError("not a gr2 pinned review commit")
@@ -1006,11 +1276,7 @@ def _verify_review_commit_in_store(workspace: Path, commit: str) -> dict[str, ob
 
     stored_tree = _bind_git(workspace, "rev-parse", f"{commit}^{{tree}}").stdout.strip()
     rows = _read_repo_state(workspace, commit, bind=True)
-    root_paths = {
-        line.strip()
-        for line in _bind_git(workspace, "ls-tree", "--name-only", commit).stdout.splitlines()
-        if line.strip()
-    }
+    root_paths = _bind_root_names(workspace, commit)
     has_objects = "objects" in root_paths
     has_evidence = "evidence" in root_paths
     objects_keys = _tree_keys(workspace, commit, "objects") if has_objects else set()
@@ -1103,32 +1369,82 @@ def _verify_review_commit_in_store(workspace: Path, commit: str) -> dict[str, ob
 
 
 def _tree_keys(workspace: Path, commit: str, path: str) -> set[str]:
-    """The immediate child names of a subtree in a gr commit (empty if absent)."""
-    proc = _bind_git(workspace, "ls-tree", "--name-only", f"{commit}:{path}")
+    """The immediate child names of a subtree in a gr commit (empty if absent), read by NUL from ls-tree -z as
+    _bind_root_names is: splitlines would cut a key at U+2028 or U+0085, and strip would make "k " read as "k"."""
+    proc = _bind_git(workspace, "ls-tree", "-z", "--name-only", f"{commit}:{path}")
     if proc.returncode != 0:
         return set()
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    return {n for n in proc.stdout.split("\0") if n}
 
 
 # A review bind is stored in one of two layouts. The legacy layout names its subtrees (.grip/, repos/,
 # observed/, texts/, objects/, evidence/); a field tree record (review_field_tree) is one entry per protobuf
 # field. Readers ask the helpers below and never spell a layout's paths themselves.
 
+# Code points HFS+ drops when it compares names (git's next_hfs_char in utf8.c), so ".\u200cgit" is ".git".
+_HFS_IGNORED = frozenset("\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                         "\u206a\u206b\u206c\u206d\u206e\u206f\ufeff")
+
+
+def _filesystem_alias(key: str) -> str:
+    """The name a case-insensitive Windows or macOS filesystem resolves a key to, after git's own rules
+    (verify_dotfile, is_ntfs_dotgit, is_hfs_dotgit): ASCII case is folded, HFS+ ignorable code points are
+    dropped, and NTFS drops an alternate data stream (`:...`) and trailing dots and spaces."""
+    key = "".join(c for c in key if c not in _HFS_IGNORED).split(":", 1)[0].rstrip(". ")
+    return "".join(c.lower() if c.isascii() else c for c in key)
+
+
 def plain_member_key(key: str) -> bool:
     """A member key names a directory in a lane (`<lane>/<key>`), so it must be one plain name: not
     empty, not ".", ".." or ".git", not the lane's shared environment (`.venv`), not one of the lane's
     own control files (`.grip-review*`, every run log included), and no separator, NUL or newline.
-    Other dot names are real repository keys (an org's `.github`).
-    Readers apply this rule to every bind before any path is built."""
-    return (bool(key) and key not in (".", "..", ".git", LANE_VENV) and not key.startswith(LANE_CONTROL_PREFIX)
-            and not any(c in key for c in "/\\\0\n"))
+    A name some filesystem resolves to ".git", ".venv" or a control file (".GIT", ".git.", "git~1", ".venv ",
+    "VENV~1", ".GRIP-REVIEW-run.log") is refused as that name. Other dot names are real repository keys (an
+    org's `.github`).
+    Nor, since two such names are one directory there, any key with a trailing dot or space, a ":", a "~"
+    before a digit (an NTFS short name) or a code point HFS+ ignores, nor a name git fsck refuses as a tree
+    entry (gitops.fsck_bad_name). Readers apply this rule to every bind before any path is built."""
+    alias = _filesystem_alias(key)
+    return (bool(key) and key not in (".", "..") and alias not in ("", ".git", "git~1", LANE_VENV, "venv~1")
+            and not alias.startswith(LANE_CONTROL_PREFIX) and not any(c in key for c in "/\\\0\n:")
+            and gitops.fsck_bad_name(key) is None and not key.endswith((".", " "))
+            and not re.search(r"~[0-9]", key) and not any(ord(c) in gitops.HFS_IGNORED for c in key))
 
 
-def _is_field_tree_bind(workspace: Path, commit: str) -> bool:
+def member_key_fold(key: str) -> str:
+    """The one name a case- and normalization-insensitive filesystem (APFS, HFS+, NTFS) reads a member key
+    as: case folded and Unicode decomposed, so "Demo-core" and an NFD spelling of an NFC key fold to one name.
+    Two keys of one lane with the same fold are one directory."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", key).casefold())
+
+
+class BindFacts(NamedTuple):
+    """A bound review's full id, tree and layout, resolved once by `bind_facts` for a caller that reads the same
+    bind many times (a check over a set reads it per member)."""
+    commit: str
+    tree: str
+    field_tree: bool
+
+
+def bind_facts(workspace: Path, commit: str) -> BindFacts:
+    full = _resolve_bound(workspace, commit)
+    tree = _bind_git(workspace, "rev-parse", f"{full}^{{tree}}").stdout.strip()
+    return BindFacts(full, tree, _is_field_tree_bind(workspace, full))
+
+
+def _is_field_tree_bind(workspace: Path, commit: str, facts: BindFacts | None = None) -> bool:
     """A bound commit whose tree has no `.grip` entry is read as a field tree, so a malformed record is
     refused for what is wrong with it rather than as "not a bind"."""
-    names = [n for n in _bind_git(workspace, "ls-tree", "--name-only", commit).stdout.splitlines() if n]
+    if facts is not None and facts.commit == commit:
+        return facts.field_tree
+    names = _bind_root_names(workspace, commit)
     return bool(names) and GRIP_DIR not in names
+
+
+def _bind_root_names(workspace: Path, commit: str) -> set[str]:
+    """The top-level entry names of a bound commit, read by NUL from ls-tree -z: splitlines would cut a name at
+    U+2028 under quotePath false, and strip would make "objects " read as "objects"."""
+    return {n for n in _bind_git(workspace, "ls-tree", "-z", "--name-only", commit).stdout.split("\0") if n}
 
 
 def _text(value: object) -> str:
@@ -1140,13 +1456,16 @@ def _text(value: object) -> str:
 _FIELD_TREE_VIEWS: dict[tuple[str, str], dict[str, object]] = {}
 
 
-def _field_tree_view(workspace: Path, commit: str) -> dict[str, object]:
+def _field_tree_view(workspace: Path, commit: str, facts: BindFacts | None = None) -> dict[str, object]:
     """A field tree bind, verified AS WRITTEN and decoded by field number, in the shape the readers use:
     per member its repository row, observed remote head, texts, carried objects (None when the bind
     carried no range) and evidence (None when absent). Nothing is rebuilt and compared. A tree is
     content-addressed, so its checked view is kept per store and tree."""
     repo = _bind_dir(workspace)
-    tree = _bind_git(workspace, "rev-parse", f"{commit}^{{tree}}").stdout.strip()
+    if facts is not None and facts.commit == commit:
+        tree = facts.tree
+    else:
+        tree = _bind_git(workspace, "rev-parse", f"{commit}^{{tree}}").stdout.strip()
     cached = _FIELD_TREE_VIEWS.get((str(repo), tree))
     if cached is not None:
         return cached
@@ -1165,17 +1484,22 @@ def _check_field_tree(repo: Path, tree: str) -> dict[str, object]:
 def _decode_field_tree(repo: Path, tree: str) -> dict[str, object]:
     from . import review_field_tree as fd
     try:
-        fd.verify_tree(repo, tree)
-        record = fd.read_record(repo, tree)
+        # one reader for both passes: one ls-tree and one cat-file --batch for the whole tree
+        with fd.BatchReader(repo) as reader:
+            fd.verify_tree(repo, tree, reader=reader)
+            record = fd.read_record(repo, tree, reader=reader)
     except fd.ReviewRecordError as exc:
         raise GripCorruptError(f"invalid field tree review record: {exc}") from exc
     if record.get("schema") != _REVIEW_BIND_SCHEMA or record.get("kind") != "review":
         raise GripCorruptError("not a gr2 pinned review commit")
     members: dict[str, dict[str, object]] = {}
+    folded: set[str] = set()
     for m in record.get("members", []):
         key = m.get("key", "")
-        if not plain_member_key(key) or key in members:
+        # Two spellings one filesystem reads as one directory (Demo-core, NFD) are a repeat too.
+        if not plain_member_key(key) or member_key_fold(key) in folded:
             raise GripCorruptError(f"invalid review repository tree: member key {key!r}")
+        folded.add(member_key_fold(key))
         # proto3 cannot tell an absent string from an empty one, so every repository field the legacy
         # verifier demands must be non-empty here.
         missing = [f for f in ("remote", "path", "commit", "base") if not m.get(f)]
@@ -1191,7 +1515,7 @@ def _decode_field_tree(repo: Path, tree: str) -> dict[str, object]:
                 raise GripCorruptError(f"invalid review repository tree: {key} {name} is not NORM text")
         objects = None
         if any(k in m for k in ("range_patch", "metadata", "head_tree")):
-            objects = {"range.patch": _text(m["range_patch"]) if "range_patch" in m else None,
+            objects = {"range.patch": _range_text(m["range_patch"]) if "range_patch" in m else None,
                        "metadata": _text(m.get("metadata", b"")),
                        "head-tree": m.get("head_tree", "")}
             if "committers" in m:
@@ -1204,9 +1528,13 @@ def _decode_field_tree(repo: Path, tree: str) -> dict[str, object]:
         target = m.get("target", "")
         if target and not _PINNED_TARGET.fullmatch(target):
             raise GripCorruptError(f"invalid review repository tree: {key} target is not a ref name")
+        # "" is undeclared: a record bound before the field (proto3 reads an absent string as "").
+        visibility = m.get("visibility") or ""
+        if visibility not in ("", "public", "private"):
+            raise GripCorruptError(f"invalid review repository tree: {key} visibility is not public or private")
         members[key] = {
             "repo": {"remote": m.get("remote", ""), "path": m.get("path", ""),
-                     "commit": m.get("commit", ""), "base": m.get("base", "")},
+                     "commit": m.get("commit", ""), "base": m.get("base", ""), "visibility": visibility},
             "remote_head": m.get("remote_head", ""), "title": m.get("title", ""), "body": m.get("body", ""),
             "objects": objects, "evidence": evidence, **({"target": target} if target else {}),
         }
@@ -1216,31 +1544,33 @@ def _decode_field_tree(repo: Path, tree: str) -> dict[str, object]:
             **({"author": record["author"]} if "author" in record else {})}
 
 
-def _carried(workspace: Path, commit: str, key: str, group: str, name: str) -> str | None:
+def _carried(workspace: Path, commit: str, key: str, group: str, name: str,
+             facts: BindFacts | None = None) -> str | None:
     """One carried value of a member (group "objects" or "evidence"), in either layout; None if absent."""
-    if _is_field_tree_bind(workspace, commit):
-        member = _field_tree_view(workspace, commit)["members"].get(key)
+    if _is_field_tree_bind(workspace, commit, facts):
+        member = _field_tree_view(workspace, commit, facts)["members"].get(key)
         values = None if member is None else member[group]
         return None if values is None else values.get(name)
     proc = _bind_git(workspace, "show", f"{commit}:{group}/{key}/{name}")
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _carries_objects(workspace: Path, commit: str, key: str) -> bool:
-    if _is_field_tree_bind(workspace, commit):
-        member = _field_tree_view(workspace, commit)["members"].get(key)
+def _carries_objects(workspace: Path, commit: str, key: str, facts: BindFacts | None = None) -> bool:
+    if _is_field_tree_bind(workspace, commit, facts):
+        member = _field_tree_view(workspace, commit, facts)["members"].get(key)
         objects = None if member is None else member["objects"]
         # Reconstruction needs the range and the tree it must produce; metadata alone is not a range.
         return objects is not None and bool(objects["range.patch"]) and bool(objects["head-tree"])
     return key in _tree_keys(workspace, commit, "objects")
 
 
-def require_reconstructable(workspace: Path, commit: str, keys: list[str]) -> None:
+def require_reconstructable(workspace: Path, commit: str, keys: list[str], *,
+                            facts: BindFacts | None = None) -> None:
     """Before a multi-member open reconstructs anything: every member carries a range and its tree.
     Pure reads, so a refusal leaves no member cloned."""
-    commit = _resolve_bound(workspace, commit)
+    commit = facts.commit if facts is not None else _resolve_bound(workspace, commit)
     for key in keys:
-        if not _carries_objects(workspace, commit, key):
+        if not _carries_objects(workspace, commit, key, facts):
             raise GripReviewRefused("row_carries_no_objects", key, "reconstruction needs a carried range")
 
 
@@ -1278,7 +1608,7 @@ def _verify_field_tree_commit(workspace: Path, commit: str) -> dict[str, object]
         }
         if m["objects"] is not None:
             row["head_tree"] = m["objects"]["head-tree"]
-            row["range_sha256"] = hashlib.sha256((m["objects"]["range.patch"] or "").encode()).hexdigest()
+            row["range_sha256"] = hashlib.sha256(_range_bytes(m["objects"]["range.patch"] or "")).hexdigest()
         measured.append(row)
     return {"commit": commit, "stored_tree": view["tree"], "recomputed_tree": view["tree"],
             "tree_matches": True, "rows": measured,
@@ -1438,7 +1768,7 @@ def _row_ref(workspace: Path, commit: str, key: str) -> str:
 def review_row_keys(workspace: Path, commit: str) -> list[str]:
     """The repository keys bound in a review gr commit, sorted. Cheap: reads the
     repos/ subtree only (no tree recomputation)."""
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     commit = _resolve_bound(workspace, commit)
     return sorted(_read_repo_state(workspace, commit, bind=True).keys())
 
@@ -1478,7 +1808,8 @@ def _reader_clone(remote: str, base: str, range_text: str, lane_dir: Path) -> di
 
 
 def reconstruct_review_lane(
-    workspace: Path, commit: str, key: str, lane_dir: Path, *, reader: bool = False
+    workspace: Path, commit: str, key: str, lane_dir: Path, *, reader: bool = False,
+    facts: BindFacts | None = None,
 ) -> dict[str, str]:
     """Materialize a bound row's head by reconstruction, decision (a).
 
@@ -1496,17 +1827,17 @@ def reconstruct_review_lane(
     head. Without that object (a range-1-era commit) it falls back to a plain
     ``git am``: tree-faithful, committer re-stamped, so the returned reconstructed_head
     differs from the bound head by design."""
-    _validate_bind_store(workspace)
-    commit = _resolve_bound(workspace, commit)
-    if not _carries_objects(workspace, commit, key):
+    _validate_bind_store(workspace, full_root_reads=True)
+    commit = facts.commit if facts is not None else _resolve_bound(workspace, commit)
+    if not _carries_objects(workspace, commit, key, facts):
         raise GripReviewRefused("row_carries_no_objects", key, "reconstruction needs a carried range")
-    repo = _read_repo_state(workspace, commit, bind=True)[key]
+    repo = _read_repo_state(workspace, commit, bind=True, facts=facts)[key]
     remote, base, bound_head = repo["remote"], repo["base"], repo["commit"]
     # A received record is checked again before its remote is dialled (a credentialed record must not clone).
     _refuse_remote_credentials(key, remote)
-    head_tree_expected = (_carried(workspace, commit, key, "objects", "head-tree") or "").strip()
-    committers = _carried(workspace, commit, key, "objects", "committers")
-    range_text = _carried(workspace, commit, key, "objects", "range.patch") or ""
+    head_tree_expected = (_carried(workspace, commit, key, "objects", "head-tree", facts) or "").strip()
+    committers = _carried(workspace, commit, key, "objects", "committers", facts)
+    range_text = _carried(workspace, commit, key, "objects", "range.patch", facts) or ""
 
     lane_dir = Path(lane_dir)
     lane_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1524,7 +1855,7 @@ def reconstruct_review_lane(
     if how is None:
         clone = gitops.clone("--quiet", remote, str(lane_dir))
         if clone.returncode != 0:
-            raise GripReviewRefused("clone_failed", remote, clone.stderr.strip()[:160])
+            raise GripReviewRefused("clone_failed", gitops._shown_arg(remote), clone.stderr.strip()[:160])
         how = {"source": "remote", "profile": "none"}
     if _lg("rev-parse", "--verify", f"{base}^{{commit}}", allow_fail=True).returncode != 0:
         raise GripReviewRefused("base_unreachable_on_remote", base, remote)
@@ -1590,9 +1921,82 @@ _ZERO_OID = "0" * 40
 
 
 def _bind_dir(workspace: Path) -> Path:
-    """The repo that holds review binds: the workspace root's own `.git`. Every bind-path entry
-    point has already refused a root that is not native (`_validate_bind_store`)."""
+    """The repo that holds review binds: the workspace root's own `.git`, or, for a root with no `.git` of its
+    own, the review-only store `<root>/.grip/review` once a pin has made it (`_review_only_store`). Every
+    bind-path entry point has already refused any other root (`_validate_bind_store`)."""
+    if _uses_review_only_store(workspace):
+        return _review_only_store(workspace)
     return workspace
+
+
+def _review_only_store(workspace: Path) -> Path:
+    """`<root>/.grip/review`: a bare repo that holds review pins and nothing else, for a root that is not a
+    workspace (an empty scratch dir, or a root whose spec `store init` cannot adopt yet). A pin from a range
+    reads no member, so it needs no workspace; the root never gets a `.git` or a `grip.toml` from it."""
+    return _layout_grip_dir(workspace) / "review"
+
+
+def _uses_review_only_store(workspace: Path) -> bool:
+    return not (workspace / ".git").exists() and (_review_only_store(workspace) / "HEAD").is_file()
+
+
+def _set_up_review_only_store(workspace: Path) -> None:
+    store = _review_only_store(workspace)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    proc = gitops.run_argv(["git", "init", "--bare", "-q", str(store)])
+    if proc.returncode != 0:
+        raise GripInitError(f"could not make the review-only store at {store}: {proc.stderr.strip()}")
+
+
+_REVIEW_ONLY_SETUP = "review-only store"  # the second element `_validate_bind_store` returns for a store of this kind
+
+
+def _make_review_only_store(workspace: Path) -> tuple[list[str], str]:
+    """Set up `<root>/.grip/review` and return what this call made, in `_guarded_bind`'s shape, so a writer that
+    then refuses takes it back and leaves the root as it found it: the store, and `.grip` itself when this call
+    made that too."""
+    # Local import: grip_cli imports this module. A review-only store is a repository under the root, so a root
+    # inside another repository's worktree is refused here exactly as `store init` refuses it (before anything is made).
+    from .grip_cli import NativeStoreRefusal, _refuse_enclosing_repo
+
+    try:
+        _refuse_enclosing_repo(workspace)
+    except NativeStoreRefusal as exc:
+        raise StoreSetupRefused(f"{workspace} cannot hold a review-only store: {exc}") from exc
+    grip_dir = _layout_grip_dir(workspace)
+    made = [] if grip_dir.exists() else [grip_dir.relative_to(workspace).as_posix()]
+    _set_up_review_only_store(workspace)
+    return ([_review_only_store(workspace).relative_to(workspace).as_posix(), *made], _REVIEW_ONLY_SETUP)
+
+
+def _adopt_review_only_pins(workspace: Path) -> None:
+    """A root that gained its own store keeps the pins it made before: copy each review ref from
+    `<root>/.grip/review` into the root's `.git`, create-only (a ref the root already holds with another value
+    refuses, naming it). The review-only store stays where it is; reads now use the root's own store."""
+    store = _review_only_store(workspace)
+    if not (workspace / ".git").exists() or not (store / "HEAD").is_file():
+        return
+    listed = gitops.run_argv(["git", "--git-dir", str(store), "for-each-ref", "--format=%(refname) %(objectname)",
+                              _REVIEW_REF_PREFIX])
+    pending = []
+    for line in listed.stdout.split("\n"):
+        if not line.strip():
+            continue
+        ref, sha = line.split()
+        have = gitops.run_argv(["git", "rev-parse", "--verify", "--quiet", ref], cwd=workspace).stdout.strip()
+        if have == sha:
+            continue
+        if have:
+            raise GripCorruptError(
+                f"{ref} is {have} in {workspace} and {sha} in {store}; nothing was adopted. next: keep the root's "
+                f"value and remove {store} (its pins are dropped), or delete {ref} from the root's .git "
+                f"(`git update-ref -d`) and retry, so the review-only copy is adopted")
+        pending.append(f"{ref}:{ref}")
+    if not pending:
+        return
+    fetched = gitops.run_argv(["git", "fetch", "-q", "--no-tags", str(store), *pending], cwd=workspace)
+    if fetched.returncode != 0:
+        raise GripCorruptError(f"could not adopt the pins in {store}: {fetched.stderr.strip()}")
 
 
 def _bind_git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1604,10 +2008,11 @@ def _bind_run(workspace: Path, argv: list[str], *, input: str | None = None, env
 
 
 def _bind_blob(workspace: Path, content: str) -> str:
-    proc = _bind_run(workspace, ["git", "hash-object", "-w", "--stdin"], input=content)
+    proc = gitops.run_argv(["git", "hash-object", "-w", "--stdin"], cwd=_bind_dir(workspace),
+                           input=_range_bytes(content), binary=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"hash-object failed: {proc.stderr}")
-    return proc.stdout.strip()
+        raise RuntimeError(f"hash-object failed: {_range_text(proc.stderr)}")
+    return proc.stdout.decode().strip()
 
 
 def _bind_mktree(workspace: Path, entries: list[str]) -> str:
@@ -1628,8 +2033,8 @@ def _bind_commit_tree(workspace: Path, tree_sha: str, *, parent: str | None = No
     return proc.stdout.strip()
 
 
-def _validate_bind_store(workspace: Path, *, create: bool = False,
-                         migrate: bool = True) -> tuple[list[str], str] | None:
+def _validate_bind_store(workspace: Path, *, create: bool = False, migrate: bool = True,
+                         full_root_reads: bool = False, range_only: bool = False) -> tuple[list[str], str] | None:
     """A native root needs nothing but its own `.git` (a bind creates a ref, never a store), after
     any review binds an older gr2 left in `.grip/.git` have moved into refs (see
     `_migrate_legacy_binds`).
@@ -1648,8 +2053,41 @@ def _validate_bind_store(workspace: Path, *, create: bool = False,
     the `/.grip/` exclude line that `store init` wrote, both harmless.
 
     ``migrate=False`` (receive) leaves `.grip/.git` exactly as it is: receive publishes the one review
-    it fetched and moves nothing else; the next bind-touching verb migrates."""
+    it fetched and moves nothing else; the next bind-touching verb migrates.
+
+    A full-mode root's own `.git` is already its store: a bind there writes its ref and nothing else (no
+    grip.toml, which would turn the root native for every later verb). One that still holds binds an older
+    gr2 left in `.grip/.git` (any ref, or a HEAD that resolves) is refused naming both stores: gr2 reads
+    neither alone, and binding in the root's `.git` beside them would split the record. The old store stays compat
+    until it retires and is never moved (its binds are the only copy); new reviews start on a new full root.
+
+    ``full_root_reads=True`` is the reader's side of the same store (spec 13.5 item 8): the binds a full root holds
+    are read from its own `.git`, before or after `workspace init`, with the same refusal when an older `.grip/.git`
+    still holds binds. A reader that does not pass it still refuses at a full root with the full-mode sentence.
+
+    ``range_only=True`` (a writer whose every row carries its range and reads no member): a root that is not a
+    workspace, or whose spec `store init` refuses before writing anything, gets the review-only store
+    `<root>/.grip/review` instead of a refusal. Any other writer keeps the refusals above, including at a root that
+    already holds `.grip/review`. A call that sets that store up returns it (and `.grip`, when it made that too)
+    with the second element `_REVIEW_ONLY_SETUP`, so a writer that then refuses takes the store back."""
+    if (create or full_root_reads) and is_full_mode_root(workspace):
+        legacy = _layout_grip_dir(workspace) / ".git"
+        if legacy.is_dir() and _store_holds_anything(legacy):
+            raise LegacyBindsLeftBehind(
+                f"legacy_binds_left_behind: {legacy} still holds review binds, and this full-mode root's binds live in "
+                f"{workspace / '.git'}; gr2 reads neither alone, so nothing was {'bound' if create else 'read'}. Those "
+                "binds stay where they are (they are the only copy); start new reviews on a new full root: "
+                "`gr2 store init <new dir> --mode full`."
+            )
+        # a root that took a range pin and then became a full-mode root keeps that pin: adopt it into the root's own
+        # `.git`, create-only, as the native path below does (`store init --mode full` does not look at .grip/review)
+        _adopt_review_only_pins(workspace)
+        return None
     if not _is_native_workspace(workspace):
+        if _uses_review_only_store(workspace) and (range_only or not create):
+            # pins made here before: reads and range-only writes use <root>/.grip/review. Any other writer falls
+            # through to the refusals below, so a bind that reads a source never skips them because a store exists.
+            return None
         legacy = _layout_grip_dir(workspace) / ".git"
         if legacy.is_dir() and _alpha_state_commits(legacy):
             raise AlphaRootRefused(
@@ -1657,13 +2095,32 @@ def _validate_bind_store(workspace: Path, *, create: bool = False,
                 "pins live in a native root's own .git. Run `gr2 store migrate` to convert it, then pin."
             )
         if not (legacy.exists() or (_layout_grip_dir(workspace) / "workspace_spec.toml").is_file()):
+            if create and range_only and workspace.is_dir() and not (workspace / ".git").exists():
+                return _make_review_only_store(workspace)  # not a workspace: a pin needs none
             _validate_grip_repo(workspace)  # not a workspace at all: the existing refusal
             return None
+        if not create and is_full_mode_root(workspace):
+            raise FullRootReadRefused(full_mode_not_yet_sentence(workspace))
         if not create:
             raise ReviewStoreAbsent(f"No review is pinned in {workspace}: nothing has been stored there yet.")
+        if _has_gr1_manifest(workspace):
+            moved = " and moves .grip/.git aside" if legacy.exists() else ""
+            raise Gr1RootRefused(
+                f"{workspace} is a gr1 workspace (it holds {_gr1_manifest_rel()}); setting up a native store "
+                f"here would migrate it, so nothing was written. To migrate this root, run `gr2 store init` "
+                f"(it writes a root .git, grip.toml, .gitinclude and a generated .gitignore{moved}); to "
+                "review without migrating, pin from a separate store root."
+            )
         before = {entry.name for entry in workspace.iterdir()}
         had_git = (workspace / ".git").exists()
-        _set_up_native_store(workspace)
+        try:
+            _set_up_native_store(workspace)
+        except StoreSetupRefused:
+            # store init refused before writing anything (a declared member is absent, say): the pin goes to the
+            # review-only store instead of waiting on the workspace. A refusal that wrote something stays raised.
+            if not range_only or had_git or {entry.name for entry in workspace.iterdir()} != before:
+                raise
+            return _make_review_only_store(workspace)
         created = [] if had_git else sorted({entry.name for entry in workspace.iterdir()} - before)
         head = _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip()
         if migrate:
@@ -1671,7 +2128,30 @@ def _validate_bind_store(workspace: Path, *, create: bool = False,
         return (created, head)
     if migrate:
         _migrate_legacy_binds(workspace)
+    _adopt_review_only_pins(workspace)
     return None
+
+
+def _gr1_manifest_rel() -> str:
+    from .migration import gr1_manifest_path  # migration imports this module
+
+    return gr1_manifest_path(Path(".")).as_posix()
+
+
+def _has_gr1_manifest(workspace: Path) -> bool:
+    """Whether the root holds a gr1 manifest (the test `gr2 workspace status` reads for its phase).
+    A path that cannot be read counts as present: a bind that cannot tell must not migrate the root."""
+    import os
+
+    from .migration import gr1_manifest_path  # migration imports this module
+
+    try:
+        os.lstat(gr1_manifest_path(workspace))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write) -> str:
@@ -1686,6 +2166,9 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
         commit = write()
     except BaseException:
         names, setup_head = created or ([], "")
+        review_only = setup_head == _REVIEW_ONLY_SETUP
+        if review_only and _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip():
+            names = []  # another writer has published into the review-only store since setup: it is theirs now
         if ".git" in names and (
             _bind_git(workspace, "for-each-ref", "--count=1", _REVIEW_REF_PREFIX).stdout.strip()
             or _bind_git(workspace, "rev-parse", "--verify", "--quiet", "HEAD").stdout.strip() != setup_head
@@ -1693,12 +2176,18 @@ def _guarded_bind(workspace: Path, created: tuple[list[str], str] | None, write)
             names = []  # another writer has published into the store since setup: it is theirs now
         for name in names:
             target = workspace / name
+            if review_only and target == _layout_grip_dir(workspace):
+                try:
+                    target.rmdir()  # `.grip` is ours only while nothing else was written beside the store
+                except OSError:
+                    pass
+                continue
             if target.is_dir() and not target.is_symlink():
                 rmtree_or_refuse(target)  # a cleanup that cannot finish is surfaced, chained to the refusal
             elif target.exists() or target.is_symlink():
                 target.unlink()
         raise
-    if created is not None:
+    if created is not None and created[1] != _REVIEW_ONLY_SETUP:
         print(f"set up a native store at {workspace} (store init), so a review can be pinned", file=sys.stderr)
     return commit
 
@@ -1712,6 +2201,16 @@ def _move_aside_empty_store(workspace: Path, legacy: Path) -> None:
         return  # every aside name is taken; leave this one rather than overwrite
     legacy.rename(target)
     print(f"moved an empty .grip/.git aside to .grip/{target.name}", file=sys.stderr)
+
+
+def _store_holds_anything(store: Path) -> bool:
+    """A git dir holds something when any ref exists or its HEAD resolves (a detached HEAD has no ref). A
+    `git init` store with neither is empty; one git cannot read is not empty."""
+    refs = gitops.run_argv(["git", "--git-dir", str(store), "for-each-ref", "--count=1", "--format=%(refname)"])
+    if refs.returncode != 0 or refs.stdout.strip():
+        return True
+    head = gitops.run_argv(["git", "--git-dir", str(store), "rev-parse", "--verify", "--quiet", "HEAD"])
+    return head.returncode == 0
 
 
 def _alpha_state_commits(store: Path) -> list[str]:
@@ -1738,7 +2237,10 @@ def _set_up_native_store(workspace: Path) -> None:
     try:
         _native_store_init(workspace)
     except NativeStoreRefusal as exc:
-        raise StoreSetupRefused(f"{workspace} has no store and `store init` refused to make one: {exc}") from exc
+        raise StoreSetupRefused(
+            f"{workspace} has no store and `store init` refused to make one: {exc}. Once it can, the first pin here "
+            f"runs `store init` and makes {workspace} a native store (a .git and grip.toml at that root)"
+        ) from exc
 
 
 def _resolve_bound(workspace: Path, commit: str) -> str:
@@ -1773,7 +2275,9 @@ def _review_transport_identity(commit: str, ref: str | None) -> tuple[str, str]:
 
 
 def _review_transport_remote(remote: str) -> str:
-    from .gitops import _effective_remote_url
+    from .gitops import _effective_remote_url, unsafe_in_identifier
+    if unsafe_in_identifier(remote or ""):
+        raise GripCorruptError(f"review_remote_control_character: {remote!r}")
     if not remote or remote.startswith("-") or not (
         remote.startswith("https://") or Path(remote).is_absolute()
     ):
@@ -1785,7 +2289,7 @@ def _review_remote_target(workspace: Path, remote: str, ref: str) -> str:
     proc = git(workspace, "ls-remote", "--refs", remote, ref, timeout=30)
     if proc.returncode:
         raise GripCorruptError(f"cannot_measure_review_ref: {proc.stderr.strip()}")
-    rows = [line.split() for line in proc.stdout.splitlines() if line.strip()]
+    rows = [line.split("\t") for line in proc.stdout.split("\n") if line]
     if not rows:
         raise ReviewStoreAbsent(f"remote_review_ref_missing: {ref}")
     # Rows that are not exactly this ref at one object are a fault, never read as absence.
@@ -1811,11 +2315,18 @@ def _member_preflight(workspace: Path, full: str, *, for_push: bool) -> list[dic
     `member_clone_missing`, `no_branch` (detached HEAD) and `head_moved_since_pin` (the clone's HEAD is not the pin);
     without it an absent clone is skipped, as publishing the review ref alone does not need it. Paths resolve from the
     workspace root, never from cwd."""
+    from .commit import LaneAmbiguous, entered_member_roots
+
     root = Path(workspace).resolve()
+    try:
+        roots = entered_member_roots(root)
+    except LaneAmbiguous as exc:
+        raise GripReviewRefused(exc.refusal, "one entered lane", str(exc)) from None
+    full_root = for_push and is_full_mode_root(root)
     rows: list[dict[str, object]] = []
     for key, fields in sorted(_read_repo_state(workspace, full, bind=True).items()):
         _refuse_remote_credentials(key, fields["remote"])
-        clone = (root / fields["path"]).resolve()
+        clone = roots.get(key, root / fields["path"]).resolve()
         row: dict[str, object] = {"key": key, "path": fields["path"], "remote": fields["remote"],
                                   "head": fields["commit"], "clone": clone}
         present = clone.is_relative_to(root) and (clone / ".git").exists()
@@ -1837,8 +2348,21 @@ def _member_preflight(workspace: Path, full: str, *, for_push: bool) -> list[dic
             at = git(clone, "rev-parse", "HEAD").stdout.strip()
             if at != fields["commit"]:
                 raise GripReviewRefused("head_moved_since_pin", key, f"pinned {fields['commit']}, clone {at}")
+            if full_root and _member_carried(root, key, clone, at):
+                # Spec 13.5 item 10(c): publish sends member commits only; a change `gr2 commit` carried on the root
+                # since the pin is not in the pinned head, so publishing would send the review without it.
+                raise GripReviewRefused("member_carried", key, f"`gr2 promote {shlex.quote(key)}` writes the carried change into "
+                                        "the member; the review pinned before it does not carry it")
         rows.append(row)
     return rows
+
+
+def _member_carried(root: Path, key: str, clone: Path, head: str) -> bool:
+    """True when a full root carries a change for member ``key`` that the pinned head in its clone does not hold
+    (griplink.carried: the STOOK chain of spec 13.1, read path by path)."""
+    from . import griplink
+
+    return griplink.carried(root, key, clone, head)
 
 
 def publish_review_commit(workspace: Path, commit: str, remote: str,
@@ -1846,7 +2370,7 @@ def publish_review_commit(workspace: Path, commit: str, remote: str,
     """Publish one existing native review ref, without approval or branch publication."""
     full, canonical = _review_transport_identity(commit, ref)
     destination = _review_transport_remote(remote)
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     _resolve_bound(workspace, full)
     if ref is None:
         # Publish the spelling this bind has here, newest first; publishing never renames a bind.
@@ -1859,6 +2383,7 @@ def publish_review_commit(workspace: Path, commit: str, remote: str,
     # nothing leaves with a credential, and an author-local path never leaves this host.
     off_host = destination.startswith("https://")
     _member_preflight(workspace, full, for_push=False)
+    _refuse_visibility_mismatch(_read_repo_state(workspace, full, bind=True), destination)
     for key, fields in sorted(_read_repo_state(workspace, full, bind=True).items()):
         _refuse_remote_credentials(key, fields["remote"])
         if off_host and not _is_portable_remote(fields["remote"]):
@@ -1876,6 +2401,65 @@ def publish_review_commit(workspace: Path, commit: str, remote: str,
 PUBLISH_EXIT_OK, PUBLISH_EXIT_REFUSED, PUBLISH_EXIT_FAILED, PUBLISH_EXIT_PARTIAL = 0, 2, 3, 4
 
 
+def _member_visibility(row: dict[str, object]) -> str:
+    """The visibility bind records for a member: only a declared value (public or private); else "", no field."""
+    visibility = str(row.get("visibility") or "")
+    return visibility if visibility in ("public", "private") else ""
+
+
+def _refuse_visibility_mismatch(states: dict[str, dict[str, str]], destination: str) -> None:
+    """The review commit names every member, so it goes only where every member may be seen. A member with no
+    declared visibility (a record bound before the field) reads public, so a review of more than one member with any
+    undeclared member refuses until it is declared; a single member has nothing else to leak. The target is public
+    when a member's remote is it and that member is public. A target that is no member's remote reads private only
+    when it is host-local (an absolute path, or a file:// URL with no host); any other form may be seen by others,
+    so reads public. A public target with any private member refuses, before anything is pushed; public content in a
+    private target is no leak."""
+    from .review import ReviewError, canonical_source_identity
+
+    def identity(remote: str) -> str:
+        try:
+            return canonical_source_identity(remote, allow_local=True)
+        except ReviewError:
+            return remote
+    undeclared = sorted(key for key, f in states.items() if not f.get("visibility"))
+    if undeclared and len(states) > 1:
+        raise GripReviewRefused("visibility_mismatch", undeclared[0],
+                                f"{undeclared[0]!r} declares no visibility and reads public; to declare "
+                                f"{', '.join(map(repr, undeclared))}, pin again with "
+                                + " ".join(f"--visibility {k}=public|private" for k in undeclared)
+                                + " (gr2 review pin), or give the row's 'visibility' field in --rows-json")
+    target = identity(destination)
+    owners = [f for f in states.values() if identity(f["remote"]) == target]
+    if owners:
+        shown = "private" if all(f.get("visibility") == "private" for f in owners) else "public"
+        why = f"the target {destination!r} is {shown}"
+    else:
+        parts = urlsplit(destination)
+        host_local = (parts.scheme == "file" and not parts.netloc) or Path(destination).is_absolute()
+        shown = "private" if host_local else "public"
+        why = (f"the target {destination!r} matches no member; "
+               + ("host-local; read as private" if host_local else "not host-local; read as public"))
+    if shown == "private":
+        return
+    for key, fields in sorted(states.items()):
+        if fields.get("visibility") == "private":
+            raise GripReviewRefused("visibility_mismatch", key, f"{key!r} is private but {why}")
+
+
+_LS_REMOTE_ROW = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\t.+")
+
+
+def _remote_tip(listing: str, ref: str) -> str | None:
+    """The tip ``ls-remote <dest> <ref>`` lists for exactly ``ref``, or None when it lists no such row. ls-remote matches
+    by tail, so refs/heads/a/<ref> answers too and may sort first; the row is chosen by its whole name. A non-empty
+    line that is not "<oid>\t<name>" raises ValueError: a listing that cannot be read is a fault, not absence."""
+    for line in listing.split("\n"):
+        if line and not _LS_REMOTE_ROW.fullmatch(line):
+            raise ValueError(f"ls-remote listed a malformed row {line[:80]!r}")
+    return gitops.ls_remote_oid(listing, ref)
+
+
 def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> tuple[int, dict[str, object]]:
     """Publish a pinned review to every member's own recorded remote: the PINNED head to the clone's current branch
     (never forced), then the review ref once per distinct remote, each verified by ls-remote.
@@ -1886,7 +2470,7 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
     published, 3 a failure that landed nothing, 4 partial. A rerun resumes: what is already there is not pushed again."""
     from .review import ReviewError, canonical_source_identity
     full, canonical = _review_transport_identity(commit, ref)
-    _validate_bind_store(workspace)
+    _validate_bind_store(workspace, full_root_reads=True)
     _resolve_bound(workspace, full)
     if ref is None:
         canonical = next(r for r in _review_refs_for(full)
@@ -1895,6 +2479,9 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
         raise GripCorruptError(f"review_ref_not_local: {canonical}")
     _require_review_content(workspace, full, canonical)
     rows = _member_preflight(workspace, full, for_push=True)
+    states = _read_repo_state(workspace, full, bind=True)
+    for row in rows:
+        _refuse_visibility_mismatch(states, str(row["remote"]))
     groups: dict[str, dict[str, object]] = {}
     for row in rows:
         try:
@@ -1905,9 +2492,12 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
         on_remote = git(Path(workspace), "ls-remote", "--refs", destination, branch_ref, timeout=30)
         if on_remote.returncode:
             raise GripReviewRefused("remote_unreadable", str(row["key"]), on_remote.stderr.strip())
-        theirs = on_remote.stdout.split()[0] if on_remote.stdout.strip() else None
+        try:
+            theirs = _remote_tip(on_remote.stdout, branch_ref)
+        except ValueError as exc:
+            raise GripReviewRefused("remote_unreadable", str(row["key"]), str(exc)) from exc
         if theirs is not None and theirs != row["head"] and \
-                git(Path(row["clone"]), "merge-base", "--is-ancestor", theirs, str(row["head"])).returncode != 0:
+                gitops.is_ancestor(Path(row["clone"]), theirs, str(row["head"]), via_cwd=True) is not True:
             raise GripReviewRefused("feature_moved", str(row["key"]), f"remote {row['branch']} at {theirs}")
         row.update(destination=destination, branch_ref=branch_ref, theirs=theirs)
         try:
@@ -1933,11 +2523,20 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
             proc = git(Path(row["clone"]), "push", str(row["destination"]),
                        f"{row['head']}:{row['branch_ref']}", timeout=60)
             seen = git(Path(workspace), "ls-remote", "--refs", str(row["destination"]), str(row["branch_ref"]),
-                       timeout=30).stdout.split()
-            if proc.returncode or not seen or seen[0] != row["head"]:
+                       timeout=30)
+            there, fault = None, None
+            if seen.returncode == 0:
+                try:
+                    there = _remote_tip(seen.stdout, str(row["branch_ref"]))
+                except ValueError as exc:
+                    fault = f"remote_unreadable: {exc}"
+            if proc.returncode or there != row["head"]:
                 lines = proc.stderr.strip().splitlines()
-                m.update(head_state="failed", state="failed",
-                         error=lines[-1] if lines else f"head not at the pin on the remote after the push")
+                if proc.returncode and lines:
+                    error = lines[-1]
+                else:
+                    error = fault or (lines[-1] if lines else "head not at the pin on the remote after the push")
+                m.update(head_state="failed", state="failed", error=error)
                 failed = True
                 break
             m["head_state"] = "pushed"
@@ -1980,8 +2579,11 @@ def publish_review_all(workspace: Path, commit: str, ref: str | None = None) -> 
 
 
 def receive_review_commit(workspace: Path, commit: str, remote: str,
-                          ref: str | None = None) -> dict[str, str]:
+                          ref: str | None = None, all_members: bool = False) -> dict[str, str]:
     """Validate fetched review content before create-only local bind publication.
+
+    all_members: also fetch every other member's head from that member's own recorded remote, so one call
+    does what one call per member remote did.
 
     Object downloads/recomputation are not approval, allocation or cleanup authority.
     """
@@ -2029,7 +2631,7 @@ def receive_review_commit(workspace: Path, commit: str, remote: str,
         except RuntimeError as exc:
             raise GripCorruptError(f"review_bind_publication_failed: {exc}") from exc
         return {"id": f"gr:{actual}", "ref": canonical, "remote": source,
-                "heads": _fetch_received_heads(workspace, actual, source)}
+                "heads": _fetch_received_heads(workspace, actual, source, all_members)}
     except BaseException as exc:
         primary = exc
         raise
@@ -2049,14 +2651,18 @@ def receive_review_commit(workspace: Path, commit: str, remote: str,
                 raise GripCorruptError(f"review_staging_cleanup_failed: {cleanup}") from cleanup
 
 
-def _fetch_received_heads(workspace: Path, commit: str, source: str) -> list[dict[str, str]]:
+def _fetch_received_heads(workspace: Path, commit: str, source: str,
+                          all_members: bool = False) -> list[dict[str, str]]:
     """Bring each pinned head into its member's clone, from the remote this receive read the review from.
 
     A received review binds the record only; the set check reads every member's head from the member's own clone,
     so without this a reviewer's clone lacks the commits until a hand fetch. Only members whose recorded remote is
     `source` are fetched (another member's head is not this remote's to serve). One row per member: fetched,
     already_present, not_this_remote (with the command that opens the review without the head), or not_fetched with
-    its reason and the exact command that fetches it."""
+    its reason and the exact command that fetches it. With all_members, each member's head comes from its own
+    recorded remote instead, so no row is not_this_remote; one member failing leaves the others' rows as they are. A
+    member whose recorded remote names the same repository as `source` in another spelling (ssh, git@, https) is
+    fetched from `source`, as the per-member form fetches it."""
     from .review import ReviewError, canonical_source_identity
 
     def same(remote: str) -> str | None:
@@ -2070,9 +2676,30 @@ def _fetch_received_heads(workspace: Path, commit: str, source: str) -> list[dic
     rows: list[dict[str, str]] = []
     for m in show_review_commit(workspace, commit, migrate=False)["members"]:
         key, head = str(m["key"]), str(m["head"])
-        repo = (root / str(m["path"])).resolve()
         row = {"key": key, "head": head}
-        if want is None or same(str(m["remote"])) != want:
+        refused = False
+        for field in ("remote", "path"):
+            if gitops.unsafe_in_identifier(str(m[field])):
+                # The record is read as written: a control character in a member remote or path refuses that member,
+                # by name, before the path is resolved or anything is run with it.
+                rows.append({**row, "status": "refused",
+                             "reason": f"member_{field}_control_character: {str(m[field])!r}"})
+                refused = True
+                break
+        if refused:
+            continue
+        repo = (root / str(m["path"])).resolve()
+        src = source
+        if all_members and want is not None and same(str(m["remote"])) == want:
+            pass  # the remote this receive already dialled: the per-member form fetches it from there too
+        elif all_members:
+            try:
+                src = _review_transport_remote(str(m["remote"]))
+            except GripCorruptError as exc:
+                rows.append({**row, "status": "not_fetched", "reason": f"member_remote_unusable: {exc}",
+                             "next": f"fetch {head} into {next_steps._shown(str(repo))} by hand"})
+                continue
+        elif want is None or same(str(m["remote"])) != want:
             # Not a failure: open builds a lane from the range the review carries; show --diff and stamp need the head.
             rows.append({**row, "status": "not_this_remote",
                          "reason": f"head_not_on_this_remote: its remote is {next_steps._shown(str(m['remote']))}; "
@@ -2081,19 +2708,19 @@ def _fetch_received_heads(workspace: Path, commit: str, source: str) -> list[dic
             continue
         if not repo.is_relative_to(root) or not (repo / ".git").exists():
             rows.append({**row, "status": "not_fetched", "reason": "member_clone_missing",
-                         "next": f"clone {source} at {repo}, then receive again"})
+                         "next": f"clone {src} at {repo}, then receive again"})
             continue
         if git(repo, "cat-file", "-e", f"{head}^{{commit}}").returncode == 0:
             rows.append({**row, "status": "already_present"})
             continue
-        proc = git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--", source, head, timeout=60)
+        proc = git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--", src, head, timeout=60)
         if proc.returncode == 0 and git(repo, "cat-file", "-e", f"{head}^{{commit}}").returncode == 0:
             rows.append({**row, "status": "fetched"})
         else:
             said = (proc.stderr or "").strip().splitlines()
             rows.append({**row, "status": "not_fetched",
                          "reason": f"head_fetch_refused: {said[-1] if said else 'the remote did not serve the head'}",
-                         "next": next_steps._head_fetch(str(repo), source, head)})
+                         "next": next_steps._head_fetch(str(repo), src, head)})
     return rows
 
 
@@ -2116,7 +2743,7 @@ def migrate_review_binds(workspace: Path) -> tuple[Path, list[dict[str, str]]]:
     _validate_bind_store(workspace)
     repo = _bind_dir(workspace)
     out = _bind_git(workspace, "for-each-ref", "--format=%(refname) %(objectname)", _REVIEW_REF_PREFIX)
-    targets = dict(line.split(" ", 1) for line in out.stdout.splitlines() if " " in line)
+    targets = dict(line.split(" ", 1) for line in gitops.for_each_ref_rows(out.stdout) if " " in line)
     legacy = sorted(r[len(_REVIEW_REF_PREFIX):] for r in targets
                     if r.startswith(_REVIEW_REF_PREFIX) and _SHA40.fullmatch(r[len(_REVIEW_REF_PREFIX):]))
     rows: list[dict[str, str]] = []
@@ -2336,6 +2963,14 @@ def exclude_grip_state(workspace: Path) -> None:
         handle.write(_REVIEW_STORE_EXCLUDE + "\n")
 
 
+def _has_member_checkout(workspace: Path) -> bool:
+    """Whether any immediate child of `workspace` is a git checkout, the least `store init` needs."""
+    try:
+        return any(child.is_dir() and (child / ".git").exists() for child in workspace.iterdir())
+    except OSError:
+        return True  # cannot tell: keep the plain advice rather than claim there is none
+
+
 def _validate_grip_repo(workspace: Path) -> None:
     """Verify .grip/ is a valid git repo. Raises GripInitError if not."""
     grip_dir = workspace / ".grip"
@@ -2345,20 +2980,25 @@ def _validate_grip_repo(workspace: Path) -> None:
             "record and its pinned reviews in the root's own .git."
         )
     if not grip_dir.exists():
-        raise GripInitError(
-            f"No .grip/ directory at {workspace}. "
-            f"{init_unless_inside_workspace(workspace, 'Run `gr2 store init .` first.')}"
-        )
+        raise GripStoreMissing(f"No .grip/ directory at {workspace}. {_store_init_advice(workspace)}")
     git_dir = grip_dir / ".git"
     if not git_dir.exists():
-        raise GripInitError(
-            f".grip/ exists but has no .git/ at {workspace}. Run grip_init to repair."
-        )
+        raise GripInitError(f".grip/ exists but has no .git/ at {workspace}. {_store_init_advice(workspace)}")
     if git_dir.is_file():
         raise GripInitError(
-            f".grip/.git is a file, not a directory (corrupt). "
-            f"Remove {git_dir} and run grip_init to repair."
+            f".grip/.git is a file, not a directory (corrupt). {_store_init_advice(workspace)}"
         )
+
+
+def _store_init_advice(workspace: Path) -> str:
+    """The one remedy for a root with no usable alpha store: `gr2 store init .`, which makes the root a native
+    store from any of the three states above (measured: no .grip/, an empty .grip/, a .grip/.git file)."""
+    advice = init_unless_inside_workspace(workspace, "Run `gr2 store init .` first.")
+    if advice == "Run `gr2 store init .` first." and not _has_member_checkout(workspace):
+        # store init needs a member checkout beside it; without one it refuses too, and the two
+        # refusals would send a reader back and forth.
+        advice += " `store init` needs at least one member checkout in this directory, and it has none."
+    return advice
 
 
 def _hash_blob(workspace: Path, content: str) -> str:
@@ -2637,14 +3277,10 @@ def grip_log(workspace: Path, *, max_count: int = 10) -> list[GripCommitInfo]:
 
 
 def _read_repo_names(workspace: Path, commit_sha: str) -> list[str]:
-    proc = _grip_git(workspace, "ls-tree", f"{commit_sha}:repos")
+    proc = _grip_git(workspace, "ls-tree", "-z", f"{commit_sha}:repos")
     if proc.returncode != 0:
         return []
-    return [
-        line.split("\t")[-1]
-        for line in proc.stdout.strip().splitlines()
-        if line.strip()
-    ]
+    return [name for *_, name in gitops.ls_tree_rows(proc.stdout)]
 
 
 def grip_diff(workspace: Path, ref_a: str, ref_b: str) -> GripDiff:
@@ -2673,33 +3309,34 @@ def grip_diff(workspace: Path, ref_a: str, ref_b: str) -> GripDiff:
     return result
 
 
-def _read_repo_state(workspace: Path, ref: str, *, bind: bool = False) -> dict[str, dict[str, str]]:
+def _read_repo_state(workspace: Path, ref: str, *, bind: bool = False,
+                     facts: BindFacts | None = None) -> dict[str, dict[str, str]]:
     """Read all repo states from a grip commit. ``bind=True`` reads the review store (the root's
     own `.git` on a native root); the default keeps reading the alpha `.grip/.git` snapshot store."""
-    if bind and _is_field_tree_bind(workspace, ref):
-        return {key: dict(m["repo"]) for key, m in _field_tree_view(workspace, ref)["members"].items()}
+    if bind and _is_field_tree_bind(workspace, ref, facts):
+        return {key: dict(m["repo"]) for key, m in _field_tree_view(workspace, ref, facts)["members"].items()}
     _g = _bind_git if bind else _grip_git
-    proc = _g(workspace, "ls-tree", f"{ref}:repos")
+    proc = _g(workspace, "ls-tree", "-z", f"{ref}:repos")
     if proc.returncode != 0:
         return {}
 
     repos: dict[str, dict[str, str]] = {}
-    for line in proc.stdout.strip().splitlines():
-        if not line.strip():
-            continue
-        name = line.split("\t")[-1]
+    folded: set[str] = set()
+    for *_, name in gitops.ls_tree_rows(proc.stdout):
         state: dict[str, str] = {}
-        fields = _g(workspace, "ls-tree", f"{ref}:repos/{name}")
+        fields = _g(workspace, "ls-tree", "-z", f"{ref}:repos/{name}")
         if fields.returncode == 0:
-            for fline in fields.stdout.strip().splitlines():
-                if not fline.strip():
-                    continue
-                fname = fline.split("\t")[-1]
+            for *_, fname in gitops.ls_tree_rows(fields.stdout):
                 blob = _g(workspace, "show", f"{ref}:repos/{name}/{fname}")
                 if blob.returncode == 0:
                     state[fname] = blob.stdout.strip()
-        if bind and not plain_member_key(name):
+        if bind and (not plain_member_key(name) or member_key_fold(name) in folded):
             raise GripCorruptError(f"invalid review repository tree: member key {name!r}")
+        folded.add(member_key_fold(name))
+        # The stored remote is read back into git commands, so the field tree reader's rule holds here too.
+        remote = state.get("remote", "")
+        if bind and (remote.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in remote)):
+            raise GripCorruptError(f"invalid review repository tree: {name} remote is not a remote")
         repos[name] = state
 
     return repos

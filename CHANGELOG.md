@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a12]` below.
+Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a13]` below.
 
 ### Added
 
@@ -49,6 +49,184 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   regardless of branch, and `--repo manifest` now selects the manifest. A
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
+
+## [gr2 2.0.0a13] - 2026-12-15
+
+### Added
+
+- **`gr2` review publish refuses a private member.** A rows-json entry may carry `visibility` (`public` or `private`); bind records it only for a member that declares one, and absent or `""` binds undeclared. Publishing a review to a public target while any member is private now refuses with exit 2 before anything is pushed; a private target takes public members. An undeclared member (no recorded `visibility`, including every review bound before this change) reads public, so an old review of more than one member publishes only after its members are declared; a single-member review is exempt. A destination that is no member's remote reads public unless it is host-local (an absolute path or a file:// URL with no host). The review schema copy moves to revision b7233909 (Member field 15, `visibility`).
+
+- **`gr2 review pin --from-range --at-base`.** A frozen range cut on an older dev
+  pins at the base it was cut on, read-only (nothing is rebased), and the pin names
+  that base as at-base (`review show` reports `at_base`). Without the flag a moved
+  ref still refuses with `base_not_live_head`.
+
+- **`review close --adopt` closes a PR-head review lane an older gr2 made without a review record.**
+  Before 2.0.0a9, `review checkout-pr` never wrote the lane's `(repo, base, head, lane_kind)` record, and plain `close`
+  refuses such a lane, merged or not. With `--adopt`, the lane must be strictly beneath the managed lane root, own a real
+  `.git` directory, carry no record, have the workspace member's origin identity, and sit at the PR head the workspace
+  fetched as `pr/<number>`, and that head must be merged into the workspace member's checkout. Only then is the record written and the lane closed through the unchanged close. Any other
+  directory (an ordinary clone of the same repository, a clone of another repository, or one that is not a repository)
+  is refused and left as it is. Because the close deletes the lane, a lane holding local work (an uncommitted or
+  untracked change, a stash, a commit the workspace member does not have, on a side branch or only in the reflog, an
+  edit to a file marked assume-unchanged or skip-worktree, or a linked worktree) is refused before anything is recorded.
+  A remote-tracking ref in the lane counts only when a ref of the workspace member contains its commit, so a commit the member holds only as an unreachable object does not count. Files git ignores are not kept. Plain `close` is exactly as strict as before.
+
+- **`gr2 store init --mode full` makes a full-mode workspace without editing `grip.toml`.** It writes the
+  top-level `mode = "full"` that a hand edit used to add, so the first `store commit` records each member as a
+  field-commit. `--mode compat`, or no `--mode`, writes no mode line, as before. A `grip.toml` that declares
+  another mode, or an existing store in another mode (a store with no mode line is compat), is refused with exit 4
+  before anything is cloned or written; init does not switch a workspace's mode. A `grip.toml` alone with no mode
+  line takes the mode asked for. An unknown mode is a usage error (exit 2).
+
+### Changed
+
+- **A review bind no longer migrates a gr1 workspace root.** `review pin`, `review bind` and
+  `review create-project` on a root with no store still set up the native store themselves, except on a root that
+  holds a gr1 manifest (`.gitgrip/spaces/main/gripspace.yml`): there they refuse with exit 2 and the code `gr1_root`,
+  write nothing, and name `gr2 store init` and what it would write. Converting an existing workspace is a decision for
+  that root, not a side effect of a review. A manifest path that cannot be read counts as present.
+
+- **`review pin --from-range` no longer clones the whole remote.** To derive the head-tree it fetched every object of the target repository on every pin; it now fetches the base commit alone and checks out only the paths the range touches. On a 300 MB repository a pin's temporary copy fell from about 589 MB to under 1 MB, and from about 14 s to about 1 s. The pinned result is the same bytes. `--at-base`, a base given as a ref name, and a remote that will not serve a commit by its sha keep the full clone.
+
+- **`gr2 pr merge`'s pin option is `--head [REPO=]SHA`, repeatable.** It was `--match-head-commit`
+  from 2.0.0a6; the old name is removed, with no alias, and is now an unknown option (exit 2). `--review`
+  given with `--head` refuses, exit 2, before anything merges. gr2 still passes gh its own
+  `--match-head-commit` when it merges.
+
+- **A full-mode store commit records each member's own commit as its gitlink.** Plain `git status` at
+  the root now agrees with `gr2 store status`. What the gitlink and `grip.toml` do not already say (the schema,
+  the kind, the layer for an unpushed pin and the records about the pin) is kept under `.grip/fields/<name>/`,
+  and the grip commit carries no extra parents. gr2 adds `!/.grip/fields/` to the root's sparse-checkout
+  without replacing the patterns already there, and `materialize` now appends its patterns the same way instead
+  of replacing them. A root written in the older field-commit shape is still read as before. A member moved and
+  then committed with plain git is named in `status` and `check`, with the `gr2 store commit` that records it,
+  and an unpushed pin with no layer reads "unpushed pin, no layer" in the status table.
+
+### Fixed
+
+- **A root push refused after members were sent names those members.** With member pushes on, `push` sends
+  each member's pin to its own remote before the root's atomic push. When the root's push then failed, the refusal
+  printed git's words only, so nothing said that some member remotes had already moved. It now begins with
+  `sent to their remotes: <members>`, the line a member refusal already prints, naming only the members this push
+  sent. Nothing is rolled back, and a re-run sends nothing for them.
+
+- **`promote` never overwrites a member's untracked or ignored file.** Every promote ends in a forced
+  checkout in the member, so a file there that git does not track, at a path the new commit writes (or where it needs
+  a directory, or a directory where it writes a file), was overwritten with no word. Promote now refuses by member and
+  path, exit 3, with nothing moved. `checkout` already refused an untracked file in the way and now refuses an ignored
+  one too, which plain git would overwrite: an ignored file at a path a tree starts tracking is still the user's own.
+  An ignored directory is read file by file only where the tree writes into it, so a file the tree adds beside
+  ignored ones refuses nothing and a large ignored directory it never touches costs nothing.
+  Both refusals read `<member>: <verb> would overwrite <paths> in the member's checkout (untracked or ignored there)`.
+  A promote that re-lands on a moved tip now reports the paths its own commit changes, not the merge base's.
+
+- **`review open`, `show` and `verify` carry a range that is not UTF-8 byte for byte.** A range that pin
+  stored with a byte that is not UTF-8 was refused by all three readers as a corrupt text field, so a pinned
+  Latin-1 or high-byte hunk could not be opened. The readers now carry the range the way pin does: open rebuilds
+  the lane to the bound head tree, verify hashes the stored bytes (a UTF-8 range hashes as before), and pin no
+  longer crashes on a file name that is not UTF-8. A file with a NUL byte pinned through `--source` is not covered
+  here.
+
+- **`review pin` carries a range that is not UTF-8 byte for byte.** A range whose hunk holds a byte that is
+  not UTF-8 (a binary descriptor, a Latin-1 text file) crashed `--from-range`, a rows-json `range` and `--source`
+  with an uncaught decode error. The range is now read as bytes and every write (the stored range, `git am`,
+  `git apply`, the policy hook) gives back exactly the bytes git wrote. A range path that cannot be read refuses
+  with exit 2, `range_unreadable`.
+
+- **`review repin` carries a range that is not UTF-8 byte for byte.** A frozen range whose hunk holds a
+  byte that is not UTF-8, or a base move that does, crashed `review repin` (and the freeze it reads) with an
+  uncaught decode error. The range, the moved commits and the net diffs are now read as bytes, and the new
+  `range.patch` is exactly the bytes git wrote. A `range.patch` that cannot be read refuses with exit 2,
+  `range_unreadable`.
+
+- **`review checkout-pr` opens a merged PR at its head.** A merged PR's head is already in its target branch,
+  so the lane dropped it as a stale local branch, started at the live tip, and the checkout refused. The fetched PR
+  head is now kept (fork base start `local`, as for an open PR); `lane create` keeps its rule for a stale local branch.
+
+- **A full-mode root that `workspace init` was also run at is still named a full-mode root.** Its
+  `.grip/workspace_spec.toml` made the full-mode check read it as another kind of root, so `store status` there told
+  the user to run `gr2 store init here`, and reading its sets at a revision that is not a commit returned no sets.
+  Now the tree decides: `store status` names the full-mode root and points to `gr2 status`, and the sets read refuses
+  with `root_commit_absent`. A root with a `grip.toml` is still a native root.
+
+- **The two full-mode checks agree on a full-mode root.** `workspace_mode.of_root` read only grip.toml, so it
+  called a `store init --mode full` root (no grip.toml) compat while the full-mode root check called it full; it now
+  reads such a root as full. `workspace init` still reads that root's pins (the members' real commits), and its refusal
+  of a grip.toml `mode = "full"` workspace now ends with the verb that reads it: `run gr2 status in <root> to read it`.
+
+- **`review list` and `review show` at a full-mode root refuse the same way after `workspace init`.** Before
+  `workspace init` they refuse with "does not read a full-mode root yet"; after it they said `not_bound: No review is
+  pinned`, which is false while a pin's ref is in the root's `.git`. Now they keep the full-mode sentence (exit 2,
+  `not_initialized`). Every review read there says the same (`review publish`, `receive` and `verify` with
+  `not_initialized`, `review stamp` as `not_received`); a caller that reads "nothing pinned" as an empty state
+  (`pr create --repo-path`, `store commit`) goes on as before. A workspace with a spec that is not a full-mode root
+  still refuses `not_bound` and writes nothing.
+
+- **The review verbs work at a full-mode root.** `review open`, `list`, `show` and `publish` read the root's
+  pinned reviews from its own `.git`, as `review pin` already did, instead of refusing with "does not read a full-mode
+  root yet" (this replaces the refusal described in the entry above for those four verbs; `receive`, `verify` and
+  `review stamp` are unchanged). `open` keeps its lane allocation in the root's git dir, so it writes nothing into the
+  work tree. `review merge` there refuses at its start with the full-mode sentence (exit 3). At a full-mode root `pin`
+  takes each member's base from its remote-tracking branch (the `.gitmodules` `branch`, else `main`) instead of the
+  root's pin, so a change `gr2 promote` wrote into a member can be pinned; a member with no such ref refuses by name with
+  the fetch to run. A member whose change is still committed only at the root (not promoted) is refused by name: `pin`
+  says to run `gr2 promote <member>` first, and `publish` refuses a review with `member_carried` (exit 2) instead of
+  publishing the pinned heads without that change. When the member's remote has moved past its remote-tracking branch,
+  `pin` still refuses `base_not_live_head` and now names the step: fetch the member, then promote it again onto the
+  moved tip, then pin again.
+  At a full-mode root `pin` reads each member's branch through the same reader promote and push use: `.` is the root's
+  own branch, and a branch line that starts with `-` or is not a valid branch name is refused by name, with no step
+  carrying that line printed.
+
+- **`gr2` review pin binds at a full-mode root.** At a root made by `store init --mode full`, `review pin` now binds its rows (exit 0) where it refused with "does not read a full-mode root yet": the root's own `.git` is the review store, so the bind adds one review ref and writes no `grip.toml`. The event outbox, its lock and the event cursors at such a root live under the root's git dir (`<git-dir>/grip-events/`), so no verb leaves a `.grip/` in its work tree; a native root keeps `.grip/events/`. A full-mode root that `workspace init` was also run at, and whose `.grip/events/` still holds files, refuses to read or write its events with `events_left_behind`, naming both dirs, rather than read the git dir's alone.
+
+- **A member path that leaves the root is refused when sets are read.** A hand-written `.gitmodules` or
+  `grip.toml` could name a member at `../x`, `/abs/path` or `a/../x`, and both readers kept it. Now an absolute path
+  or one with a `..` part refuses the whole read with `member_path_outside_root`, the path quoted; `a/b` stays a member.
+
+- **`store commit` refuses a staged change the store does not record.** In a root with no `.gitinclude`, a
+  file staged by hand rode into the record commit beside the pins. The commit now judges the staged diff against
+  `HEAD` and refuses, at exit 4 with the first such path and how many there are, any path it does not write itself
+  (`grip.toml`, the member gitlinks, `.gitmodules`, the field sidecar); the index is left as it was. A file the root
+  already tracks and has not changed is not judged, so an adopted root's own files still commit. The `.gitinclude`
+  refusal is unchanged.
+
+- **Two `store push` from one workspace at once no longer exits 5 while the first still holds its locks.** A push refused on a lock, with every ref on origin still at its recorded value or already at its target, tries the same leased push again every 0.25 s for up to 10 s; a ref at any other value, or a refusal that is not a lock, still exits 5 at once.
+
+- **A git timeout kills what git started, not git alone.** On POSIX, when the caller has turned git's prompts off (`GIT_TERMINAL_PROMPT=0`) or stdin is not a terminal, a timed call runs git in its own process group, and an expiry or an interrupt kills the whole group, so an upload-pack, ssh or credential helper no longer survives, reparented. ssh then cannot reach the terminal either, so a host-key or passphrase prompt fails at once instead of waiting for the timeout. A call that may prompt, and every call on Windows, keeps today's single-process kill.
+
+- **`gr2` test suite: a passed test leaves no temp dirs behind.** The isolation fixture's three dirs now live under the test's own `tmp_path`, and `tmp_path_retention_policy = "failed"` removes a passed test's `tmp_path` at its teardown, so a run no longer holds one dir tree per test until the session ends.
+
+- **`review open-project` on an unpublished head prints its refusal.** Run before the lane head was pushed, it
+  exited 1 with nothing printed; it now refuses with exit 2 and `open_refused: review mirror ... does not carry head
+  ...: publish the pinned head to the remote, or pass a local source that holds it` on stderr.
+
+- **`review pin`, `review publish` and `review blockers` read the entered lane's clone.** With a lane
+  entered, `commit` writes to the lane's clone, but all three verbs read the shared checkout: `pin` found nothing
+  to pin, `publish` refused `head_moved_since_pin`, and `blockers` resolved `--from` to the shared branch (and,
+  with no review id, matched no pin). They now read the same clone `commit` wrote to, and say so with one stderr
+  line, `gr2: reading lane <unit>/<lane> (entered)`. With no lane entered they read the shared checkout as
+  before; with several units in a lane they refuse, naming each `unit/lane`, rather than guess (`pin` and
+  `publish` as `lane_ambiguous`, exit 2; `merge` and `blockers` through their JSON receipts, and only when the
+  review id or `--from` has to be found).
+
+- **`review merge` reads an approval chain still being stamped as incomplete, not divergent.** A stamp writes
+  the chain to each member remote in turn; a merge that read it in that window, with the chain on some members and
+  none on the rest, refused `approval_chain_divergent` with no tips in its detail. A later stamp, whose new link
+  was on some members while the rest still had the link before it, read the same way. Both now refuse
+  `approvals_incomplete` with the longest tip as `expected`, name the members still missing it, and say to retry
+  once the stamp finishes. `approval_chain_divergent` is kept for two tips that are not in line, and its refusal
+  detail now carries both of them as `expected` and `observed`. With a member behind a fork, those are the two
+  tips of the fork, never the member behind it.
+
+- **`gr2 review stamp` on a PR lane refuses the PR's own author.** On a PR's review lane (the lane `review
+  checkout-pr` makes), the stamp used to accept the PR author's own approval and count it. It now refuses with exit 2
+  and `self_approval`, by the same check a pinned review uses: the approver's git `user.name` may not be the PR
+  head's author or the author of any commit in the PR's base..head. The 2.0.0a10 entry below says "As with bind
+  approvals, the name is self-declared; whether the approver wrote the PR is not checked."; its second half was
+  wrong: a bind approval refuses its author. The stamp output on a PR lane now carries `"counts_toward_merge":
+  false`: `review merge` counts only pinned-review approvals and never reads a PR-lane stamp.
 
 ## [gr2 2.0.0a12] - 2026-10-17
 

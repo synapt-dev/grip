@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
+import copy
 import dataclasses
 import fcntl
 import json
@@ -582,11 +584,44 @@ def find_unit_spec(workspace_root: Path, owner_unit: str) -> dict:
     raise SystemExit(f"unit not found in workspace spec: {owner_unit}")
 
 
+# One command's lane reads, shared by its call path: None outside a `lane_read_scope`, so nothing is
+# kept between commands (the test suite runs many in one process).
+_lane_reads: contextvars.ContextVar[dict | None] = contextvars.ContextVar("gr2_lane_reads", default=None)
+
+
+@contextlib.contextmanager
+def lane_read_scope():
+    """Read each lane record and native member set once for the enclosed command.
+
+    A lane record is keyed by its text, so a rewrite inside the scope is read fresh; native members are
+    keyed by the lane root alone, so a scope must not move a native lane root's HEAD."""
+    if _lane_reads.get() is not None:
+        yield
+        return
+    token = _lane_reads.set({})
+    try:
+        yield
+    finally:
+        _lane_reads.reset(token)
+
+
 def load_lane_doc(workspace_root: Path, owner_unit: str, lane_name: str) -> dict:
     path = lane_file(workspace_root, owner_unit, lane_name)
     if not path.exists():
         raise SystemExit(f"lane not found: {owner_unit}/{lane_name}")
-    doc = tomllib.loads(path.read_text())
+    text = path.read_text()
+    reads = _lane_reads.get()
+    key = ("doc", str(path), text)
+    if reads is not None and key in reads:
+        return copy.deepcopy(reads[key])
+    doc = _load_lane_doc_text(workspace_root, owner_unit, lane_name, text)
+    if reads is not None:
+        reads[key] = copy.deepcopy(doc)
+    return doc
+
+
+def _load_lane_doc_text(workspace_root: Path, owner_unit: str, lane_name: str, text: str) -> dict:
+    doc = tomllib.loads(text)
     members = native_lane_members(workspace_root, doc)
     if members is not None:
         doc["repos"] = [m["name"] for m in members]
@@ -609,6 +644,17 @@ def native_lane_members(workspace_root: Path, doc: dict) -> list[dict[str, str]]
     root = canonicalize_workspace_path(workspace_root, doc["checkout_root"], field_name="lane.checkout_root")
     if not (root / ".git").exists():
         return None
+    reads = _lane_reads.get()
+    key = ("native", str(root))
+    if reads is not None and key in reads:
+        return copy.deepcopy(reads[key])
+    members = _read_native_lane_members(root)
+    if reads is not None:
+        reads[key] = copy.deepcopy(members)
+    return members
+
+
+def _read_native_lane_members(root: Path) -> list[dict[str, str]]:
     from gr2.python_cli import grip_cli
 
     top = gitops.git(root, "rev-parse", "--show-toplevel")
@@ -1053,25 +1099,8 @@ def _origin_default_branch(repo_path: Path, url: str | None = None) -> str | Non
             return ref.split("/", 1)[1]
     if not url:
         return None
-    remote = gitops.git(
-        repo_path, "ls-remote", "--symref", "--", url, "HEAD", timeout=_LS_REMOTE_TIMEOUT_SECONDS
-    )
-    if remote.returncode != 0:
-        # A git that never returned is the same answer as a git that refused:
-        # "cannot tell". The bound above is what makes that reachable at all — an
-        # origin that accepts and says nothing used to block the verb outright.
-        return None
-    for line in remote.stdout.splitlines():
-        if line.startswith("ref:") and line.rstrip().endswith("HEAD"):
-            ref = line.split()[1]
-            # Strip the PREFIX, never split on every slash: a default branch whose
-            # name contains one (`release/1.x`) came back as its last segment, so the
-            # guard compared the requested branch against a string the origin never
-            # reported and the no-isolation lane was created in silence.
-            if not ref.startswith("refs/heads/"):
-                return None
-            return ref.removeprefix("refs/heads/")
-    return None
+    # Bounded: an origin that accepts and never replies is "cannot tell", the same as one that refuses.
+    return gitops.remote_head_branch(repo_path, url, timeout=_LS_REMOTE_TIMEOUT_SECONDS)
 
 
 def _lane_branch_refusal(workspace_root: Path, spec: dict, repo: str, branch: str) -> str | None:
@@ -1354,7 +1383,7 @@ def bind_bound_lane(
         raise SystemExit(
             f"bind refuses: base {base!r} is not a full 40-hex commit sha"
         )
-    if gitops.git(resolved, "merge-base", "--is-ancestor", base, current_head).returncode != 0:
+    if gitops.is_ancestor(resolved, base, current_head, via_cwd=True) is not True:
         raise SystemExit(
             f"bind refuses: base {base} is not an ancestor of the worktree head {current_head} "
             "(not a commit, or head does not descend from it); it cannot bound the reviewed range"
@@ -1434,7 +1463,7 @@ def pr_create_bound_lane(
             or receipt.get("repo") != identity or receipt.get("lane_kind") != "bound"
             or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in (base, head))
             or head != lane_doc.get("bound_head")
-            or gitops.git(resolved, "merge-base", "--is-ancestor", base, head).returncode != 0):
+            or gitops.is_ancestor(resolved, base, head, via_cwd=True) is not True):
         raise SystemExit("pr create refuses: review receipt does not match the bound worktree identity/range")
     if base == head:
         raise SystemExit(
@@ -1792,6 +1821,7 @@ def create_review_lane(args: argparse.Namespace) -> int:
         pr_associations=[association],
     )
     create_lane(create_args)
+    args.created_lane_file = getattr(create_args, "created_lane_file", None)
     print(f"created review lane {args.owner_unit}/{lane_name} for {association}")
     return 0
 

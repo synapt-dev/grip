@@ -568,7 +568,8 @@ def test_pr_command_group_exists_in_python_cli() -> None:
     assert "create" in result.stdout
     assert "status" in result.stdout
     assert "merge" in result.stdout
-    assert "checks" in result.stdout
+    # `pr checks` is plumbing since the help surface split: listed by `gr2 help -a`.
+    assert "gr2 pr checks " in runner.invoke(app, ["help", "-a"]).stdout
 
 
 def test_pr_commands_route_through_platform_adapter(tmp_path: Path, monkeypatch) -> None:
@@ -653,7 +654,12 @@ def test_pr_commands_route_through_platform_adapter(tmp_path: Path, monkeypatch)
     assert result.exit_code == 0
     assert any(kind == "checks" for kind, _ in calls)
 
-    result = runner.invoke(app, ["pr", "merge", str(workspace_root), "atlas", "feat-auth", "--json"])
+    pin = "a" * 40
+    monkeypatch.setattr(app_module.pr_ops, "host_pr_head_oid", lambda root, number, *, remote="origin": pin)
+    result = runner.invoke(
+        app,
+        ["pr", "merge", str(workspace_root), "atlas", "feat-auth", "--json", "--head", f"app={pin}"],
+    )
     assert result.exit_code == 0
     assert ("merge", ("app", 42, MergeMethod.SQUASH)) in calls
 
@@ -668,9 +674,11 @@ def test_pr_commands_route_through_platform_adapter(tmp_path: Path, monkeypatch)
             "--method",
             "rebase",
             "--json",
+            "--head",
+            f"app={pin}",
         ],
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert ("merge", ("app", 42, MergeMethod.REBASE)) in calls
 
 
@@ -1004,8 +1012,8 @@ def test_pr_merge_reports_partial_failure_and_preserves_state(tmp_path: Path, mo
                 raise AdapterError("merge conflict")
             return _merge_receipt(repo, number, method)
 
-        def pr_status(self, repo: str, number: int) -> PRStatus:  # pragma: no cover
-            raise AssertionError("pr_status should not be called")
+        def pr_status(self, repo: str, number: int) -> PRStatus:
+            return PRStatus(ref=PRRef(repo=repo, number=number), state="OPEN")
 
         def list_prs(self, repo: str, *, head_branch: str | None = None) -> list[PRRef]:  # pragma: no cover
             return []
@@ -1015,7 +1023,10 @@ def test_pr_merge_reports_partial_failure_and_preserves_state(tmp_path: Path, mo
 
     monkeypatch.setattr(app_module.platform_ops, "get_platform_adapter", lambda name="github": FakeAdapter())
 
-    result = runner.invoke(app, ["pr", "merge", str(workspace_root), "atlas", "feat-router", "--json"])
+    pin = "b" * 40
+    monkeypatch.setattr(app_module.pr_ops, "host_pr_head_oid", lambda root, number, *, remote="origin": pin)
+    pins = [arg for repo in ("app", "api", "web") for arg in ("--head", f"{repo}={pin}")]
+    result = runner.invoke(app, ["pr", "merge", str(workspace_root), "atlas", "feat-router", "--json", *pins])
     assert result.exit_code == 1
     payload = json.loads(result.stdout)
     assert payload["status"] == "partial_failure"

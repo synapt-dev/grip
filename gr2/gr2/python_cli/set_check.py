@@ -41,8 +41,8 @@ def judge_set_records(rows: Sequence[Mapping], review: str, expected_set_id: str
     Without expected_set_id only the review is compared (a reader holding one record and no workspace); the merge gate
     always passes the set identity it computed from the review's own rows."""
     named = [r for r in rows if r.get("name") == SET_CHECK_NAME]
-    mine = [r for r in named if r.get("review") == review
-            and (expected_set_id is None or r.get("set_id") == expected_set_id)]
+    mine = check_records.newest([r for r in named if r.get("review") == review
+                                 and (expected_set_id is None or r.get("set_id") == expected_set_id)])
     if not mine:
         if named:
             return "stale", "a set record exists at this head but not for this review and set"
@@ -61,12 +61,12 @@ def judge_plain_check(rows: Sequence[Mapping], name: str, review: str, expected_
     Without set evidence, the member's own X records (no review field) decide X exactly as a single member's would."""
     named = [r for r in rows if r.get("name") == name]
     scoped = [r for r in named if "review" in r or "set_id" in r]
-    mine = [r for r in scoped if r.get("review") == review and r.get("set_id") == expected_set_id]
+    mine = check_records.newest([r for r in scoped if r.get("review") == review and r.get("set_id") == expected_set_id])
     if mine:
         if any(r.get("result") != "pass" for r in mine):
             return "fail", f"the {name} check failed as a set at these heads", "set"
         return "pass", "required_checks_pass", "set"
-    own = [r for r in named if r not in scoped]
+    own = check_records.newest([r for r in named if r not in scoped])
     if any(r.get("result") != "pass" for r in own):
         return "fail", "required_check_failed", "member"
     if own:
@@ -117,7 +117,9 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
         verified = grip.verify_review_commit(workspace, review_id)
         if verified.get("tree_matches") is not True:
             raise check_records.CheckRefused("bind_verification_failed: stored tree does not match")
-        view = grip.show_review_commit(workspace, review_id)
+        # resolved once: every read below (per member too) reuses the bind's id, tree and layout
+        facts = grip.bind_facts(workspace, review_id)
+        view = grip.show_review_commit(workspace, review_id, facts=facts)
     except (grip.GripInitError, grip.GripCorruptError, grip.GripReviewRefused, RuntimeError, OSError, ValueError,
             KeyError, subprocess.SubprocessError) as exc:
         raise check_records.CheckRefused(f"bind_unreadable: {type(exc).__name__}: {exc}") from exc
@@ -148,7 +150,7 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
         repos[m["key"]] = repo
     sid = set_id(members)
     try:
-        grip.require_reconstructable(workspace, review_id, keys)
+        grip.require_reconstructable(workspace, review_id, keys, facts=facts)
     except grip.GripReviewRefused as exc:
         raise check_records.CheckRefused(f"set_not_reconstructable: {exc}") from exc
 
@@ -158,7 +160,7 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
         reproduced: dict[str, str] = {}
         for key in keys:
             try:
-                res = grip.reconstruct_review_lane(workspace, review_id, key, lane / key)
+                res = grip.reconstruct_review_lane(workspace, review_id, key, lane / key, facts=facts)
             except grip.GripReviewRefused as exc:
                 raise check_records.CheckRefused(f"set_not_reconstructable: {key}: {exc}") from exc
             before[key] = res["reconstructed_head"]

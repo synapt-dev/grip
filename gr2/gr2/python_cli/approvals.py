@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tomllib
@@ -25,14 +26,30 @@ SCHEMA = approval_schema.PACKAGE
 class ApprovalRefused(RuntimeError):
     """A named refusal. `next_step`, when set, is the printed next line for the operator."""
 
-    def __init__(self, message: str, next_step: str | None = None) -> None:
+    def __init__(self, message: str, next_step: str | None = None, expected: str | None = None,
+                 observed: str | None = None) -> None:
         super().__init__(message)
         self.next_step = next_step
+        self.expected, self.observed = expected, observed
+
+
+#: The chain is read as the commits really are: a local graft or replace object could make two links each other's
+#: ancestor, a cycle no pushed chain can hold, so they are off for every read through _run (and the commit-graph
+#: with them); _git reads through it, and so does pr_head_approvals' read of the chain tip. The gitops reads left
+#: outside it: the `cat-file -e` presence check (a replace object there can at most cause an extra fetch, and the
+#: head is then read through _git); the `fetch` it gates (a transfer, which reads no chain link); the lane's
+#: `rev-parse HEAD` (it resolves a ref and peels nothing, and a replace object never changes a ref); and the
+#: lane's approver name, read by grip.review_author_name (an identity, not history).
+_TRUE_HISTORY = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+
+
+def _run(repo: Path, *args: str, **kw) -> subprocess.CompletedProcess:
+    return gitops.run(repo, "-c", "core.commitGraph=false", *args, env={**os.environ, **_TRUE_HISTORY}, **kw)
 
 
 def _git(repo: Path, *args: str, data: str | None = None, raw: bool = False) -> str:
     try:
-        p = gitops.run(repo, *args, input=data, timeout=60, raise_timeout=True)
+        p = _run(repo, *args, input=data, timeout=60, raise_timeout=True)
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ApprovalRefused(f"approval_unmeasurable: {type(exc).__name__}") from exc
     if p.returncode:
@@ -59,7 +76,8 @@ def _bind_record(workspace: Path, rid: str) -> dict:
     from . import review_field_tree as fd
     tree = _git(workspace, "rev-parse", rid + "^{tree}")
     try:
-        wire = fd.to_protobuf(workspace, tree)
+        with fd.BatchReader(workspace) as reader:
+            wire = fd.to_protobuf(workspace, tree, reader)
         occurrences = [{"number": n, "wire_type": wt,
                         "payload": base64.b64encode(payload).decode("ascii")}
                        for n, wt, payload in fd.fields(wire)]
@@ -169,8 +187,17 @@ def review_open_lane(lane: Path) -> tuple[Path, str, dict[str, Path]] | None:
     return Path(marker["workspace_root"]).resolve(), marker["gr_commit"], members
 
 
-def _context(workspace: Path, review_id: str, member_dirs: dict[str, Path] | None = None) -> tuple[dict, set[str]]:
-    """`member_dirs` (key -> checkout) reads the members from a review lane instead of the workspace's own clones."""
+def _context(workspace: Path, review_id: str, member_dirs: dict[str, Path] | None = None,
+             merged: frozenset[str] = frozenset(), approver: str | None = None, *, check_base: bool = True) -> tuple[dict, set[str]]:
+    """`member_dirs` (key -> checkout) reads the members from a review lane instead of the workspace's own clones.
+    `merged` names members the merge gate measured as already merged into their target: their base moved by their
+    own merge, so it is not read as a moved base.
+
+    With `approver` (a stamp), the refusals that need only the bind come before any member checkout is read: the
+    bind's own author stamping, then a moved base (one remote read per member, in bind order; only the refused
+    member's checkout is read, for the already-on-target case). A commit author stamping needs each member's
+    head, so the caller refuses it after the loop. Without it (a count), every local refusal comes first.
+    `check_base=False` skips the moved-base refusal, for reading an older pin's stamps."""
     from . import merge_gate
     workspace = workspace.resolve()
     if merge_gate._toplevel(workspace) != workspace or not merge_gate._store_inside(workspace, workspace):
@@ -184,60 +211,104 @@ def _context(workspace: Path, review_id: str, member_dirs: dict[str, Path] | Non
     # Older binds have no author field; their immutable Git author is the fallback.
     author = view.get("author") or _git(workspace, "show", "-s", "--format=%an", rid)
     authors = {author}
-    members = []
-    root = workspace.resolve()
+    if approver is not None:
+        _refuse_self_approval(approver, authors)
+        _refuse_moved_bases(workspace, view, merged, rid,
+                            lambda m: _member_repo(workspace, view, m, member_dirs, rid))
+    members, repos = [], {}
     for m in view["members"]:
-        if member_dirs is not None:
-            repo = member_dirs.get(m["key"])
-            if repo is None:
-                keys = [r["key"] for r in view["members"]]
-                from . import next_steps
-                raise ApprovalRefused(
-                    f"approval_lane_partial: this lane holds {', '.join(sorted(member_dirs))}; the review has "
-                    f"{', '.join(keys)}",
-                    next_step=f"next: open the whole review and stamp that lane: gr2 review open {next_steps._shown(workspace)} "
-                              f"{next_steps._shown('gr:' + rid)} --lane-dir <new-lane>, then gr2 review stamp <new-lane>")
-            if merge_gate._toplevel(repo) != repo.resolve():
-                raise ApprovalRefused(f"approval_member_repo_mismatch: {m['key']}")
-            repo = repo.resolve()
-        else:
-            repo = (root / m["path"]).resolve()
-            if not repo.is_relative_to(root) or merge_gate._toplevel(repo) != repo or not merge_gate._store_inside(repo, root):
-                raise ApprovalRefused(f"approval_member_repo_mismatch: {m['key']}")
-        # A reviewer's clone made before the head was pushed does not hold it, so the exact reviewed head is
-        # fetched from the member remote the review names (the remote the approval chain is read from below).
-        # Only when that remote cannot serve it: a named refusal with the next step, not a raw `unknown revision`.
-        if gitops.run(repo, "cat-file", "-e", f"{m['head']}^{{commit}}").returncode:
-            gitops.run(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", m["remote"], m["head"],
-                       timeout=60)
-        try:
-            _git(repo, "cat-file", "-t", f"{m['head']}^{{commit}}")
-        except ApprovalRefused:
-            from . import next_steps
-            raise ApprovalRefused(f"head_not_fetched: {m['key']}",
-                                  next_steps.head_not_fetched(str(repo), m["remote"], m["head"], str(workspace),
-                                                              "gr:" + rid)) from None
+        repo = _member_repo(workspace, view, m, member_dirs, rid)
         actual_tree = _git(repo, "rev-parse", f"{m['head']}^{{tree}}")
         tree = measured[m["key"]].get("head_tree", actual_tree)
         if actual_tree != tree:
             raise ApprovalRefused(f"approval_head_tree_unmeasurable: {m['key']}")
         authors.update(_git(repo, "log", "--format=%an", f"{m['base']}..{m['head']}").splitlines())
         members.append({"key": m["key"], "remote": m["remote"], "head_commit": m["head"], "head_tree": tree})
-    # Every local refusal comes first; then one remote read per member, before any approval is pushed.
-    for m in view["members"]:
-        _refuse_moved_base(workspace, m["key"], m["remote"], m["base"], "gr:" + rid)
+        repos[m["key"]] = repo
+    # A count: every local refusal comes first; then one remote read per member, before any approval is pushed.
+    if approver is None and check_base:
+        _refuse_moved_bases(workspace, view, merged, rid, lambda m: repos[m["key"]])
     return {"review_id": "gr:" + rid, "author": author, "members": members}, authors
 
 
-def _refuse_moved_base(workspace: Path, key: str, remote: str, base: str, review: str) -> None:
+def _refuse_moved_bases(workspace: Path, view: dict, merged: frozenset[str], rid: str, checkout) -> None:
+    """One remote read per member not in `merged`, in bind order. A member whose head is already on its target is
+    half of a half-landed review, which the merge reads as already_merged and finishes; only when EVERY member's
+    head is in does nothing remain to stamp for. Every other refusal raises at once. `checkout(m)` gives the
+    member's checkout, read only when its base has moved."""
+    landed, waiting = None, False
+    for m in view["members"]:
+        if m["key"] in merged:
+            continue
+        try:
+            _refuse_moved_base(workspace, m["key"], m["remote"], m["base"], "gr:" + rid, lambda m=m: checkout(m),
+                               m["head"])
+        except ApprovalRefused as exc:
+            if not str(exc).startswith("head_already_on_target"):
+                raise
+            landed = landed or exc
+            continue
+        waiting = True
+    if landed and not waiting:
+        raise landed
+
+
+def _member_repo(workspace: Path, view: dict, m: dict, member_dirs: dict[str, Path] | None, rid: str) -> Path:
+    """The member's checkout (the lane's, else the workspace's own clone), holding the reviewed head."""
+    from . import merge_gate
+    root = workspace.resolve()
+    if member_dirs is not None:
+        repo = member_dirs.get(m["key"])
+        if repo is None:
+            keys = [r["key"] for r in view["members"]]
+            from . import next_steps
+            raise ApprovalRefused(
+                f"approval_lane_partial: this lane holds {', '.join(sorted(member_dirs))}; the review has "
+                f"{', '.join(keys)}",
+                next_step=f"next: open the whole review and stamp that lane: gr2 review open {next_steps._shown(workspace)} "
+                          f"{next_steps._shown('gr:' + rid)} --lane-dir <new-lane>, then gr2 review stamp <new-lane>")
+        if merge_gate._toplevel(repo) != repo.resolve():
+            raise ApprovalRefused(f"approval_member_repo_mismatch: {m['key']}")
+        repo = repo.resolve()
+    else:
+        repo = (root / m["path"]).resolve()
+        if not repo.is_relative_to(root) or merge_gate._toplevel(repo) != repo or not merge_gate._store_inside(repo, root):
+            raise ApprovalRefused(f"approval_member_repo_mismatch: {m['key']}")
+    # A reviewer's clone made before the head was pushed does not hold it, so the exact reviewed head is
+    # fetched from the member remote the review names (the remote the approval chain is read from below).
+    # Only when that remote cannot serve it: a named refusal with the next step, not a raw `unknown revision`.
+    if gitops.run(repo, "cat-file", "-e", f"{m['head']}^{{commit}}").returncode:
+        gitops.run(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", m["remote"], m["head"],
+                   timeout=60)
+    try:
+        _git(repo, "cat-file", "-t", f"{m['head']}^{{commit}}")
+    except ApprovalRefused:
+        from . import next_steps
+        raise ApprovalRefused(f"head_not_fetched: {m['key']}",
+                              next_steps.head_not_fetched(str(repo), m["remote"], m["head"], str(workspace),
+                                                          "gr:" + rid)) from None
+    return repo
+
+
+def _refuse_moved_base(workspace: Path, key: str, remote: str, base: str, review: str, checkout, head: str) -> None:
     """Refuse a stamp the merge could never count: a merge needs its target at the reviewed base, so when no branch
     on the member's remote still sits at that base, the target has moved and the review needs a new pin. Read
     before any approval is pushed. Any branch at the base passes (a review may target a branch other than the
-    default), so a stale branch left at the base lets the stamp through; the merge still refuses that case."""
+    default), so a stale branch left at the base lets the stamp through; the merge still refuses that case.
+    `checkout` is the member's checkout or a callable returning it; it is read only when the base has moved."""
     if remote.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in remote):
         raise ApprovalRefused("approval_remote_invalid")
     default, at_base, tips = None, False, {}
-    for line in _git(workspace, "ls-remote", "--symref", "--", remote, "HEAD", "refs/heads/*").splitlines():
+    try:
+        listing = _git(workspace, "ls-remote", "--symref", "--", remote, "HEAD", "refs/heads/*", raw=True)
+    except ApprovalRefused:
+        # git's own message can carry the remote as written (a path or scp-style address is echoed unredacted),
+        # so the refusal names the member and the next line shows the remote only when it holds no credential.
+        from . import next_steps
+        shown = None if grip.url_has_credentials(remote) else remote
+        raise ApprovalRefused(f"approval_remote_unreadable: {key}",
+                              next_steps._stamp_remote_unreadable(shown, review)) from None
+    for line in listing.split("\n"):
         left, _, ref = line.partition("\t")
         if left.startswith("ref: refs/heads/") and ref == "HEAD":
             default = left.removeprefix("ref: refs/heads/")
@@ -249,8 +320,38 @@ def _refuse_moved_base(workspace: Path, key: str, remote: str, base: str, review
     from . import next_steps
     branch = default or "<target branch>"
     now = f" ({branch} is now {tips[branch][:12]})" if branch in tips else ""
+    # A writer moved the target to the reviewed head or past it with no merge commit: the work is already in, and
+    # update would pin this same head again and refuse head_already_on_remote. Only a tip held here and proved to
+    # hold the head reads so; a failed read or a tip not fetched (is_ancestor None) keeps base_moved.
+    tip, on_target = tips.get(branch), False
+    if tip and tip != head:
+        try:
+            on_target = gitops.is_ancestor(checkout() if callable(checkout) else checkout, head, tip) is True
+        except ApprovalRefused:
+            on_target = False
+    if tip and (tip == head or on_target):
+        raise ApprovalRefused(f"head_already_on_target: {key}: the reviewed head {head} is already in {branch} at {tip}",
+                              next_steps._nothing_to_merge())
     raise ApprovalRefused(f"base_moved: {key}: no branch on its remote is at the reviewed base {base[:12]}{now}",
                           next_steps._stamp_base_moved(branch, review))
+
+
+def _remote_git(workspace: Path, key: str, reason: str, *args: str) -> str:
+    """git against a member remote: a failure names the member, never git's stderr, which echoes the remote as written
+    (a path or an unredacted credential). The refusal is raised after the except block, so git's refusal is not kept on
+    it as __context__ either (`from None` only hides the context from printed tracebacks)."""
+    try:
+        return _git(workspace, *args, raw=True)
+    except ApprovalRefused:
+        pass
+    raise ApprovalRefused(f"{reason}: {key}")
+
+
+def _remote_keys(root: dict) -> dict[str, str]:
+    keys = {}
+    for m in root["members"]:
+        keys.setdefault(m["remote"], m["key"])
+    return keys
 
 
 def _remote_tips(workspace: Path, root: dict) -> dict[str, str | None]:
@@ -260,7 +361,7 @@ def _remote_tips(workspace: Path, root: dict) -> dict[str, str | None]:
         remote = m["remote"]
         if remote.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in remote):
             raise ApprovalRefused("approval_remote_invalid")
-        lines = _git(workspace, "ls-remote", "--", remote, ref).splitlines()
+        lines = _remote_git(workspace, m["key"], "approval_remote_unreadable", "ls-remote", "--", remote, ref).split("\n")
         hits = [line.split("\t")[0] for line in lines if line.split("\t")[-1] == ref]
         if len(hits) > 1:
             raise ApprovalRefused("approval_chain_unmeasurable")
@@ -269,7 +370,8 @@ def _remote_tips(workspace: Path, root: dict) -> dict[str, str | None]:
         if tip:
             temporary = "refs/dev.synapt.grip/__approval_transfers__/" + uuid.uuid4().hex
             try:
-                _git(workspace, "fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--", remote, f"{ref}:{temporary}")
+                _remote_git(workspace, m["key"], "approval_remote_unreadable",
+                            "fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--", remote, f"{ref}:{temporary}")
                 if _git(workspace, "rev-parse", temporary) != tip:
                     raise ApprovalRefused("approval_chain_moved")
             finally:
@@ -287,7 +389,7 @@ def _unique_pairs(pairs):
 
 
 def _read_link(workspace: Path, commit: str) -> dict:
-    entries = _git(workspace, "ls-tree", commit).splitlines()
+    entries = [e for e in _git(workspace, "ls-tree", "-z", commit, raw=True).split("\0") if e]
     if len(entries) != 1 or not re.fullmatch(r"100644 blob [0-9a-f]{40}\tapproval\.json", entries[0]):
         raise ApprovalRefused("approval_chain_broken: expected only plain approval.json")
     text = _git(workspace, "show", f"{commit}:approval.json", raw=True)
@@ -298,6 +400,18 @@ def _read_link(workspace: Path, commit: str) -> dict:
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise ApprovalRefused("approval_chain_broken: invalid JSON") from exc
     return record
+
+
+def check_approver_name(name) -> None:
+    """The one approver-name rule: a pinned link and a checkout-pr stamp refuse the same names, the same way."""
+    if not isinstance(name, str) or not name or name != name.strip() or gitops.unsafe_in_name(name):
+        raise ApprovalRefused("approval_chain_broken: invalid approver name")
+
+
+def _refuse_self_approval(name: str, authors: set[str], next_step: str | None = None) -> None:
+    """The one self-approval rule: an approver may not be the author or any commit author in the reviewed range."""
+    if name in authors:
+        raise ApprovalRefused("self_approval", next_step=next_step)
 
 
 def _validate_link(record: dict, root: dict, authors: set[str]) -> str:
@@ -312,10 +426,8 @@ def _validate_link(record: dict, root: dict, authors: set[str]) -> str:
     if not isinstance(identity, dict) or set(identity) != {"name", "key_id"}:
         raise ApprovalRefused("approval_chain_broken: approver fields")
     name = identity["name"]
-    if not isinstance(name, str) or not name or name != name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
-        raise ApprovalRefused("approval_chain_broken: invalid approver name")
-    if name in authors:
-        raise ApprovalRefused("self_approval")
+    check_approver_name(name)
+    _refuse_self_approval(name, authors)
     if "sig" in record or identity["key_id"] != "" or record.get("keyring_tip", "") != "":
         raise ApprovalRefused("approval_signed_unsupported")
     if not isinstance(record["prev"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["prev"]):
@@ -360,35 +472,64 @@ def _reconcile(workspace: Path, root: dict, authors: set[str], tips: dict[str, s
         _walk(workspace, root, authors, tip)
     if not candidates:
         return None
-    longest = []
-    for candidate in candidates:
-        ancestors = set(_git(workspace, "rev-list", candidate).splitlines())
-        if all(tip is None or tip in ancestors for tip in tips.values()):
-            longest.append(candidate)
+    longest = _longest(workspace, tips)
     if len(longest) != 1:
         raise ApprovalRefused("approval_chain_divergent: " + canonical(tips))
     tip = longest[0]
     ref = PREFIX + root["review_id"].removeprefix("gr:")
+    keys = _remote_keys(root)
     for remote, old in tips.items():
         if old != tip:
-            _git(workspace, "push", f"--force-with-lease={ref}:{old or ''}", "--", remote, f"{tip}:{ref}")
+            _remote_git(workspace, keys[remote], "approval_remote_push_refused",
+                        "push", f"--force-with-lease={ref}:{old or ''}", "--", remote, f"{tip}:{ref}")
     measured = _remote_tips(workspace, root)
     if set(measured.values()) != {tip}:
         raise ApprovalRefused("approval_chain_divergent: " + canonical(measured))
     return tip
 
 
-def count_approvals(workspace: Path, review_id: str, member_dirs: dict[str, Path] | None = None) -> dict:
-    root, authors = _context(workspace, review_id, member_dirs)
+def _ancestors(workspace: Path, tip: str) -> set[str]:
+    return set(_git(workspace, "rev-list", tip).splitlines())
+
+
+def _longest(workspace: Path, tips: dict[str, str | None]) -> list[str]:
+    """The present tips every other present tip is an ancestor of: one for a linear chain, none for a fork."""
+    present = set(tips.values()) - {None}
+    return [c for c in present if present <= _ancestors(workspace, c)]
+
+
+def _refuse_split(workspace: Path, root: dict, tips: dict[str, str | None]) -> None:
+    """Refuse remote tips that are not one chain. Members with no chain, or behind on it, while every present tip is
+    an ancestor of one tip are a stamp still landing (incomplete); two tips not in line are a fork (divergent),
+    named by the first two tips that are not an ancestor of another present tip."""
+    present = list(dict.fromkeys(tip for tip in tips.values() if tip))
+    longest = _longest(workspace, tips)
+    if len(longest) == 1:
+        keys = {m["remote"]: m["key"] for m in root["members"]}
+        missing = [keys.get(remote, remote) for remote, tip in tips.items() if tip != longest[0]]
+        on = len(tips) - len(missing)
+        raise ApprovalRefused(f"approvals_incomplete: the approval chain at {longest[0][:12]} is on {on} of "
+                              f"{len(tips)} members, not yet on {', '.join(missing)}", expected=longest[0])
+    ancestry = {tip: _ancestors(workspace, tip) for tip in present}
+    heads = [tip for tip in present if not any(tip in ancestry[other] for other in present if other != tip)]
+    if len(heads) < 2:
+        raise ApprovalRefused("approval_chain_divergent: " + canonical(tips))
+    raise ApprovalRefused("approval_chain_divergent: " + canonical(tips), expected=heads[0], observed=heads[1])
+
+
+def count_approvals(workspace: Path, review_id: str, member_dirs: dict[str, Path] | None = None,
+                    merged: frozenset[str] = frozenset(), *, check_base: bool = True) -> dict:
+    root, authors = _context(workspace, review_id, member_dirs, merged, check_base=check_base)
     tips = _remote_tips(workspace, root)
     if len(set(tips.values())) != 1:
-        raise ApprovalRefused("approval_chain_divergent: " + canonical(tips))
+        _refuse_split(workspace, root, tips)
     tip = next(iter(tips.values()))
     links = _walk(workspace, root, authors, tip)
     current = _remote_tips(workspace, root)
     if current != tips:
-        raise ApprovalRefused("approval_chain_divergent: " + canonical(current) if len(set(current.values())) != 1
-                              else "approval_chain_moved: retry the measurement")
+        if len(set(current.values())) != 1:
+            _refuse_split(workspace, root, current)
+        raise ApprovalRefused("approval_chain_moved: retry the measurement")
     distinct = {link["approver"]: link for link in links}
     return {"review_id": root["review_id"], "tip": tip, "count": len(distinct), "links": list(distinct.values()), "signed": False}
 
@@ -396,12 +537,15 @@ def count_approvals(workspace: Path, review_id: str, member_dirs: dict[str, Path
 def approve(workspace: Path, review_id: str | None = None, member_dirs: dict[str, Path] | None = None) -> dict:
     workspace = workspace.resolve()
     rid = review_id.removeprefix("gr:") if review_id else current_review(workspace)
-    root, authors = _context(workspace, rid, member_dirs)
-    name = _git(workspace, "config", "user.name")
+    name = grip.review_author_name(workspace)
     if not name.strip():
-        raise ApprovalRefused("approval_identity_missing")
-    if name in authors:
-        raise ApprovalRefused("self_approval")
+        raise ApprovalRefused("approval_identity_missing: neither GIT_AUTHOR_NAME nor the workspace user.name is set")
+    try:
+        check_approver_name(name)
+    except ApprovalRefused:
+        raise ApprovalRefused("approval_identity_invalid: invalid approver name") from None
+    root, authors = _context(workspace, rid, member_dirs, frozenset(), name)
+    _refuse_self_approval(name, authors)
     tips = _remote_tips(workspace, root)
     tip = _reconcile(workspace, root, authors, tips)
     _walk(workspace, root, authors, tip)
@@ -414,50 +558,81 @@ def approve(workspace: Path, review_id: str | None = None, member_dirs: dict[str
     tree = _git(workspace, "mktree", data=f"100644 blob {blob}\tapproval.json\n")
     commit = _git(workspace, "commit-tree", tree, "-p", tip or rid, "-m", "Approve " + root["review_id"])
     ref = PREFIX + rid
+    keys = _remote_keys(root)
     for remote in tips:
         old = tip
-        _git(workspace, "push", f"--force-with-lease={ref}:{old or ''}", "--", remote, f"{commit}:{ref}")
+        _remote_git(workspace, keys[remote], "approval_remote_push_refused",
+                    "push", f"--force-with-lease={ref}:{old or ''}", "--", remote, f"{commit}:{ref}")
     _git(workspace, "update-ref", ref, commit)
     return count_approvals(workspace, rid, member_dirs)
 
 
 def since_my_stamp(workspace: Path, review_id: str) -> dict:
-    """What moved since this reviewer's newest stamp: the reviewer is the workspace's Git user.name (the identity
+    """What moved since this reviewer's newest stamp: the reviewer is grip.review_author_name (the identity
     `approve` writes), the stamp the newest by created_at on any pin sharing a member key with this one. Per member:
-    the stamped and current heads, the commits and the changed paths between them. Reads; writes no ref."""
+    the stamped and current heads, the commits and the changed paths between them. Each member is measured from my
+    newest stamp on a pin holding that member, and its row names that pin and stamp time (stamped_review, stamped_at;
+    None when I have none); an older pin is read even after its base moved. Reads; writes no ref."""
     workspace = workspace.resolve()
     rid = review_id.removeprefix("gr:")
-    name = _git(workspace, "config", "user.name")
+    name = grip.review_author_name(workspace)
     current = {m["key"]: m for m in grip.show_review_commit(workspace, rid)["members"]}
-    stamps = []
+    stamps, skipped = [], []
     for pin, _ in grip.list_review_binds(workspace):
-        pinned = {m["key"]: m for m in grip.show_review_commit(workspace, pin)["members"]}
+        try:  # one unreadable bind in the store must not refuse every other review's read; it is named instead
+            pinned = {m["key"]: m for m in grip.show_review_commit(workspace, pin)["members"]}
+        except grip.GripCorruptError as exc:
+            skipped.append({"review_id": "gr:" + pin, "reason": str(exc)})
+            continue
         if not set(pinned) & set(current):
             continue
-        for link in count_approvals(workspace, pin)["links"]:
+        for link in count_approvals(workspace, pin, check_base=False)["links"]:
             if link["approver"] == name:
                 stamps.append((_read_link(workspace, link["commit"])["created_at"], pin, pinned))
     result = {"review_id": "gr:" + rid, "approver": name}
+    if skipped:  # an answer measured from an older stamp must not present itself as the newest
+        result |= {"skipped": skipped, "since_may_be_older": True,
+                   "since_may_be_older_reason": "an unreadable bind may hold a newer stamp of yours"}
     if not stamps:
         return {**result, "refused": f"no_stamp: {name} has no stamp on any pin for these members"}
     at, pin, pinned = max(stamps, key=lambda s: s[0])
     members = []
     for key, m in sorted(current.items()):
-        then, now = (pinned.get(key) or {}).get("head"), m["head"]
-        row = {"key": key, "stamped_head": then, "current_head": now, "changed": then != now,
+        mine = [s for s in stamps if key in s[2]]  # my stamps on this member, not only on the newest pin
+        own = max(mine, key=lambda s: s[0]) if mine else None
+        was = own[2][key] if own else {}
+        then, now = was.get("head"), m["head"]
+        row = {"key": key, "stamped_review": "gr:" + own[1] if own else None, "stamped_at": own[0] if own else None,
+               "stamped_head": then, "current_head": now, "changed": then != now,
                "range": None, "commits": [], "paths": []}
         repo = (workspace / m["path"]).resolve()
         if then is None:  # not in the stamped pin: everything this pin reviews is new to the reviewer
             row["paths"] = sorted(m["files"] or [])
         elif then != now:
-            if gitops.run(repo, "merge-base", "--is-ancestor", then, now).returncode == 0:
+            # gitops.is_ancestor, the same real-history view as the rev-list below: a local graft cannot invent a range.
+            ancestry = gitops.is_ancestor(repo, then, now)
+            if ancestry is None:  # a shallow clone (or a missing object) cannot tell a rebase from a range
+                raise ApprovalRefused(f"approval_unmeasurable: {key}: cannot tell whether {then} is an ancestor of "
+                                      f"{now}; next: git -C {_shown(str(repo))} fetch --unshallow")
+            if ancestry:
                 row["range"] = f"{then}..{now}"
                 row["commits"] = _git(repo, "rev-list", "--reverse", row["range"]).splitlines()
-            # A rebased head has no range; the paths are still the diff between the two trees.
-            row["paths"] = sorted(_git(repo, "diff", "--name-only", then, now).splitlines())
+            # Per file, the stamped range's change against the current one: a rebase onto a moved base keeps
+            # the base's own files out, and a rebased head with no range still names what its change moved.
+            row["paths"] = _moved_paths(repo, (was["base"], then), (m["base"], now))
         members.append(row)
     return {**result, "stamped_review": "gr:" + pin, "stamped_at": at,
             "changed": any(r["changed"] for r in members), "members": members}
+
+
+def _moved_paths(repo: Path, stamped: tuple[str, str], current: tuple[str, str]) -> list[str]:
+    """The paths whose change in the stamped range (base, head) differs from their change in the current one. A path
+    the new base also changed differs in its index line, so it is named: the reviewer has not read that merge."""
+    def change(base: str, head: str, *path: str) -> str:
+        args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", base, head)
+        return _git(repo, *args, *(("--", ":(literal)" + path[0]) if path else ("--name-only", "-z")), raw=True)
+    paths = {p for side in (stamped, current) for p in change(*side).split("\0") if p}
+    return sorted(p for p in paths if change(*stamped, p) != change(*current, p))
 
 
 # ---- a PR-head review: the lane `review checkout-pr` (or `review open`) made, stamped by its (repo, head) record
@@ -465,7 +640,8 @@ def since_my_stamp(workspace: Path, review_id: str) -> dict:
 # The approval is a commit chain under PREFIX + "pr/<head>" in the WORKSPACE'S OWN CLONE of the reviewed repo (the
 # member checkout the PR was fetched into): local, never pushed, and it outlives the lane, which `review close`
 # drops. A workspace a checkout-pr lane lives in need not have a root store, so the member clone is the store.
-# As for bind approvals, the approver is the self-declared Git user.name; who wrote the PR is not checked here.
+# The approver is read as every other stamp reads it, by grip.review_author_name: GIT_AUTHOR_NAME when set, else the
+# lane's Git user.name. The PR head's author or any commit author in base..head may not stamp it. Nothing in the merge gate reads this chain: it never counts toward a merge.
 
 PR_LANE_SCHEMA = "gr2.pr-lane-approval.v1"
 PR_PREFIX = PREFIX + "pr/"
@@ -513,7 +689,7 @@ def pr_lane_store(lane: Path) -> Path:
 def pr_head_approvals(store: Path, repo: str, head: str) -> dict:
     """The approvals of (repo, head) held in `store`, the workspace member clone. Readable after the lane is gone."""
     ref = PR_PREFIX + head
-    tip = gitops.git(Path(store), "rev-parse", "--verify", "-q", ref + "^{commit}").stdout.strip()
+    tip = _run(Path(store), "rev-parse", "--verify", "-q", ref + "^{commit}").stdout.strip()
     links = []
     if tip:
         for commit in _git(store, "rev-list", tip).splitlines():
@@ -522,6 +698,17 @@ def pr_head_approvals(store: Path, repo: str, head: str) -> dict:
             except ValueError as exc:
                 raise ApprovalRefused(f"approval_record_unreadable: {ref} at {commit}") from exc
             if link.get("repo") == repo and link.get("head") == head:
+                approver = link.get("approver")
+                try:
+                    check_approver_name(approver.get("name") if isinstance(approver, dict) else None)
+                except ApprovalRefused as exc:
+                    # Deleting the ref drops every stamp on this head; the compare-and-swap on the tip read here
+                    # keeps a stamp made since from going with it.
+                    raise ApprovalRefused(
+                        str(exc),
+                        next_step=f"next: the stamp in commit {commit} on {_shown(ref)} breaks the approver-name "
+                                  f"rule; remove this head's stamps, then stamp it again: "
+                                  f"git -C {_shown(str(store))} update-ref -d {_shown(ref)} {_shown(tip)}") from None
                 links.append(link)
     links.reverse()
     return {"repo": repo, "head": head, "tip": tip or None,
@@ -534,11 +721,14 @@ def pr_lane_approvals(lane: Path) -> dict:
     record = pr_lane_record(lane)
     if record is None:
         raise ApprovalRefused(f"approval_not_a_review_lane: {lane} holds no review record")
-    return {**pr_head_approvals(pr_lane_store(lane), record["repo"], record["head"]), "base": record["base"]}
+    # No merge reads the pr/ chain (the gate counts only pinned-review approvals), so the count is said not to gate one.
+    return {**pr_head_approvals(pr_lane_store(lane), record["repo"], record["head"]), "base": record["base"],
+            "counts_toward_merge": False}
 
 
 def approve_pr_lane(lane: Path) -> dict:
-    """Stamp a PR-head review: an unsigned approval as git user.name, bound to the lane record's (repo, head).
+    """Stamp a PR-head review: an unsigned approval as GIT_AUTHOR_NAME, else the lane's git user.name, bound to the
+    lane record's (repo, head).
     A lane whose HEAD is not the recorded head is refused, so an approval never lands on bytes nobody read."""
     lane = Path(lane).resolve()
     record = pr_lane_record(lane)
@@ -551,9 +741,16 @@ def approve_pr_lane(lane: Path) -> dict:
             f"approval_head_moved: lane {lane} is at {actual or '(unreadable)'!s}, the review record's head is "
             f"{record['head']}; nothing was stamped",
             next_step="close this lane with `gr2 review close` and check the PR out again, then stamp the new head")
-    name = gitops.git(lane, "config", "user.name").stdout.strip()
+    name = grip.review_author_name(lane)
     if not name:
-        raise ApprovalRefused("approval_identity_missing")
+        raise ApprovalRefused("approval_identity_missing: neither GIT_AUTHOR_NAME nor the lane's user.name is set")
+    check_approver_name(name)
+    # The PR head's author, and every commit author in base..head, as the pinned path reads its range.
+    authors = {_git(lane, "show", "-s", "--format=%an", "--end-of-options", record["head"])}
+    authors.update(_git(lane, "log", "--format=%an", "--end-of-options",
+                        f"{record['base']}..{record['head']}").splitlines())
+    _refuse_self_approval(name, authors, next_step="next: a different approver checks the PR out in their own "
+                                                   "workspace and stamps that lane: gr2 review stamp <their-lane>")
     store = pr_lane_store(lane)
     current = pr_head_approvals(store, record["repo"], record["head"])
     if name not in {link["approver"]["name"] for link in current["links"]}:

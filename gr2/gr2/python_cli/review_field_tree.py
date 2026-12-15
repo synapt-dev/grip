@@ -25,22 +25,27 @@ SHA-256, and refuses to load any other bytes.
 from __future__ import annotations
 
 import hashlib
+import os
 import importlib.resources
 import re
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from . import gitops
+from . import gitops, next_steps
 
 PACKAGE = "dev.synapt.grip.review.v1alpha1"
-SCHEMA_COMMIT = "a2707c456d137ce5cbabb18f7aa836897818d147"
+SCHEMA_COMMIT = "b723390999e6529849123263e703629908ff0706"
 SCHEMA_SOURCE = f"{PACKAGE}@{SCHEMA_COMMIT}"
 _PROTO_RESOURCE = f"schemas/{PACKAGE}/review.proto"
-_PROTO_SHA256 = "4cc4162d6d15e098c3f24402bd7ae763661cde02ba83e48105d57aab41fd3c44"
+_PROTO_SHA256 = "7557a232e67cdf6b17e3e3b16a66fef6de1116d53550e078fad9fe6d1c8853d7"
 
 MAX_FIELD_NUMBER = 999
 # ASCII digits only and matched whole: \d admits other scripts' digits and $ admits a
 # trailing newline, and either would give one field number two spellings.
+# a full object id as ls-tree names it: 40 hex (sha1) or 64 (sha256)
+_FULL_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ENTRY = re.compile(r"([0-9]{3})\.([0125])(r?)(?:_([A-Za-z0-9_]+))?")
 _BLOB_MODE, _TREE_MODE = "100644", "040000"
 
@@ -248,7 +253,9 @@ def encode(record: dict, message: str = "ReviewBind", schema: Schema | None = No
             if f.message:
                 out += _emit(number, 2, encode(v, f.type, schema))
             elif f.wire_type == 2:
-                out += _emit(number, 2, v.encode("utf-8") if isinstance(v, str) else bytes(v))
+                # a bytes field carried as str (a range read with surrogateescape) goes back to the exact bytes
+                errors = "surrogateescape" if f.type == "bytes" else "strict"
+                out += _emit(number, 2, v.encode("utf-8", errors) if isinstance(v, str) else bytes(v))
             else:
                 raise ReviewRecordError(f"{message}.{f.name}: scalar type {f.type} is not written by this package")
     return out
@@ -278,8 +285,8 @@ def decode(buf: bytes, message: str = "ReviewBind", schema: Schema | None = None
 
 # --- field trees -----------------------------------------------------------------
 
-def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
-    proc = gitops.run(repo, *args, input=data, binary=True)
+def _git(repo: Path, *args: str, data: bytes | None = None, env: dict | None = None) -> bytes:
+    proc = gitops.run(repo, *args, input=data, binary=True, env=env)
     if proc.returncode != 0:
         raise ReviewRecordError(f"git {args[0]} failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
     return proc.stdout
@@ -299,9 +306,9 @@ def _mktree(repo: Path, entries: list[Entry]) -> str:
     return _git(repo, "mktree", "-z", data=data).decode().strip()
 
 
-def _ls(repo: Path, tree: str) -> list[Entry]:
+def _ls(repo: Path, tree: str, env: dict | None = None) -> list[Entry]:
     out = []
-    for line in _git(repo, "ls-tree", "-z", tree).split(b"\0"):
+    for line in _git(repo, "ls-tree", "-z", tree, env=env).split(b"\0"):
         if not line:
             continue
         meta, name = line.split(b"\t", 1)
@@ -311,6 +318,32 @@ def _ls(repo: Path, tree: str) -> list[Entry]:
 
 
 # --- readers: how a stored record's objects are fetched ------------------------------
+
+def _local() -> dict:
+    """The environment for a review read: in a partial clone, an absent object answers missing at once rather
+    than reaching the network (git before 2.44 ignores the variable)."""
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+
+def _promisor(repo: Path) -> str | None:
+    """The remote a partial clone fetches absent objects from: extensions.partialclone (git's own name for
+    it), else the first remote.<name>.promisor that is true (what a --filter clone writes); None when the repo
+    has neither, since then git has nowhere to fetch an absent object from."""
+    named = gitops.run(repo, "config", "--get", "extensions.partialclone", env=_local()).stdout.strip()
+    if named:
+        return named
+    found = gitops.run(repo, "config", "-z", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$", env=_local())
+    for entry in found.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        if value == "true":
+            return key.removeprefix("remote.").removesuffix(".promisor")
+    return None
+
+
+def missing_locally(repo: Path, verb: str, oid: str) -> str:
+    """The refusal for an object a partial clone does not hold: it names the fetch that brings it in."""
+    return (f"git {verb} failed: {oid} is missing locally (partial clone?); bring it in with: git -C "
+            f"{next_steps._shown(str(repo))} fetch -- {next_steps._shown(_promisor(repo))} {next_steps._shown(oid)}")
+
 # A reader has ls(tree) -> entries, exactly as ls-tree reports them, and blob(oid) ->
 # bytes. The readers differ only in how many git processes they start, never in what
 # they return.
@@ -322,10 +355,10 @@ class GitReader:
         self.repo = Path(repo)
 
     def ls(self, tree: str) -> list[Entry]:
-        return _ls(self.repo, tree)
+        return _ls(self.repo, tree, env=_local())
 
     def blob(self, oid: str) -> bytes:
-        return _git(self.repo, "cat-file", "blob", oid)
+        return _git(self.repo, "cat-file", "blob", oid, env=_local())
 
     def close(self) -> None:
         pass
@@ -335,6 +368,84 @@ class GitReader:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+class _Deadlined:
+    """The batch process's stdout with every silence bounded by ``deadline`` seconds. A read runs on a
+    thread, not under select, so a stream with no file descriptor reads the same way. A read that
+    outlasts the deadline is an answer git will never finish (a loose object whose header claims
+    more bytes than its body holds keeps ``cat-file --batch`` alive with the read short): the
+    process is killed, the reader closed, and the blob refused as truncated."""
+
+    def __init__(self, stream, proc: subprocess.Popen, reader: "BatchReader", deadline: float):
+        self._stream, self._proc, self._reader, self._deadline = stream, proc, reader, deadline
+
+    def _within(self, op, *args) -> bytes:
+        got: list = []
+
+        def run() -> None:
+            try:
+                got.append(op(*args))
+            except BaseException as exc:  # handed to the caller below
+                got.append(exc)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(self._deadline)
+        if t.is_alive():
+            self._proc.kill()
+            t.join(1)  # the kill ends the pipe; let the read return before the stream closes
+            # a child of the process that still holds stdout keeps the read (and the stream's lock) past
+            # the kill: closing stdout would wait on it, so the reader lets go of the stream unclosed, and
+            # the daemon thread ends when the pipe does
+            self._reader.close(stdout=not t.is_alive())
+            raise ReviewRecordError(f"git cat-file blob failed: answer truncated, "
+                                    f"the batch process sent nothing for {self._deadline:g}s")
+        if isinstance(got[0], BaseException):
+            raise got[0]
+        return got[0]
+
+    def readline(self) -> bytes:
+        return self._within(self._stream.readline)
+
+    def read(self, n: int = -1) -> bytes:
+        # the deadline bounds silence, not size: a big body reads in chunks, each under the deadline
+        if n < 0:
+            return self._within(self._stream.read, n)
+        parts: list[bytes] = []
+        while n > 0:
+            part = self._within(self._stream.read1, min(n, 1 << 20))
+            if not part:
+                break
+            parts.append(part)
+            n -= len(part)
+        return b"".join(parts)
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class _Bounded:
+    """The batch process as the reader sees it: ``stdout`` reads under the deadline, everything else
+    is the process's own. The process is left untouched, so a stand-in for it keeps its own stdout."""
+
+    def __init__(self, proc: subprocess.Popen, reader: "BatchReader", deadline: float):
+        self._proc = proc
+        self.stdout = _Deadlined(proc.stdout, proc, reader, deadline)
+
+    def __getattr__(self, name: str):
+        return getattr(self._proc, name)
+
+
+def _blob_id(body: bytes, like: str) -> str:
+    """The blob id of ``body`` in the hash of ``like`` (40 hex: sha1, 64: sha256)."""
+    algo = hashlib.sha1 if len(like) == 40 else hashlib.sha256
+    return algo(b"blob %d\0" % len(body) + body).hexdigest()
+
+
+# no field of a review record comes near this; a header naming more is refused before its body is read,
+# so a hostile or broken object cannot make the reader hold it in memory
+MAX_BLOB_BYTES = 16 * 1024 * 1024
 
 
 class BatchReader(GitReader):
@@ -348,15 +459,32 @@ class BatchReader(GitReader):
         self._trees: dict[str, list[Entry]] = {}
         self._cat: subprocess.Popen | None = None
 
+    # local git answers a blob in milliseconds and streams it without pause: 30 s of silence is room
+    # for a cold disk or a loaded runner, and a stall still ends the verb
+    DEADLINE = 30.0
+
+    @property
+    def _cat(self) -> _Bounded | None:
+        return self.__cat
+
+    @_cat.setter
+    def _cat(self, proc: subprocess.Popen | None) -> None:
+        # every process the reader starts reads under the deadline, whichever line reads it
+        self.__cat = None if proc is None else _Bounded(proc, self, self.DEADLINE)
+
     def ls(self, tree: str) -> list[Entry]:
         if tree not in self._trees:
             self._index(tree)
         return list(self._trees[tree])
 
+    def ls_tree(self, root: str) -> bytes:
+        """``git ls-tree -r -t -z <root>``, byte for byte."""
+        return _git(self.repo, "ls-tree", "-r", "-t", "-z", root, env=_local())
+
     def _index(self, root: str) -> None:
         tree_at = {"": root}
         rows: list[tuple[str, Entry]] = []
-        for line in _git(self.repo, "ls-tree", "-r", "-t", "-z", root).split(b"\0"):
+        for line in self.ls_tree(root).split(b"\0"):
             if not line:
                 continue
             meta, raw = line.split(b"\t", 1)
@@ -373,31 +501,209 @@ class BatchReader(GitReader):
             self._trees[oid] = listed[path]
 
     def blob(self, oid: str) -> bytes:
+        # every caller asks by an id ls-tree named, so the header must echo it byte for byte
+        if not _FULL_OID.fullmatch(oid):
+            raise ReviewRecordError(f"git cat-file blob failed: {oid!r} is not a full object id")
         if self._cat is None:
-            self._cat = gitops.start(self.repo, "cat-file", "--batch")
+            # a review read is local: an absent blob answers "missing" rather than fetching under the deadline
+            self._cat = gitops.start(self.repo, "cat-file", "--batch", env=_local())
         self._cat.stdin.write(oid.encode() + b"\n")
         self._cat.stdin.flush()
-        header = self._cat.stdout.readline().split()
+        try:
+            header = self._cat.stdout.readline().split()
+        except BaseException:
+            # the same as a body read: git may be blocked writing an answer a swallowed raise never reads
+            if self._cat is not None:
+                self._abandon()
+            raise
+        if len(header) == 3 and header[0] != oid.encode():
+            self._abandon()  # an answer for another object, refused before any of its body is read
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} answered for another object")
+        if len(header) == 2 and header[0] != oid.encode():
+            self._abandon()  # "missing" for another object: the stream is out of step, not the object absent
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} answered for another object")
         if len(header) == 3 and header[1] != b"blob":
-            # a present object of another kind still sends its body: read it off the stream, so a refusal
-            # leaves the reader serving the next request (a "missing" header has two fields and no body)
-            self._cat.stdout.read(int(header[2]) + 1)
-        if len(header) != 3 or header[1] != b"blob":
+            # only a blob's body can be checked against the id asked, so another kind's is not read off the
+            # stream: draining it would trust a size nothing verifies, and the next answer would start there
+            self._abandon()
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} is "
+                                    f"{header[1].decode(errors='replace')}, not a blob; its body is left unread, "
+                                    f"so the stream is out of step")
+        if len(header) == 3 and not header[2].isdigit():
+            self._abandon()  # a size that is not ASCII digits: the header is not git's
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} answered with an unreadable size")
+        remote = self._promisor() if header[1:] == [b"missing"] else None
+        if remote is not None:
+            raise ReviewRecordError(missing_locally(self.repo, "cat-file blob", oid))
+        if len(header) != 3:
+            if header[1:] != [b"missing"]:
+                self._abandon()  # an empty or unreadable header: the stream is gone or out of step
             raise ReviewRecordError(f"git cat-file blob failed: {oid} is "
                                     f"{header[1].decode(errors='replace') if len(header) > 1 else 'unreadable'}, not a blob")
         size = int(header[2])
-        data = self._cat.stdout.read(size + 1)
-        if len(data) != size + 1:
-            self.close()  # the stream stopped mid-object; nothing after it can be trusted
-            raise ReviewRecordError(f"git cat-file blob failed: {oid} truncated")
-        return data[:size]
+        if size > MAX_BLOB_BYTES:
+            self._abandon()  # its body is left unread, so the stream is out of step
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} is {size} bytes, over the {MAX_BLOB_BYTES} byte limit")
+        try:
+            data = self._cat.stdout.read(size + 1)
+        except BaseException:
+            # a caller may swallow this raise and close() cleanly: end git here, while it may be blocked writing
+            if self._cat is not None:
+                self._abandon()
+            raise
+        body = data[:size]
+        # no length or newline check proves where an answer ends: only the body hashing to the id asked does
+        if data[size:] != b"\n" or _blob_id(body, oid) != oid:
+            self._abandon()  # nothing after it can be trusted
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} truncated, or answered with another object's bytes")
+        return body
 
-    def close(self) -> None:
+    def _abandon(self) -> None:
+        # kill before close: git may be blocked writing the rest of an overlong body into a full pipe,
+        # and close() waits for it to exit
+        self._cat.kill()
+        self.close()
+
+    def _promisor(self) -> str | None:
+        return _promisor(self.repo)
+
+    def __exit__(self, kind, *exc) -> None:
+        # a raise can land with a body still on the pipe: git blocks writing it, and close() would wait forever
+        if kind is not None and self._cat is not None:
+            self._abandon()
+        else:
+            self.close()
+
+    def close(self, stdout: bool = True) -> None:
         if self._cat is not None:
             self._cat.stdin.close()
             self._cat.wait()
-            self._cat.stdout.close()
+            if stdout:
+                self._cat.stdout.close()
             self._cat = None
+
+
+def _is_extension_panic(exc: BaseException) -> bool:
+    # a Rust panic inside the extension reaches Python as pyo3_runtime.PanicException, a BaseException
+    return type(exc).__name__ == "PanicException" and type(exc).__module__ == "pyo3_runtime"
+
+
+class _PanicGuard:
+    """The extension with each call guarded: a panic inside it is said in the one line and becomes an OSError,
+    which every GixReader read already answers by asking git. Any other exception passes through unchanged."""
+
+    def __init__(self, gix):
+        self._gix = gix
+
+    def __getattr__(self, name):
+        call = getattr(self._gix, name)
+
+        def guarded(*args):
+            try:
+                return call(*args)
+            except BaseException as exc:
+                if not _is_extension_panic(exc):
+                    raise
+                _note_reader(f"the fast reader panicked: {exc}")
+                raise OSError(f"gr2_gix panicked: {exc}") from exc
+
+        return guarded
+
+
+class GixReader(BatchReader):
+    """BatchReader's reads answered in-process by the optional ``gr2_gix`` extension instead of git processes.
+    It answers only what it can answer exactly as git would; anything else (an absent or wrong-kind object, an
+    oversized blob, a failure inside the extension) is asked of git through BatchReader, so every refusal keeps
+    git's own words. A blob body is re-hashed against the id asked, as BatchReader does, so an extension bug
+    cannot pass another object's bytes."""
+
+    def __init__(self, repo: Path, gix):
+        super().__init__(repo)
+        self._gix = _PanicGuard(gix)
+
+    def object_format(self) -> str:
+        return self._gix.object_format()
+
+    def kind(self, oid: str) -> str | None:
+        """The object's type, or None when it is absent or the store cannot be read (the caller asks git)."""
+        if not _FULL_OID.fullmatch(oid):
+            return None
+        try:
+            return self._gix.kind(oid)
+        except OSError:
+            return None
+
+    def rev_parse_ref(self, name: str) -> str | None:
+        """The id a direct full ref names, unpeeled; None when absent, not a full ref name, symbolic, or the
+        store cannot be read (the caller asks git)."""
+        try:
+            return self._gix.rev_parse_ref(name)
+        except (LookupError, OSError):
+            return None
+
+    def gix_ls_tree(self, root: str) -> bytes | None:
+        """``git ls-tree -r -t -z <root>`` answered in-process, or None when only git can answer it."""
+        try:
+            return bytes(self._gix.ls_tree(root))
+        except (OSError, ValueError):
+            return None
+
+    def ls_tree(self, root: str) -> bytes:
+        found = self.gix_ls_tree(root)
+        return super().ls_tree(root) if found is None else found
+
+    def blob(self, oid: str) -> bytes:
+        if not _FULL_OID.fullmatch(oid):
+            return super().blob(oid)
+        try:
+            header = self._gix.header(oid)
+            if header is None or header[0] != "blob" or header[1] > MAX_BLOB_BYTES:
+                return super().blob(oid)
+            body = bytes(self._gix.blob(oid))
+        except (OSError, ValueError):
+            return super().blob(oid)
+        if _blob_id(body, oid) != oid:
+            raise ReviewRecordError(f"git cat-file blob failed: {oid} truncated, or answered with another object's bytes")
+        return body
+
+
+_GIX_NOTED: list[str] = []
+
+
+def _note_reader(reason: str) -> None:
+    # once per process: the fallback is said, never silent, and never repeated per read
+    if not _GIX_NOTED:
+        _GIX_NOTED.append(reason)
+        print(f"gr2: fast git reader unavailable; using plain git ({reason})", file=sys.stderr)
+
+
+def reader_for(repo: Path) -> BatchReader:
+    """A GixReader when the optional ``gr2_gix`` extension imports and opens the repository, else a BatchReader.
+    GR2_GIX=0 forces the BatchReader (the rows compare both). A missing optional extra is silent: most installs
+    never add it. An explicit GR2_GIX=1, or an installed gr2_gix that fails to load, fails to open the repository
+    or panics while opening it, says so in one line."""
+    asked = os.environ.get("GR2_GIX")
+    if asked == "0":
+        return BatchReader(repo)
+    try:
+        import gr2_gix
+    except ModuleNotFoundError as exc:
+        if exc.name != "gr2_gix" or asked == "1":
+            _note_reader(str(exc))
+        return BatchReader(repo)
+    except ImportError as exc:  # installed, but it does not load
+        _note_reader(str(exc))
+        return BatchReader(repo)
+    try:
+        return GixReader(repo, gr2_gix.Reader(str(repo)))
+    except OSError as exc:
+        _note_reader(f"cannot open {repo}: {exc}")
+        return BatchReader(repo)
+    except BaseException as exc:  # a panic while opening is outside _PanicGuard, which wraps only the reads
+        if not _is_extension_panic(exc):
+            raise
+        _note_reader(f"the fast reader panicked: {exc}")
+        return BatchReader(repo)
 
 
 def entry_name(f: Field | None, number: int, wt: int, repeated: bool) -> str:
@@ -535,6 +841,30 @@ def _check_message(repo: Path, tree: str, message: str | None, schema: Schema | 
                 _check_message(repo, o, f.type if f is not None else None, schema, reader)
 
 
+_OID = re.compile(r"\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b")
+_OID_PATH = re.compile(r"objects/([0-9a-f]{2})/([0-9a-f]{38}(?:[0-9a-f]{24})?)\b")
+
+
+def _fsck_names_record(repo: Path, tree: str, stderr: str) -> bool:
+    """fsck reads every object in the store, so an object the record never reaches (a blob a rewritten
+    commit left behind, until reflog expire and gc) still fails it. Refuse when any error line names an
+    object reachable from `tree`, or names no object at all (a line this reader cannot place). A
+    hash-path mismatch names the object it was asked for only by its loose path (objects/xx/yyyy), and
+    leads with the hash of the bytes it found, so the path is read as an object name too."""
+    lines = [ln for ln in stderr.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    walk = gitops.run(repo, "rev-list", "--objects", "--no-object-names", tree, binary=True, env=_local())
+    if walk.returncode != 0:
+        return True
+    reachable = set(walk.stdout.decode(errors="replace").split())
+    for ln in lines:
+        oids = _OID.findall(ln) + [a + b for a, b in _OID_PATH.findall(ln)]
+        if not oids or reachable.intersection(oids):
+            return True
+    return False
+
+
 def verify_tree(repo: Path, tree: str, message: str = "ReviewBind", schema: Schema | None = None,
                 reader: GitReader | None = None) -> None:
     """Check the record AS WRITTEN: every object re-hashes from its own content
@@ -543,8 +873,8 @@ def verify_tree(repo: Path, tree: str, message: str = "ReviewBind", schema: Sche
     schema knows; occurrences run 0000001..n; and the record decodes by number. Names
     are never regenerated from the schema and compared. This checks a tree, not WHICH
     tree: binding a record to its identity is the ref writer's job."""
-    proc = gitops.run(repo, "fsck", "--strict", "--no-dangling", tree, binary=True)
-    if proc.returncode != 0:
+    proc = gitops.run(repo, "fsck", "--strict", "--no-dangling", tree, binary=True, env=_local())
+    if proc.returncode != 0 and _fsck_names_record(repo, tree, proc.stderr.decode(errors="replace")):
         raise ReviewRecordError(f"fsck refused record {tree}: {proc.stderr.decode(errors='replace').strip()[:200]}")
     reader = reader or GitReader(repo)
     _check_message(repo, tree, message, schema, reader)

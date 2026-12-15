@@ -2870,8 +2870,10 @@ def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool)
         hint = "; gr2 store push pushes this store" if root.shape == root_verbs.STORE else ""
         typer.echo(f"gr2 push at a workspace root is not available yet{hint}", err=True)
         raise typer.Exit(code=4)
+    # Spec 13.2 push, amended for 13.8 q2: every root push first sends each member's pin its member remote
+    # lacks, so the CLI always asks griplink for the member half.
     done = _griplink_call(root, "push", griplink_mod().push, remote=remote or "origin", allow_rewind=allow_rewind,
-                         fetch_from=remote or "origin", fetch_lenient=True)
+                         push_members=True, fetch_from=remote or "origin", fetch_lenient=True)
     typer.echo(json.dumps(done) if not isinstance(done, str) else done)
 
 
@@ -3049,6 +3051,9 @@ def push_cmd(
     ),
 ) -> None:
     """Push one branch and verify its immutable remote commit.
+
+    At a full-mode workspace root, gr2 push sends each promoted member to its own remote first, then pushes the
+    root; if any member is refused, nothing more is pushed and the member is named.
 
     Inside a member checkout of a workspace root, use git push there: gr2 push refuses at exit 2 and names the
     root, unless the root's grip.toml sets inside_member = "root"."""

@@ -42,7 +42,7 @@ Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/r
 - **Multi-platform support** - Works with GitHub, GitLab, Azure DevOps, and Bitbucket (even mixed in one workspace)
 - **Synchronized branches** - Create and checkout branches across all repos at once
 - **Linked PRs** - Create pull requests that reference each other across repos
-- **Gated merges** - Every linked PR's gates (approval, checks, mergeable) are checked before any PR merges; the merges themselves are separate platform merges, so a PR already merged stays merged if a later one fails
+- **Gated merges** - Every linked PR's gates (approval, checks, mergeable) are checked before any PR merges, unless waived with `--skip-gate` or `--force`; the merges themselves are separate platform merges, so a PR already merged stays merged if a later one fails
 - **Status dashboard** - See the state of all repos at a glance
 
 ## Installation

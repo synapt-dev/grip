@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-10-12
+
 ### Changed
 
 - **`gr` now runs gr1 or gr2, chosen by the workspace you are in, and `gr1` is

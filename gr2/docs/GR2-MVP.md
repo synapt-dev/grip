@@ -91,23 +91,31 @@ it must not become a second product registry.
 The audit (AUDIT-GR-VS-GR2.md) and module survey identify these gaps between
 current state and Tier 1 completion.
 
+**Status, re-checked 2026-12-16.** This section is the plan as it was written.
+Gap 1 and Gap 4 are done; the notes under each say where. Gap 2 and Gap 3 were
+not re-checked on that date, so their "missing" lists may also be out of date.
+
 ### Gap 1: Exec lane-aware (grip#544)
 
 **Current state**: `execops.py` has `run_exec()`, `acquire_exec_lease()`,
 `release_exec_lease()`, and `exec_status_payload()`. The lease model works. The
 app.py CLI wires `exec status` and `exec run`.
 
-**What is missing**:
-- `exec run` does not yet scope execution to the lane's repo set
-- No parallel vs sequential execution policy
-- No fail-fast vs collect-all behavior
-- No structured result reporting (exit codes per repo)
+**What was missing** (all four done, re-checked 2026-12-16 in `execops.py`):
+- `exec run` scopes execution to the lane's repo set (`_selected_repos`, which
+  `--repos` can narrow)
+- Parallel or sequential execution, from the lane's `exec_defaults.parallelism`
+- Fail-fast or collect-all, from the lane's `exec_defaults.fail_fast`, for a
+  sequential run (a parallel run runs every repo and does not read it)
+- Structured result reporting, with each repo's own return code
 
 **Acceptance**: a user can run `gr2 exec run -- cargo test` and have it execute
 in every repo attached to the current lane, with clear per-repo output and a
 summary exit code.
 
 ### Gap 2: Sync workspace
+
+*Not re-checked on 2026-12-16.*
 
 **Current state**: `syncops.py` has `SyncPlan`, `SyncOperation`, and
 `SyncIssue` dataclasses. `build_sync_plan()` exists. `run_sync()` has a
@@ -125,6 +133,8 @@ the workspace, emits events for each repo, handles dirty repos per the stash
 policy, and reports failures without silently losing state.
 
 ### Gap 3: Apply convergence (grip#539, Tier 2)
+
+*Not re-checked on 2026-12-16.*
 
 **Current state**: `spec_apply.py` materializes new units from scratch.
 Planning does not detect missing nested repo checkouts inside an existing unit.
@@ -145,9 +155,14 @@ converges to the full declared state.
 gained `pr_view` and `edit_pr_body`, and `GitHubAdapter` implements it through
 the `gh` CLI; `PR-LIFECYCLE.md` section 5.1 is the current list.
 
-**What is missing**:
-- `GitHubAdapter` implementation using `gh` CLI or GitHub API
+**What was missing** (both done, re-checked 2026-12-16):
+- `GitHubAdapter` implementation using the `gh` CLI
 - Wiring `pr.py` group orchestration to the real adapter
+
+The acceptance below was met by a run on 2026-12-16: on two scratch repos,
+`gr2 pr create` opened one linked PR in each, `gr2 pr merge` refused while no
+reviewed head was pinned, and with both heads pinned it merged both as merge
+commits.
 
 **Acceptance**: `gr2 pr create` creates linked PRs across repos on GitHub and
 `gr2 pr merge` merges them. This is Tier 2 because `gr1` covers PR workflow

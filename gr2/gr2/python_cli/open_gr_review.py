@@ -477,7 +477,7 @@ def resolve_sources_from_pins(
             raise OpenGrReviewError(f"{pin.key}: its recorded remote carries credentials or cannot be parsed; nothing was fetched")
         mirror = root / f"{_mirror_basename(location)}.git"
         try:
-            review.gitops.ensure_repo_cache(location, mirror)
+            review.gitops.ensure_repo_cache(location, mirror, full_mirror=True)
         except SystemExit as exc:
             raise OpenGrReviewError(
                 f"cannot ensure review mirror for {pin.key!r} at {mirror} from {location!r}: {exc}"

@@ -134,7 +134,7 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if "clone" in cmd[:4]:
+            if "clone" in cmd[:4] or "fetch" in cmd[:6]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 
@@ -147,6 +147,10 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         assert len(clone_cmds) == 1
         assert "https://github.com/synapt-dev/app.git" in clone_cmds[0]
         assert "git@github.com:synapt-dev/app.git" not in clone_cmds[0]
+        # The narrow seed's follow-up fetch (gr2's own refs) takes the same rewritten url.
+        fetch_cmds = [c for c in recorded if "fetch" in c[:6]]
+        assert fetch_cmds and all("git@github.com:synapt-dev/app.git" not in c for c in fetch_cmds)
+        assert "https://github.com/synapt-dev/app.git" in fetch_cmds[0]
 
     def test_network_clone_respects_disabled_rewrite(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from gr2.python_cli import gitops as gitops_mod
@@ -158,7 +162,7 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if "clone" in cmd[:4]:
+            if "clone" in cmd[:4] or "fetch" in cmd[:6]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 

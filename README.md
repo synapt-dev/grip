@@ -91,6 +91,8 @@ cargo install --path .
 
 ## Quick Start
 
+> This Quick Start is for gr1, the Rust `gr`. If you installed the gr2 alpha from PyPI, its `gr` runs gr2 in a directory with no gr1 workspace, so `gr init` fails there: start with [gr2/README.md](gr2/README.md) instead, or run these commands as `gitgrip`, the name every gr1 release also installs.
+
 ### 1. Create a manifest repository
 
 Create a new repo to hold your workspace config (e.g., `my-workspace`), then add a `gripspace.yml`:

@@ -247,15 +247,13 @@ def test_r14_allow_rewind_does_not_walk_past_the_check(tmp_path):
     root, origin = _private_record(tmp_path)
     assert gr2(root, "push", "--to", str(origin)).returncode == 0
     work = root / "alpha"
-    git(work, "switch", "-q", "main")
-    (work / "later.txt").write_text("later\n")
+    (work / "later.txt").write_text("later\n")  # on the branch alpha is already on, so the pin moves FORWARD
     git(work, "add", "later.txt")
     git(work, "commit", "-q", "-m", "later")
-    git(work, "push", "-q", "origin", "main")
     gr2(root, "commit", "-m", "alpha moved")
     assert gr2(root, "push", "--recurse", "none").returncode == 0
     git(work, "reset", "-q", "--hard", "HEAD~1")  # alpha's pin now moves backwards against origin's record
-    gr2(root, "commit", "-m", "alpha rewound")
+    gr2(root, "commit", "-m", "alpha rewound", "--allow-rewind")
     git(root, "remote", "set-url", "origin", _public(origin))
     result = gr2(root, "push", "--recurse", "none", "--allow-rewind", "alpha", check=False)
     assert result.returncode == 2 and "visibility_mismatch" in result.stderr, (result.returncode, result.stderr)

@@ -322,6 +322,17 @@ gr2 review verify gr:<full-review-id>
 gr2 review open gr:<full-review-id> --lane-dir /absolute/fresh-review
 ```
 
+Declare what is true of each member's repository when the review is pinned:
+`gr2 review pin <workspace> --visibility <member>=public|private`, once per member (or each
+row's `visibility` field in `--rows-json`). A member with no declaration reads public, so
+declare `private` for every private repository, including in a review of one member, where
+nothing refuses an undeclared member. Publish refuses `visibility_mismatch` for a review of
+several members with any member undeclared, because the review names every member and goes
+only where every member may be seen. A private member publishes only to a private or
+host-local remote (an absolute path, or a `file://` URL with no host); a target that is no
+member's remote and is not host-local reads public. If a private member is refused because
+the target is public, the fix is a different target, not a different declaration.
+
 The root defaults to the current workspace. Use `-C /absolute/workspace` to override
 it. Transport requires an independently supplied full 40-character lowercase
 review ID and an explicit HTTPS URL or absolute local remote path. It does not

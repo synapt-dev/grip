@@ -140,7 +140,7 @@ What these recipes do not need: `--help` on any of the verbs above, `git log` or
 The order matters, because each step refuses until the one before it is done:
 
 1. `gr2 store init` once per workspace.
-2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused.
+2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused. At the pin, declare what is true of each member's repository: `--visibility <member>=public|private`, once per member (or each row's `visibility` field in `--rows-json`). A member with no declaration reads public, so declare `private` for every private repository, including in a review of one member, where nothing refuses an undeclared member. A review of more than one member with any member undeclared is refused at step 4 with `visibility_mismatch`. A private member publishes only to a private or host-local remote (an absolute path, or a `file://` URL with no host); a target that is no member's remote and is not host-local reads public. If a private member is refused because the target is public, the fix is a different target, not a different declaration.
 3. `git push` each member's branch, inside that member.
 4. `gr2 review publish` the review to each member remote.
 5. Each reviewer runs `gr2 review receive` in their own workspace, then `gr2 review stamp`. The author cannot approve their own review.

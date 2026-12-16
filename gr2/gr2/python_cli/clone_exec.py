@@ -558,7 +558,19 @@ def _require_workspace_binding(validated: ValidatedPlan, workspace_root: Path) -
         )
 
 
+def _cache_has_ref(cache: Path, name: str) -> bool:
+    """True when the bare cache holds ``name`` as a branch or a tag, the two kinds ``git clone --branch`` accepts."""
+    return any(
+        gitops.git(cache, "show-ref", "--verify", "--quiet", f"refs/{kind}/{name}").returncode == 0
+        for kind in ("heads", "tags")
+    )
+
+
 def _git_clone(repo_url: str, target: Path, *, branch: str, reference: Path | None) -> None:
+    if reference is not None and not _cache_has_ref(reference, branch):
+        # The cache is behind the remote for this branch (or tag): a seed would die with "Remote branch not
+        # found", where a clone from the URL succeeds. Clone from the URL instead; it borrows nothing either.
+        reference = None
     if reference is not None:
         # Seed from the workspace cache by a LOCAL clone (hardlinked objects, no alternates file), then point
         # origin at the canonical URL; see _lane_clone for why a clone no longer borrows through alternates.

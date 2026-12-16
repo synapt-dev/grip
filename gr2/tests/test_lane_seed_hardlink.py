@@ -68,3 +68,35 @@ def test_a_seeded_lane_keeps_its_cache_packs_shared_through_its_own_gc(tmp_path)
     cache_inodes = {p.stat().st_ino for p in (cache / "objects" / "pack").glob("pack-*.pack")}
     _git(lane, "gc", "-q")
     assert {p.stat().st_ino for p in (lane / ".git" / "objects" / "pack").glob("pack-*.pack")} & cache_inodes
+
+
+def test_a_clone_asking_for_a_branch_the_cache_lacks_comes_from_the_url(tmp_path):
+    """The cache can be behind the remote: a branch made on the host after the last refresh is not in it. A seed
+    from the cache would die 'Remote branch not found'; the clone comes from the URL instead, borrowing nothing."""
+    bare, _ = _host_with_branch(tmp_path)
+    url = f"file://{bare}"
+    cache = tmp_path / "cache" / "host.git"
+    gitops.ensure_repo_cache(url, cache)
+    work = tmp_path / "work"
+    _git(work, "switch", "-q", "-c", "late")
+    _git(work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "late")
+    late = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "-q", str(bare), "late")
+    clone = tmp_path / "clone"
+    clone_exec._git_clone(url, clone, branch="late", reference=cache)
+    assert _git(clone, "rev-parse", "HEAD") == late
+    assert _git(clone, "symbolic-ref", "--short", "HEAD") == "late"
+    assert _git(clone, "remote", "get-url", "origin") == url
+    assert not (clone / ".git" / "objects" / "info" / "alternates").exists()
+
+
+def test_a_clone_asking_for_a_branch_the_cache_holds_is_seeded_from_the_cache(tmp_path):
+    bare, feat = _host_with_branch(tmp_path)
+    url = f"file://{bare}"
+    cache = tmp_path / "cache" / "host.git"
+    gitops.ensure_repo_cache(url, cache)
+    clone = tmp_path / "clone"
+    clone_exec._git_clone(url, clone, branch="feat", reference=cache)
+    assert _git(clone, "rev-parse", "HEAD") == feat
+    cache_inodes = {p.stat().st_ino for p in (cache / "objects").rglob("*") if p.is_file()}
+    assert any(p.is_file() and p.stat().st_ino in cache_inodes for p in (clone / ".git" / "objects").rglob("*"))

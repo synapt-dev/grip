@@ -176,3 +176,10 @@ def test_r8_a_record_shaped_like_neither_approval_nor_checks_and_unreadable_is_r
     result = gr2(root, "push", "--to", _public(origin), "--recurse", "none", check=False)
     assert result.returncode == 2 and "visibility_unreadable_record" in result.stderr, (result.returncode, result.stderr)
     assert _refs(origin) == {}
+
+
+def test_r3_the_hook_lets_a_plain_push_to_a_host_local_target_through(tmp_path):
+    root, origin = _private_record(tmp_path)
+    result = git(root, "push", str(origin), "main", check=False)
+    assert result.returncode == 0, result.stderr
+    assert "refs/heads/main" in _refs(origin)

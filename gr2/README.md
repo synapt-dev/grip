@@ -333,6 +333,17 @@ host-local remote (an absolute path, or a `file://` URL with no host); a target 
 member's remote and is not host-local reads public. If a private member is refused because
 the target is public, the fix is a different target, not a different declaration.
 
+A pinned review is also committed into the workspace's own tree, so pushing the workspace
+carries it. `gr2 store push` and the workspace's pre-push hook (a plain `git push` of the
+branch) apply the same target rule to every review record in the history being pushed: a
+record that names a private member is refused (`visibility_mismatch`, exit 2) when the target
+reads public, and a record that cannot be read is refused too. A first push to a host-local
+target (`gr2 store push --to <path>`) goes. To push to an address you know is private, declare
+it in the workspace's `grip.toml`: `[store]` with `visibility = "private"` and `origin = "<the
+address>"`. The line is honoured only for that exact address, and gr2 does not check the
+host; the declaration is your claim. `git push --no-verify`, a clone where the hook is not
+installed, and `git push --mirror` from a workspace without the hook are outside this check.
+
 The root defaults to the current workspace. Use `-C /absolute/workspace` to override
 it. Transport requires an independently supplied full 40-character lowercase
 review ID and an explicit HTTPS URL or absolute local remote path. It does not

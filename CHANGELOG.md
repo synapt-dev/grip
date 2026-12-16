@@ -38,6 +38,13 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2`: a lane keeps its commits when the workspace cache drops them.** A lane or member clone made from
+  the workspace cache used to borrow the cache's objects through an alternates file, so when a refresh pruned a
+  branch and a gc removed its commit, the lane lost that commit and failed `git fsck` (grip#1731). Clones are now
+  seeded by a local clone of the cache: git hardlinks the object files, so the clone owns every object it holds and
+  shares disk with the cache, and each seeded pack is marked `.keep` so a gc in the clone leaves it shared. A clone
+  made before this change that still borrows from its declared cache is reused as it is.
+
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old

@@ -89,8 +89,17 @@ def _shape(root: Path, tree: str) -> str:
 def review_states(root: Path, tree: str) -> dict[str, dict[str, str]]:
     """{member key: {"remote", "visibility"?}} of a review record tree. Raises GripCorruptError when it is unreadable."""
     from . import grip as grip_mod
-    view = grip_mod._check_field_tree(root, tree)
-    return {key: dict(m["repo"]) for key, m in view["members"].items()}
+    if not grip_mod._is_field_tree_bind(root, tree):
+        # The legacy shape: `.grip/schema` and `repos/<key>/<field>` blobs. Read with the reader the bind path uses, so
+        # an old store is judged like any other; a tree that claims no review schema is not a record at all.
+        schema = _git(root, "show", f"{tree}:.grip/schema").stdout.strip()
+        if schema != grip_mod._REVIEW_BIND_SCHEMA:
+            raise grip_mod.GripCorruptError("not a gr2 pinned review record")
+    states = grip_mod._read_repo_state(root, tree, bind=True)
+    if not states:
+        # an empty answer is a reader that found nothing to read, never "no private member"
+        raise grip_mod.GripCorruptError("the record names no member")
+    return states
 
 
 def refuse_private_records(root: Path, tips: list[str], destination: str, *, first_push: bool,

@@ -183,3 +183,79 @@ def test_r3_the_hook_lets_a_plain_push_to_a_host_local_target_through(tmp_path):
     result = git(root, "push", str(origin), "main", check=False)
     assert result.returncode == 0, result.stderr
     assert "refs/heads/main" in _refs(origin)
+
+
+def _add_legacy_record(root: Path, visibility: str) -> None:
+    """Commit, by hand, a record in the legacy shape (`.grip/schema` and `repos/<key>/<field>` blobs) beside the
+    ones gr2 wrote, the way an older store carries it."""
+    from gr2.python_cli import grip as grip_mod
+
+    def blob(text: str) -> str:
+        return subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"], input=text, text=True,
+                              capture_output=True, check=True).stdout.strip()
+    base = f".grip/fields/alpha/records/{'1' * 40}/0000009"
+    files = {".grip/schema": grip_mod._REVIEW_BIND_SCHEMA + "\n", "repos/alpha/remote": "https://example.invalid/a.git",
+             "repos/alpha/path": "alpha", "repos/alpha/commit": "2" * 40, "repos/alpha/base": "3" * 40,
+             "repos/alpha/visibility": visibility}
+    for name, text in files.items():
+        git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob(text)},{base}/{name}")
+    git(root, "commit", "-q", "--no-verify", "-m", "a legacy-shaped record")
+
+
+def test_r12_a_legacy_record_naming_a_private_member_is_judged_like_any_other(tmp_path):
+    root, origin = _private_record(tmp_path, declare="")  # alone this pushes (R7)
+    _add_legacy_record(root, "private")
+    result = gr2(root, "push", "--to", _public(origin), "--recurse", "none", check=False)
+    assert result.returncode == 2 and "visibility_mismatch" in result.stderr, (result.returncode, result.stderr)
+    assert "visibility_unreadable_record" not in result.stderr, "a legacy record is readable, not refused as unknown"
+    assert _refs(origin) == {}
+
+
+def test_r12_control_a_legacy_record_naming_only_public_members_does_not_stop_the_push(tmp_path):
+    root, origin = _private_record(tmp_path, declare="")
+    _add_legacy_record(root, "public")
+    result = gr2(root, "push", "--to", _public(origin), "--recurse", "none", check=False)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    assert "refs/heads/main" in _refs(origin)
+
+
+def test_r13_a_record_only_on_a_merged_away_side_branch_is_still_sent(tmp_path):
+    """The merge below keeps the first parent's tree, so the pushed tip carries no record and default history
+    simplification follows only the first parent; the side branch's commits are sent all the same."""
+    root, origin = _store(tmp_path, "full")
+    git(root, "remote", "remove", "origin")
+    git(root, "switch", "-q", "-c", "side")
+    for name in ("alpha", "beta"):
+        work = root / name
+        git(work, "switch", "-q", "-c", "change")
+        (work / "wip.txt").write_text(f"{name} secret-marker-ZQX\n")
+        git(work, "add", "wip.txt")
+        git(work, "commit", "-q", "-m", f"{name}: change")
+    gr2_top(root, "review", "pin", str(root), "--visibility", "alpha=private", "--visibility", "beta=private")
+    gr2(root, "commit", "-m", "record on the side")
+    git(root, "switch", "-q", "main")
+    git(root, "commit", "-q", "--allow-empty", "--no-verify", "-m", "main moves")
+    git(root, "merge", "-q", "--no-verify", "-s", "ours", "--no-edit", "side")
+    assert "secret" not in git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout
+    assert ".grip/fields/alpha/records" not in git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout
+    result = gr2(root, "push", "--to", _public(origin), "--recurse", "none", check=False)
+    assert result.returncode == 2 and "visibility_mismatch" in result.stderr, (result.returncode, result.stderr)
+    assert _refs(origin) == {}
+
+
+def test_r14_allow_rewind_does_not_walk_past_the_check(tmp_path):
+    root, origin = _private_record(tmp_path)
+    assert gr2(root, "push", "--to", str(origin)).returncode == 0
+    work = root / "alpha"
+    git(work, "switch", "-q", "main")
+    (work / "later.txt").write_text("later\n")
+    git(work, "add", "later.txt")
+    git(work, "commit", "-q", "-m", "later")
+    git(work, "push", "-q", "origin", "main")
+    gr2(root, "commit", "-m", "alpha moved")
+    assert gr2(root, "push", "--recurse", "none").returncode == 0
+    git(work, "reset", "-q", "--hard", "HEAD~1")  # alpha's pin now moves backwards against origin's record
+    gr2(root, "commit", "-m", "alpha rewound")
+    git(root, "remote", "set-url", "origin", _public(origin))
+    result = gr2(root, "push", "--recurse", "none", "--allow-rewind", "alpha", check=False)
+    assert result.returncode == 2 and "visibility_mismatch" in result.stderr, (result.returncode, result.stderr)

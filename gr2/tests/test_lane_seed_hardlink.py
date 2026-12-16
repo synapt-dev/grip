@@ -53,3 +53,18 @@ def test_a_lane_with_no_cache_clones_from_the_url(tmp_path):
     clone_exec._lane_clone(url, lane, reference=None)
     assert not (lane / ".git" / "objects" / "info" / "alternates").exists()
     assert _git(lane, "remote", "get-url", "origin") == url
+
+
+def test_a_seeded_lane_keeps_its_cache_packs_shared_through_its_own_gc(tmp_path):
+    bare, _ = _host_with_branch(tmp_path)
+    url = f"file://{bare}"
+    cache = tmp_path / "cache" / "host.git"
+    gitops.ensure_repo_cache(url, cache)
+    _git(cache, "gc", "-q")                                   # one pack in the cache
+    lane = tmp_path / "lane"
+    clone_exec._lane_clone(url, lane, reference=cache)
+    packs = sorted((lane / ".git" / "objects" / "pack").glob("pack-*.pack"))
+    assert packs and all(p.with_suffix(".keep").exists() for p in packs)
+    cache_inodes = {p.stat().st_ino for p in (cache / "objects" / "pack").glob("pack-*.pack")}
+    _git(lane, "gc", "-q")
+    assert {p.stat().st_ino for p in (lane / ".git" / "objects" / "pack").glob("pack-*.pack")} & cache_inodes

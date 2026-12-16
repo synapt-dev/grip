@@ -570,6 +570,7 @@ def _git_clone(repo_url: str, target: Path, *, branch: str, reference: Path | No
                     f"failed to point the seeded clone's origin at {repo_url!r}:\n"
                     f"{set_url.stderr.strip() or set_url.stdout.strip()}"
                 )
+            _keep_seeded_packs(target)
             return
         raise CloneExecutionError(
             f"failed to seed {repo_url} at branch {branch!r} from workspace cache {reference}:\n"
@@ -825,6 +826,14 @@ _LANE_PUBLISH_LOCK_TIMEOUT_S = 120.0
 _LANE_PUBLISH_POLL_S = 0.05
 
 
+def _keep_seeded_packs(target: Path) -> None:
+    """Mark each pack a cache seed hardlinked into ``target`` with a .keep file, so a gc in the clone leaves those
+    packs as they are and their files stay shared with the cache instead of being rewritten into new copies."""
+    pack_dir = target / ".git" / "objects" / "pack"
+    for pack in sorted(pack_dir.glob("pack-*.pack")):
+        pack.with_suffix(".keep").touch()
+
+
 def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
     """Clone the canonical URL at its default branch. No ``--branch``: the lane's
     branch (which may be unpushed) is seeded by a one-shot fetch from the source
@@ -848,6 +857,7 @@ def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
                 f"failed to point the seeded lane's origin at {repo_url!r}:\n"
                 f"{set_url.stderr.strip() or set_url.stdout.strip()}"
             )
+        _keep_seeded_packs(target)
         return
     proc = gitops.clone("--quiet", "--", repo_url, str(target))
     if proc.returncode != 0:

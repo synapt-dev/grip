@@ -76,7 +76,22 @@ def test_native_lane_display_enter_and_alternates_follow_selected_commit(selecte
             assert (path/'.git/objects/info/alternates').read_text().strip()==str(root/'.grip/cache/repos'/f"{member['name']}.git"/'objects')
 
 
-@pytest.mark.parametrize("stage", ["cache seeding", "clone materialization"])
+def test_cache_seeding_failure_refuses_before_the_root_moves(selected_workspace, monkeypatch, capsys):
+    # Cache seeding (and the pin check) runs in planning, before the root detaches, so a failure there moves nothing.
+    ws, remote, commits, rows = selected_workspace
+    head_before = _git(ws, 'rev-parse', 'HEAD')
+    primary = OSError('injected cache failure')
+    def fail(*args, **kwargs):
+        raise primary
+    monkeypatch.setattr(grip_cli.gitops, 'ensure_repo_cache', fail)
+    with pytest.raises(OSError) as caught:
+        grip_cli._native_store_checkout(ws, commits[0])
+    assert caught.value is primary
+    assert _git(ws, 'rev-parse', 'HEAD') == head_before
+    assert 'THIS WORKSPACE IS PART-APPLIED' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stage", ["clone materialization"])
 def test_post_detach_failure_preserves_primary_and_existing_checkout(selected_workspace, monkeypatch, capsys, stage):
     ws, remote, commits, rows = selected_workspace
     legacy = ws / 'engine'
@@ -104,26 +119,29 @@ def test_post_detach_failure_preserves_primary_and_existing_checkout(selected_wo
 
 def test_post_detach_diagnostic_failure_does_not_replace_primary(selected_workspace, monkeypatch):
     ws, _, commits, _ = selected_workspace
-    primary = OSError('original cache failure')
-    def fail_cache(*args, **kwargs):
+    primary = OSError('original materialization failure')
+    def fail_clone(*args, **kwargs):
         raise primary
     def fail_diagnostic(*args, **kwargs):
         raise OSError('stderr failure')
-    monkeypatch.setattr(grip_cli.gitops, 'ensure_repo_cache', fail_cache)
+    from gr2.python_cli import clone_exec
+    monkeypatch.setattr(clone_exec, 'materialize_lane_clone', fail_clone)
     monkeypatch.setattr(grip_cli.typer, 'echo', fail_diagnostic)
     with pytest.raises(OSError) as caught:
         grip_cli._native_store_checkout(ws, commits[0])
     assert caught.value is primary
     assert _git(ws, 'rev-parse', 'HEAD') == commits[0]
-    assert any('cache seeding failed' in note for note in primary.__notes__)
+    assert any('clone materialization failed' in note for note in primary.__notes__)
 
 
 def test_lane_create_preserves_detached_native_root_on_cache_failure(selected_workspace, monkeypatch):
+    # The cache is seeded in planning now, so the post-detach failure this row guards is a clone failure.
     ws, _, commits, _ = selected_workspace
-    primary = OSError('original cache failure')
+    primary = OSError('original clone failure')
     def fail(*args, **kwargs):
         raise primary
-    monkeypatch.setattr(grip_cli.gitops, 'ensure_repo_cache', fail)
+    from gr2.python_cli import clone_exec
+    monkeypatch.setattr(clone_exec, 'materialize_lane_clone', fail)
     result = runner.invoke(app.app, ['lane','create',str(ws),'a','partial','--workspace-commit',commits[0]])
     assert result.exception is primary
     root = ws/'agents/a/lanes/partial'

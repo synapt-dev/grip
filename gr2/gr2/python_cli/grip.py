@@ -1784,7 +1784,7 @@ def _reader_clone(remote: str, base: str, range_text: str, lane_dir: Path) -> di
     from . import review_ephemeral
     mirror = review_ephemeral.review_cache_root() / f"{review_ephemeral.mirror_basename(remote)}.git"
     try:
-        gitops.ensure_repo_cache(remote, mirror)
+        gitops.ensure_repo_cache(remote, mirror, full_mirror=True)
     except (SystemExit, OSError):  # a refresh that failed, or a cache root that cannot be written (or a full disk)
         return None
     # Objects are named by their content, so a mirror that carries the base serves the right bytes

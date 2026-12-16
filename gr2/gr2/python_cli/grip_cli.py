@@ -3413,6 +3413,21 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
             raise NativeStoreRefusal("selected .gitinclude must be a regular blob", 4)
         if _store_git(root, "ls-tree", sha, "--", ".gitignore").stdout:
             raise NativeStoreRefusal("selected commit tracks generated .gitignore; resolve the declaration conflict before checkout", 4)
+    # Every member to clone has its cache and its pin BEFORE the root moves. A workspace cache narrows to branches,
+    # tags and gr2's own refs, so a pin held only by a host pull ref is fetched by sha here; a pin the cache still
+    # lacks refuses now, with nothing moved, instead of failing inside the member loop and leaving the workspace
+    # part-applied.
+    for member, path, exists in planned:
+        if exists:
+            continue
+        cache = grip_dir(root) / "cache" / "repos" / f"{member['name']}.git"
+        gitops.ensure_repo_cache(member["remote"], cache)
+        if not gitops.ensure_commit_in_cache(member["remote"], cache, member["pin"]):
+            raise NativeStoreRefusal(
+                f"{member['name']}: pin {member['pin'][:12]} is not in the repo cache {cache}, and its remote did not"
+                f" serve it by sha; nothing was moved. Push that commit to the member's remote, or remove {cache}"
+                f" so the next run seeds a fresh cache", 5,
+            )
     # Member planning precedes root movement. Later materialization failures may
     # leave a partially applied selected C, so preserve every existing directory.
     _store_git(root, "checkout", "--detach", sha)
@@ -3435,9 +3450,7 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
             if not exists:
                 from .clone_exec import materialize_lane_clone
 
-                cache = grip_dir(root) / "cache" / "repos" / f"{name}.git"
-                stage = "cache seeding"
-                gitops.ensure_repo_cache(member["remote"], cache)
+                cache = grip_dir(root) / "cache" / "repos" / f"{name}.git"  # seeded, with the pin, in planning
                 # Keep the existing cache and ordinary reference-clone owners.
                 stage = "clone materialization"
                 if path.exists():

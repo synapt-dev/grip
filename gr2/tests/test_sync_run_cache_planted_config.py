@@ -99,7 +99,9 @@ def test_an_unknown_key_is_refused_by_name_not_value(tmp_path: Path) -> None:
 def test_a_cache_gr2_made_and_repointed_refreshes(tmp_path: Path) -> None:
     src, cache = _made_cache(tmp_path)
     keys = set(_git("--git-dir", str(cache), "config", "--local", "--list", "--name-only").splitlines())
-    assert {"remote.origin.url", "remote.origin.fetch", "remote.origin.mirror"} <= keys, keys
+    # A workspace cache is seeded with `clone --bare` (narrow refspecs), which writes remote.origin.url and no fetch
+    # or mirror key; every key it holds is on the allowlist.
+    assert "remote.origin.url" in keys, keys
     assert _refusal(src, cache) == ""
     assert _git("--git-dir", str(cache), "rev-parse", "HEAD") == _git("-C", str(src), "rev-parse", "HEAD")
 

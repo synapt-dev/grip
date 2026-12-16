@@ -970,7 +970,19 @@ def _refuse_cache_keys_outside_allowlist(cache_repo_root: Path) -> None:
         )
 
 
-def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | None = None) -> bool:
+# A WORKSPACE cache narrows to these: branches, tags and gr2's own review/approval/check refs. A full mirror also
+# copies every refs/pull/* a host keeps (29,666 for django, a 778 MiB pack against 281 MiB for a plain clone), which
+# no workspace lane reads: `review checkout-pr` fetches a PR head from the member's origin, not from the cache. Review
+# caches pass no refspecs and stay full mirrors, since a fork PR head lives only under refs/pull.
+WORKSPACE_CACHE_REFSPECS = (
+    "+refs/heads/*:refs/heads/*",
+    "+refs/tags/*:refs/tags/*",
+    "+refs/dev.synapt.grip/*:refs/dev.synapt.grip/*",
+)
+
+
+def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | None = None,
+                      full_mirror: bool = False) -> bool:
     """Ensure a local bare mirror exists for a repo URL.
 
     When the cache does not yet exist and ``local_source`` names an existing git
@@ -987,9 +999,18 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     existed, or by a human whose own SSH works, must not keep failing on every
     later refresh), then the effective url is fetched with the mirror refspec.
 
+    By default a network seed and every refresh take WORKSPACE_CACHE_REFSPECS only; ``full_mirror=True`` (the review
+    caches) keeps +refs/*:refs/*. Narrow is the default so a caller that forgets the argument fails toward the small
+    cache, never back toward every pull ref. A refresh prunes only inside the refspecs'
+    destinations, so a narrowed refresh of a cache seeded as a full mirror leaves its other refs (refs/pull/*)
+    in place: deleting them could drop objects a lane borrows through its alternates. A seed from a local checkout
+    stays a mirror of that checkout either way: a checkout holds no host pull refs, and its remote-tracking refs may
+    be the only ref to a pinned commit before the first network refresh.
+
     Returns True if a cache was created, False if it already existed and was refreshed, or already held a mirror of
     another repo (origin neither url nor the effective url) and was left untouched.
     """
+    fetch_refspecs = ("+refs/*:refs/*",) if full_mirror else WORKSPACE_CACHE_REFSPECS
     effective_url = _effective_remote_url(url)
 
     if cache_repo_root.exists():
@@ -1023,8 +1044,7 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
             raise SystemExit(f"refusing to refresh repo cache {cache_repo_root}: url is option-shaped or holds a control character")
         _refuse_planted_cache_remotes(cache_repo_root)
         _refuse_cache_keys_outside_allowlist(cache_repo_root)
-        proc = _cache_git(cache_repo_root, ["fetch", "--prune", "--", effective_url, "+refs/*:refs/*"]
-        )
+        proc = _cache_git(cache_repo_root, ["fetch", "--prune", "--", effective_url, *fetch_refspecs])
         if proc.returncode != 0:
             raise SystemExit(f"failed to refresh repo cache {cache_repo_root}:\n{proc.stderr or proc.stdout}")
         return False
@@ -1045,10 +1065,16 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     # An empty template, so a user's init.templateDir config (gc.auto, hooks) is not copied into the cache;
     # the remote named origin and a umask share mode, so a user's clone.defaultRemoteName or
     # core.sharedRepository cannot write keys the refresh refuses or skips.
-    proc = clone("--mirror", "--template=", "--origin", "origin", "--", seed_source, str(cache_repo_root),
-                 config=("core.sharedRepository=umask",))
+    narrow_seed = not full_mirror and not seed_from_local
+    proc = clone("--bare" if narrow_seed else "--mirror", "--template=", "--origin", "origin", "--", seed_source,
+                 str(cache_repo_root), config=("core.sharedRepository=umask",))
     if proc.returncode != 0:
         raise SystemExit(f"failed to seed repo cache {_shown_arg(seed_source)} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
+    if narrow_seed:
+        # `clone --bare` brings branches and tags; the refspecs' other namespaces (gr2's own refs) come in one fetch.
+        proc = _cache_git(cache_repo_root, ["fetch", "--", seed_source, *fetch_refspecs])
+        if proc.returncode != 0:
+            raise SystemExit(f"failed to seed repo cache {_shown_arg(seed_source)} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
 
     if seed_from_local:
         # The mirror's origin must be the URL that will actually work for a
@@ -1063,6 +1089,35 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
                 f"origin to {_shown_arg(effective_url)}:\n{remote_proc.stderr or remote_proc.stdout}"
             )
     return True
+
+
+# A commit fetched into a narrowed cache by sha is held by a ref here, a namespace no cache refspec's destination
+# covers, so no refresh's --prune removes it and a lane that borrows it through alternates keeps its objects.
+CACHE_PIN_NAMESPACE = "refs/dev.synapt.grip-pins/"
+_HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def ensure_commit_in_cache(url: str, cache_repo_root: Path, sha: str) -> bool:
+    """Make ``sha`` a commit in the cache, fetching it from ``url`` by sha when the narrowed cache lacks it (a pin
+    held only by a host pull ref, which a full mirror carried). Returns True when the commit is in the cache after
+    the call, False when the cache is another repo's mirror or the host would not serve the sha; the caller then
+    refuses before anything moves. The fetch runs the refresh's own guards first."""
+    if not _HEX_SHA.fullmatch(sha or ""):
+        raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: pin is not a full lowercase hex sha")
+    if git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0:
+        return True
+    effective_url = _effective_remote_url(url)
+    origin_proc = _cache_git(cache_repo_root, ["config", "--get-all", "remote.origin.url"])
+    if origin_proc.stdout.splitlines() not in ([url], [effective_url]):
+        return False
+    if not effective_url or effective_url.startswith("-") or unsafe_in_identifier(effective_url):
+        raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: url is option-shaped or holds a control character")
+    _refuse_planted_cache_remotes(cache_repo_root)
+    _refuse_cache_keys_outside_allowlist(cache_repo_root)
+    proc = _cache_git(cache_repo_root, ["fetch", "--no-tags", "--", effective_url, f"{sha}:{CACHE_PIN_NAMESPACE}{sha}"])
+    if proc.returncode != 0:
+        return False
+    return git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
 def clone_repo(url: str, target_repo_root: Path, *, reference_repo_root: Path | None = None) -> bool:

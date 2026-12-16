@@ -1,6 +1,6 @@
 """The target half of the review visibility rule, applied to the records a push of the root's history would send.
 
-A review record is committed into the root's own tree at `.grip/fields/<member>/records/<pin>/<n>`, so any push of the
+A review record is committed into the root's own tree at `<fields dir>/<member>/records/<pin>/<n>`, so any push of the
 root's branch carries it. This module is the one check both doors call: `store push` (inline, before anything is
 sent) and the root's pre-push hook (a plain `git push`). It reads every record tree in the history being pushed, takes
 each member's declared visibility from the review, and refuses a destination that reads public when a record names a
@@ -22,8 +22,9 @@ import tomllib
 from pathlib import Path
 
 from . import gitops
+from .layout import FIELDS_DIR, GRIP_DIR
 
-_RECORD_PATH = re.compile(r"\.grip/fields/[^/]+/records/[^/]+/[^/]+")
+_RECORD_PATH = re.compile(re.escape(FIELDS_DIR) + r"/[^/]+/records/[^/]+/[^/]+")
 _HEX2 = re.compile(r"[0-9a-f]{2}")
 
 
@@ -59,7 +60,7 @@ def record_trees(root: Path, tips: list[str]) -> list[tuple[str, str]]:
     the part a tracking ref says the target lacks: tracking refs describe the origin at the last push, not the address
     now, so after a repoint they would skip records already sent elsewhere. `--full-history` keeps a side branch's
     commits that a merge dropped, because they are sent too."""
-    walk = _git(root, "log", "--full-history", "--format=%H", *tips, "--", ".grip/fields")
+    walk = _git(root, "log", "--full-history", "--format=%H", *tips, "--", FIELDS_DIR)
     if walk.returncode:
         # a walk that failed found nothing, which must never read as "no records"
         raise RuntimeError(walk.stderr.strip() or "git log of the pushed history failed")
@@ -67,7 +68,7 @@ def record_trees(root: Path, tips: list[str]) -> list[tuple[str, str]]:
     seen: set[str] = set()
     found: list[tuple[str, str]] = []
     for commit in commits:
-        listed = _git(root, "ls-tree", "-r", "-d", "-t", "-z", commit, "--", ".grip/fields").stdout
+        listed = _git(root, "ls-tree", "-r", "-d", "-t", "-z", commit, "--", FIELDS_DIR).stdout
         for row in filter(None, listed.split("\0")):
             head, path = row.split("\t", 1)
             _mode, kind, oid = head.split()
@@ -90,9 +91,9 @@ def review_states(root: Path, tree: str) -> dict[str, dict[str, str]]:
     """{member key: {"remote", "visibility"?}} of a review record tree. Raises GripCorruptError when it is unreadable."""
     from . import grip as grip_mod
     if not grip_mod._is_field_tree_bind(root, tree):
-        # The legacy shape: `.grip/schema` and `repos/<key>/<field>` blobs. Read with the reader the bind path uses, so
+        # The legacy shape: a schema entry and `repos/<key>/<field>` blobs. Read with the reader the bind path uses, so
         # an old store is judged like any other; a tree that claims no review schema is not a record at all.
-        schema = _git(root, "show", f"{tree}:.grip/schema").stdout.strip()
+        schema = _git(root, "show", f"{tree}:{GRIP_DIR}/schema").stdout.strip()
         if schema != grip_mod._REVIEW_BIND_SCHEMA:
             raise grip_mod.GripCorruptError("not a gr2 pinned review record")
     states = grip_mod._read_repo_state(root, tree, bind=True)

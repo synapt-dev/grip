@@ -571,6 +571,7 @@ def _git_clone(repo_url: str, target: Path, *, branch: str, reference: Path | No
                     f"{set_url.stderr.strip() or set_url.stdout.strip()}"
                 )
             _keep_seeded_packs(target)
+            _refresh_seeded_origin(target, repo_url, "clone")
             return
         raise CloneExecutionError(
             f"failed to seed {repo_url} at branch {branch!r} from workspace cache {reference}:\n"
@@ -826,6 +827,19 @@ _LANE_PUBLISH_LOCK_TIMEOUT_S = 120.0
 _LANE_PUBLISH_POLL_S = 0.05
 
 
+def _refresh_seeded_origin(target: Path, repo_url: str, what: str) -> None:
+    """A clone seeded from the cache sees the CACHE's branches as origin's, and the cache can be behind the remote.
+    One fetch from the canonical URL brings origin's refs to the remote's live state, as a clone from the URL would
+    have; the objects are already on disk, so it moves only what the cache lacks, and --prune drops a branch the
+    remote no longer has."""
+    fetch = gitops.git(target, "fetch", "--quiet", "--prune", "origin")
+    if fetch.returncode != 0:
+        raise CloneExecutionError(
+            f"failed to refresh the seeded {what}'s origin from {repo_url!r}:\n"
+            f"{fetch.stderr.strip() or fetch.stdout.strip()}"
+        )
+
+
 def _keep_seeded_packs(target: Path) -> None:
     """Mark each pack a cache seed hardlinked into ``target`` with a .keep file, so a gc in the clone leaves those
     packs as they are and their files stay shared with the cache instead of being rewritten into new copies."""
@@ -858,6 +872,7 @@ def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
                 f"{set_url.stderr.strip() or set_url.stdout.strip()}"
             )
         _keep_seeded_packs(target)
+        _refresh_seeded_origin(target, repo_url, "lane")
         return
     proc = gitops.clone("--quiet", "--", repo_url, str(target))
     if proc.returncode != 0:

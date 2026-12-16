@@ -151,6 +151,45 @@ def test_helper_fetches_a_pull_only_commit_by_sha_and_pins_it_through_refresh_an
     assert subprocess.run(["git", "-C", str(cache), "cat-file", "-e", f"{pr_head}^{{commit}}"]).returncode == 0
 
 
+def test_helper_pins_a_commit_already_present_so_a_borrowing_lane_survives_the_branch_deletion(host, tmp_path):
+    """A commit held in the cache only by a host branch is pinned when reported present: once the host deletes the
+    branch, a narrowed refresh prunes the branch ref, and without the pin a lane borrowing the commit fails fsck after
+    gc. A full mirror kept it through the host's refs/pull/*."""
+    bare, _, _ = host
+    work = tmp_path / "work2"
+    subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
+    _git(work, "switch", "-q", "-c", "feat")
+    feat = _commit(work, "feat")
+    _git(work, "push", "-q", "origin", "feat")
+    _git(bare, "update-ref", "refs/pull/2/head", feat)
+    cache = tmp_path / "cache" / "host.git"
+    gitops.ensure_repo_cache(_url(bare), cache)
+    assert _git(cache, "rev-parse", "refs/heads/feat") == feat
+    lane = tmp_path / "lane"
+    subprocess.run(["git", "clone", "-q", "--reference-if-able", str(cache), str(bare), str(lane)], check=True)
+    _git(lane, "fetch", "-q", str(cache), "refs/heads/feat:refs/heads/featlane")
+    assert gitops.ensure_commit_in_cache(_url(bare), cache, feat) is True
+    assert _refs(cache, gitops.CACHE_PIN_NAMESPACE) == [f"{gitops.CACHE_PIN_NAMESPACE}{feat}"]
+    _git(bare, "branch", "-D", "feat")                   # the PR branch deleted after merge
+    gitops.ensure_repo_cache(_url(bare), cache)          # narrowed refresh prunes refs/heads/feat
+    assert _refs(cache, "refs/heads/feat") == []
+    _git(cache, "gc", "-q", "--prune=now")
+    subprocess.run(["git", "-C", str(lane), "fsck", "--no-progress"], check=True, capture_output=True)
+    assert _git(lane, "rev-parse", "featlane") == feat
+
+
+def test_helper_reports_a_commit_present_in_another_repos_cache_without_pinning_it(host, tmp_path):
+    bare, main, _ = host
+    other = tmp_path / "other.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True)
+    cache = tmp_path / "cache" / "host.git"
+    gitops.ensure_repo_cache(str(other), cache)
+    _git(cache, "fetch", "-q", str(bare), "refs/heads/main:refs/localsrc/k/head")   # the commit, in ANOTHER repo's cache
+    assert subprocess.run(["git", "-C", str(cache), "cat-file", "-e", f"{main}^{{commit}}"]).returncode == 0
+    assert gitops.ensure_commit_in_cache(_url(bare), cache, main) is True
+    assert _refs(cache, gitops.CACHE_PIN_NAMESPACE) == []
+
+
 @pytest.mark.parametrize("sha", ["--upload-pack=touch x", "abc", "A" * 40, "g" * 40, ""])
 def test_helper_refuses_a_non_hex_pin_before_any_git_call(host, tmp_path, monkeypatch, sha):
     bare, _, _ = host

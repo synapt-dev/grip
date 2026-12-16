@@ -1101,14 +1101,22 @@ def ensure_commit_in_cache(url: str, cache_repo_root: Path, sha: str) -> bool:
     """Make ``sha`` a commit in the cache, fetching it from ``url`` by sha when the narrowed cache lacks it (a pin
     held only by a host pull ref, which a full mirror carried). Returns True when the commit is in the cache after
     the call, False when the cache is another repo's mirror or the host would not serve the sha; the caller then
-    refuses before anything moves. The fetch runs the refresh's own guards first."""
+    refuses before anything moves. The fetch runs the refresh's own guards first.
+
+    In this repo's own cache the pin is held under CACHE_PIN_NAMESPACE whether it was fetched or already present: a
+    commit already present may be held only by a branch ref, which a narrowed refresh prunes once the host deletes
+    the branch (a full mirror also kept it through the host's refs/pull/*), and a lane borrowing it through
+    alternates would then lose its objects at the cache's next gc. Another repo's cache is never written."""
     if not _HEX_SHA.fullmatch(sha or ""):
         raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: pin is not a full lowercase hex sha")
-    if git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0:
-        return True
     effective_url = _effective_remote_url(url)
     origin_proc = _cache_git(cache_repo_root, ["config", "--get-all", "remote.origin.url"])
-    if origin_proc.stdout.splitlines() not in ([url], [effective_url]):
+    own_cache = origin_proc.stdout.splitlines() in ([url], [effective_url])
+    if git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0:
+        if own_cache:
+            _cache_git(cache_repo_root, ["update-ref", f"{CACHE_PIN_NAMESPACE}{sha}", sha])
+        return True
+    if not own_cache:
         return False
     if not effective_url or effective_url.startswith("-") or unsafe_in_identifier(effective_url):
         raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: url is option-shaped or holds a control character")

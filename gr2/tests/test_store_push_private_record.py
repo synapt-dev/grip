@@ -9,7 +9,9 @@ R9/R11 the hook, R10 `--recurse none`.
 Each row names what must make it go red:
   * the check is not run in `store push`                         -> R1, R10
   * the check runs before the recorded origin is written back    -> R1 (remote list and config unchanged)
-  * the hook does not judge the URL git hands it (argv[2])       -> R9, R11
+  * the hook does not judge the URL git hands it (argv[2])       -> R15 (R9 and R11 push by URL or through a
+    one-url remote, where argv[1] names the same address, so they cannot tell the two apart)
+  * an approval or checks tree is read as a review                -> R16
 """
 from __future__ import annotations
 
@@ -257,3 +259,36 @@ def test_r14_allow_rewind_does_not_walk_past_the_check(tmp_path):
     git(root, "remote", "set-url", "origin", _public(origin))
     result = gr2(root, "push", "--recurse", "none", "--allow-rewind", "alpha", check=False)
     assert result.returncode == 2 and "visibility_mismatch" in result.stderr, (result.returncode, result.stderr)
+
+
+def test_r15_a_remote_with_two_pushurls_is_judged_on_each_url_git_hands_the_hook(tmp_path):
+    """git runs the pre-push hook once per push url and `git remote get-url --push` names only the first, so a hook
+    that judged the remote's name, or that first url, would let the second url through. Host-local first, public second."""
+    root, origin = _private_record(tmp_path)
+    local = tmp_path / "local.git"
+    git(tmp_path, "init", "-q", "--bare", str(local))
+    git(root, "remote", "add", "both", str(local))
+    git(root, "remote", "set-url", "--add", "--push", "both", str(local))
+    git(root, "remote", "set-url", "--add", "--push", "both", _public(origin))
+    result = git(root, "push", "both", "main", check=False)
+    assert result.returncode != 0
+    assert "visibility_mismatch" in result.stderr, result.stderr  # our refusal, not a DNS failure
+    assert _marker_blobs(origin) == 0, "nothing may reach the public url"
+
+
+def test_r16_an_approval_and_a_checks_tree_are_skipped_not_read_as_reviews(tmp_path):
+    """The records directory also holds an approval link tree (only approval.json) and a checks tree (a fan-out
+    directory). Neither is a review and neither names a member, so a store with one of each and no private member
+    pushes to a public target; read as reviews they would be refused as unreadable."""
+    root, origin = _private_record(tmp_path, declare="public")
+
+    def blob(text: str) -> str:
+        return subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"], input=text, text=True,
+                              capture_output=True, check=True).stdout.strip()
+    base = ".grip/fields/alpha/records/" + "4" * 40
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob('approved\n')},{base}/0000011/approval.json")
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob('check\n')},{base}/0000012/ab/cdef0123")
+    git(root, "commit", "-q", "--no-verify", "-m", "an approval link and a checks tree")
+    result = git(root, "push", _public(origin), "main", check=False)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    assert "refs/heads/main" in _refs(origin)

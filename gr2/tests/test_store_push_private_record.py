@@ -12,6 +12,7 @@ Each row names what must make it go red:
   * the hook does not judge the URL git hands it (argv[2])       -> R15 (R9 and R11 push by URL or through a
     one-url remote, where argv[1] names the same address, so they cannot tell the two apart)
   * an approval or checks tree is read as a review                -> R16
+  * an empty answer from the record reader is read as "no private member" -> R17
 """
 from __future__ import annotations
 
@@ -292,3 +293,19 @@ def test_r16_an_approval_and_a_checks_tree_are_skipped_not_read_as_reviews(tmp_p
     result = git(root, "push", _public(origin), "main", check=False)
     assert result.returncode == 0, (result.returncode, result.stderr)
     assert "refs/heads/main" in _refs(origin)
+
+
+def test_r17_a_legacy_record_with_the_schema_and_no_members_is_refused_not_read_as_public(tmp_path):
+    """A reader that finds nothing to read has not found "no private member": a legacy-shaped tree that carries the
+    review schema and no `repos/` entry reads as an empty answer, and the empty answer is refused by name."""
+    from gr2.python_cli import grip as grip_mod
+
+    root, origin = _private_record(tmp_path, declare="")  # alone this pushes (R7)
+    schema = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                            input=grip_mod._REVIEW_BIND_SCHEMA + "\n", text=True, capture_output=True,
+                            check=True).stdout.strip()
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{schema},.grip/fields/alpha/records/{'5' * 40}/0000013/.grip/schema")
+    git(root, "commit", "-q", "--no-verify", "-m", "a record with the schema and no members")
+    result = gr2(root, "push", "--to", _public(origin), "--recurse", "none", check=False)
+    assert result.returncode == 2 and "visibility_unreadable_record" in result.stderr, (result.returncode, result.stderr)
+    assert _refs(origin) == {}

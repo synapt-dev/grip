@@ -73,7 +73,9 @@ def test_native_lane_display_enter_and_alternates_follow_selected_commit(selecte
             assert _git(path,'rev-parse','HEAD')==member['pin']
             assert _git(path,'branch','--show-current')=='feature/shared'
             assert (path/'.git').is_dir()
-            assert (path/'.git/objects/info/alternates').read_text().strip()==str(root/'.grip/cache/repos'/f"{member['name']}.git"/'objects')
+            assert not (path/'.git/objects/info/alternates').exists()  # seeded by hardlink, never borrowing (grip#1731)
+            cache_inodes={p.stat().st_ino for p in (root/'.grip/cache/repos'/f"{member['name']}.git"/'objects').rglob('*') if p.is_file()}
+            assert any(p.is_file() and p.stat().st_ino in cache_inodes for p in (path/'.git/objects').rglob('*'))
 
 
 def test_cache_seeding_failure_refuses_before_the_root_moves(selected_workspace, monkeypatch, capsys):

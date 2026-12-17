@@ -266,39 +266,24 @@ class TestCloneIsolation(CloneExecTestBase):
 
 
 class TestAlternatesBinding(CloneExecTestBase):
-    def test_zero_byte_alternates_does_not_satisfy_a_declared_reference(self):
-        """Sentinel's survivor. An empty file makes 'every entry is the declared
-        cache' VACUOUSLY TRUE, so an all()-shaped guard admits it while the
-        clone has no object sharing at all -- the perf lever silently absent
-        and the contract silently unmet."""
+    def test_a_clone_seeded_from_the_cache_has_no_alternate_and_passes(self):
+        """A clone seeded from the cache holds its objects by hardlink and writes no alternates file (grip#1731:
+        a lane borrowing through alternates lost commits the cache later dropped). No alternate is now the
+        expected shape for a declared reference, so an absent file passes."""
         clone = self._healthy_clone()
-        self._alternates_path(clone).write_text("")
+        path = self._alternates_path(clone)
+        if path.exists():
+            path.unlink()
+        self._verify(clone)
 
-        with self.assertRaises(CloneExecutionError) as ctx:
-            self._verify(clone)
-        self.assertIn("declares no alternate", str(ctx.exception))
-
-    def test_whitespace_only_alternates_does_not_satisfy_a_declared_reference(self):
-        """Same vacuous-truth class as zero-byte, one layer up: a guard that
-        strips blank lines before comparing sets is equally empty, and a guard
-        that only checks st_size > 0 admits this one."""
-        clone = self._healthy_clone()
-        self._alternates_path(clone).write_text("\n   \n\n")
-
-        with self.assertRaises(CloneExecutionError) as ctx:
-            self._verify(clone)
-        self.assertIn("declares no alternate", str(ctx.exception))
-
-    def test_missing_alternates_file_does_not_satisfy_a_declared_reference(self):
-        """Distinct INPUT from zero-byte, reaching a distinct code path: absent
-        raises FileNotFoundError where empty returns "". This is the state
-        --reference-if-able actually produces when the cache is missing."""
-        clone = self._healthy_clone()
-        self._alternates_path(clone).unlink()
-
-        with self.assertRaises(CloneExecutionError) as ctx:
-            self._verify(clone)
-        self.assertIn("declares no alternate", str(ctx.exception))
+    def test_empty_or_whitespace_alternates_reads_as_no_alternate(self):
+        """An empty or blank alternates file names no foreign store, so it is the no-alternate shape, not an
+        undeclared sharing; the set check must not misread blank lines as entries."""
+        for i, text in enumerate(("", "\n   \n\n")):
+            with self.subTest(text=text):
+                clone = self._make_clone(self.tmp / f"blank-alternates-{i}", reference=self.cache_path)
+                self._alternates_path(clone).write_text(text)
+                self._verify(clone)
 
     def test_foreign_alternate_entry_alongside_the_cache_is_rejected(self):
         """The declared cache IS present, so a guard asking 'is the cache in
@@ -552,11 +537,10 @@ class TestClonePublication(CloneExecTestBase):
         self.assertTrue((dest / ".git").is_dir(), "published clone must own its git dir")
         self.assertEqual(gitops.current_branch(dest), "main")
         self.assertEqual(gitops.remote_origin_url(dest), self.repo_url)
-        self.assertEqual(
-            self._alternates_path(dest).read_text().split(),
-            [str((self.cache_path / "objects").resolve())],
-            "the declared cache must be the clone's only alternate",
-        )
+        self.assertFalse(self._alternates_path(dest).exists(), "a clone seeded from the cache must not borrow")
+        clone_inodes = {p.stat().st_ino for p in (dest / ".git" / "objects").rglob("*") if p.is_file()}
+        cache_inodes = {p.stat().st_ino for p in (self.cache_path / "objects").rglob("*") if p.is_file()}
+        self.assertTrue(clone_inodes & cache_inodes, "the clone must be seeded from the declared cache (hardlinks)")
         self.assertEqual(evidence["kind"], "clone")
         self.assertIs(evidence["reused"], False)
 
@@ -1128,9 +1112,9 @@ class TestReceiptEvidenceCompleteness(CloneExecTestBase):
         self.assertEqual(evidence["cache_path"], self.cache_rel)
         self.assertEqual(
             evidence["approved_alternates"],
-            [str(Path(self.cache_rel) / "objects")],
-            "approved-alternate evidence must be the alternate git will actually "
-            "read, expressed workspace-relatively",
+            [],
+            "approved-alternate evidence must be the alternates git will actually read: none, for a clone seeded "
+            "from the cache by hardlink",
         )
         self.assertEqual(evidence["clone_state"]["working_tree"], "clean")
 

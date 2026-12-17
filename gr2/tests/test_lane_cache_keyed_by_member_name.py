@@ -70,8 +70,16 @@ def _create(root: str, repos: list[str], lane: str = "feature"):
 
 
 def _alternate(ws: Path, lane: str, name: str) -> str:
+    """The cache objects directory the lane was SEEDED from. A lane seeded from the cache holds its objects by
+    hardlink and writes no alternates file (grip#1731), so the cache is the one whose object files share an inode
+    with the lane's; exactly one cache must."""
     repo = ws / "agents" / "atlas" / "lanes" / lane / "repos" / name
-    return (repo / ".git" / "objects" / "info" / "alternates").read_text().strip()
+    assert not (repo / ".git" / "objects" / "info" / "alternates").exists(), "a seeded lane must not borrow"
+    lane_inodes = {p.stat().st_ino for p in (repo / ".git" / "objects").rglob("*") if p.is_file()}
+    seeded = [cache / "objects" for cache in sorted((ws / ".grip" / "cache" / "repos").iterdir())
+              if any(p.is_file() and p.stat().st_ino in lane_inodes for p in (cache / "objects").rglob("*"))]
+    assert len(seeded) == 1, seeded
+    return str(seeded[0])
 
 
 def _caches(ws: Path) -> list[str]:

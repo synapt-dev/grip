@@ -536,10 +536,13 @@ def _pushed_commits(root: Path, local: str, remote_sha: str, remote: str) -> lis
     return walk.stdout.split()
 
 
-def run_pre_push(root: Path, lines: list[str], remote: str = "") -> int:
+def run_pre_push(root: Path, lines: list[str], remote: str = "", url: str = "") -> int:
     """0 to let the push proceed. EVERY pushed root commit's pins must be covered by their upstreams (a bypassed
-    commit below the tip is checked like the tip)."""
+    commit below the tip is checked like the tip), and no record in the pushed history may name a private member when
+    the destination reads public. The destination is the URL git hands the hook (`url`, argv[2]); a name alone is
+    resolved through `git remote`."""
     from . import grip_cli as gc
+    from . import store_visibility
 
     _scrub_git_env()
     seen: set[tuple[str, str, str, str, str]] = set()
@@ -548,6 +551,8 @@ def run_pre_push(root: Path, lines: list[str], remote: str = "") -> int:
             fields = line.split()
             if len(fields) < 2 or fields[1] == _ZERO:
                 continue
+            destination = url or _git(root, "remote", "get-url", "--push", remote).stdout.strip() or remote
+            store_visibility.refuse_private_records(root, [fields[1]], destination, first_push=False)
             remote_sha = fields[3] if len(fields) > 3 else _ZERO
             for revision in _pushed_commits(root, fields[1], remote_sha, remote):
                 if _git(root, "cat-file", "-e", f"{revision}:grip.toml").returncode:
@@ -589,7 +594,8 @@ def main(argv: list[str]) -> int:
     root = Path.cwd()
     if argv[0] == "pre-commit":
         return run_pre_commit(root)
-    return run_pre_push(root, sys.stdin.read().splitlines(), argv[1] if len(argv) > 1 else "")
+    return run_pre_push(root, sys.stdin.read().splitlines(), argv[1] if len(argv) > 1 else "",
+                        argv[2] if len(argv) > 2 else "")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from . import names as name_rules
 from . import next_steps
 from . import root_compose
 from . import store_hooks
+from . import store_visibility
 from . import workspace_mode
 from .gitops import git, repo_dirty
 from .layout import FIELDS_DIR, MOVED_MARKER, grip_dir
@@ -3184,6 +3185,11 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
     recorded = _root_origin_for_push(root, to)
     tip = _store_git(root, "rev-parse", "HEAD").stdout.strip()
     try:
+        # THE PRIVATE-RECORD CHECK, first, and inside this try so a refused first push takes the recorded origin back.
+        # It does not depend on the pre-push hook (`--recurse none` skips the hook). The rewound record this push may
+        # add shares the tip's tree and has the tip as its parent, so walking the tip's history covers it.
+        store_visibility.refuse_private_records(
+            root, [tip], _store_git(root, "remote", "get-url", "origin").stdout.strip(), first_push=recorded is not None)
         # A same-repo member under on-demand rides the root's ONE atomic push, as --atomic's members do.
         same_repo = _same_repo_member_refs(root, branch) if atomic or recurse == "on-demand" else []
         added = _ensure_shadow_fetch_line(root)

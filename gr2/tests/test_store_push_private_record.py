@@ -287,8 +287,9 @@ def test_r16_an_approval_and_a_checks_tree_are_skipped_not_read_as_reviews(tmp_p
         return subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"], input=text, text=True,
                               capture_output=True, check=True).stdout.strip()
     base = ".grip/fields/alpha/records/" + "4" * 40
-    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob('approved\n')},{base}/0000011/approval.json")
-    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob('check\n')},{base}/0000012/ab/cdef0123")
+    approved, check = blob("approved\n"), blob("check\n")  # outside the f-strings: a backslash in an f-string expression is a SyntaxError before Python 3.12
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{approved},{base}/0000011/approval.json")
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{check},{base}/0000012/ab/cdef0123")
     git(root, "commit", "-q", "--no-verify", "-m", "an approval link and a checks tree")
     result = git(root, "push", _public(origin), "main", check=False)
     assert result.returncode == 0, (result.returncode, result.stderr)

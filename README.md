@@ -45,6 +45,8 @@ Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/r
 
 ### gr2 (Python CLI, alpha)
 
+This section installs gr2. The sections after it (Homebrew, crates.io, GitHub Releases, source) install gr1, the Rust tool; pick one.
+
 gr2 is the workspace layer for multi-repo work: a workspace over your repos,
 isolated lanes to work in, and one grouped review per slice. Install the alpha
 from PyPI (the package is `gitgrip`; the command is `gr2`):

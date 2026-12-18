@@ -3142,6 +3142,72 @@ def _rewound_record(root: Path, tip: str, rewound: list[dict[str, str]]) -> tupl
     return record, f"refs/dev.synapt.grip/rewound/{tip}"
 
 
+def _local_bare_path(root: Path, url: str) -> Path | None:
+    """The bare repository ``url`` names when git reaches it on this machine: a plain path (relative to the root, as
+    git reads it) or a file:// URL with no host or host localhost. None for any other URL, an scp-style address
+    (git reads "host:path" as ssh when the colon comes before the first slash), and a path that is not a bare
+    repository (a non-bare HEAD is its checked-out branch, which is not ours to move)."""
+    from urllib.parse import unquote
+    if url.startswith("file://"):
+        host, slash, rest = url[len("file://"):].partition("/")
+        if not slash or host not in ("", "localhost"):
+            return None
+        path = Path("/" + unquote(rest))
+    elif "://" in url:
+        return None
+    else:
+        colon, first_slash = url.find(":"), url.find("/")
+        if colon != -1 and (first_slash == -1 or colon < first_slash):
+            return None
+        path = Path(url).expanduser()
+        if not path.is_absolute():
+            path = root / path
+    bare = gitops.run_argv(["git", f"--git-dir={path}", "rev-parse", "--is-bare-repository"])
+    return path if bare.returncode == 0 and bare.stdout.strip() == "true" else None
+
+
+def _remote_had_no_refs(root: Path, leases: dict[str, str]) -> bool:
+    """True when origin held no ref at all before this push. The leases already read the branch and the shadow, so
+    the full listing runs only when both were absent, and a listing that fails counts as not empty (never acted on)."""
+    if any(leases.values()):
+        return False
+    listed = _store_git(root, "ls-remote", "origin", check=False)
+    return listed.returncode == 0 and not listed.stdout.strip()
+
+
+def _empty_root_head(root: Path, branch: str, notes: list[str]) -> str | None:
+    """After a first push into an EMPTY root: make a clone of it check out ``branch``.
+
+    git's push protocol never moves a remote's HEAD, and `git init --bare` points HEAD at its own default branch
+    (master unless init.defaultBranch says otherwise), so a store that pushed main left a root whose clone checks out
+    nothing and whose `store materialize` finds no grip.toml. A bare on this machine
+    (a path or file://) is set here, since it held no ref and nothing could depend on its HEAD. Any other URL is only
+    read, and a mismatch is named with the line that fixes it. Returns "set", "mismatch" or None; says what it did."""
+    url = _store_git(root, "remote", "get-url", "origin").stdout.strip()
+    want = f"refs/heads/{branch}"
+    local = _local_bare_path(root, url)
+    if local is not None:
+        current = gitops.run_argv(["git", f"--git-dir={local}", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+        if current == want:
+            return None
+        moved = gitops.run_argv(["git", f"--git-dir={local}", "symbolic-ref", "HEAD", want])
+        if moved.returncode:
+            notes.append(f"origin was empty and its HEAD names {current or 'nothing'}, not {want}; setting it failed "
+                         f"({moved.stderr.strip()[:200]}), so a clone checks out nothing until "
+                         f"`git --git-dir={shlex.quote(str(local))} symbolic-ref HEAD {shlex.quote(want)}` is run")
+            return "mismatch"
+        notes.append(f"origin was empty, so its HEAD now names {want} (it named {current or 'nothing'}); "
+                     f"a clone of it checks out {branch}")
+        return "set"
+    named = gitops.remote_head_branch(root, url)
+    if named == branch:
+        return None
+    notes.append(f"origin's HEAD names {('refs/heads/' + named) if named else 'no branch'}, not {want}, so a clone "
+                 f"of it checks out nothing; gr2 cannot set another host's HEAD. Set the default branch to {branch} "
+                 f"on the host (a bare repository you own: `git --git-dir=<its path> symbolic-ref HEAD {shlex.quote(want)}`)")
+    return "mismatch"
+
+
 def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, recurse: str = "check",
                        snapshot: bool = False, allow_rewind: list[str] | None = None,
                        notes: list[str] | None = None) -> dict[str, object]:
@@ -3200,6 +3266,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         # member clones, which hold both pins.
         leases = _leases(root, tip, [f"refs/heads/{branch}", _shadow_ref(root)])
         rewound = _member_rewinds(root, tip, leases[_shadow_ref(root)], list(allow_rewind or []))
+        was_empty = _remote_had_no_refs(root, leases)
         rewound_ref = _rewound_record(root, tip, rewound)
         if recurse == "on-demand":
             origin = _store_git(root, "remote", "get-url", "origin", check=False).stdout.strip()
@@ -3210,6 +3277,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
                                                 *([rewound_ref] if rewound_ref else [])],
                                          verify=recurse != "none", leases=leases,
                                          members=[(name, pin) for name, pin, _ in same_repo])
+        origin_head = _empty_root_head(root, branch, notes) if was_empty else None
         for ref in leases:
             _store_git(root, "update-ref", "-m", "store push: tracking", _tracking_ref(ref), tip)
         if shadow != tip:
@@ -3233,6 +3301,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         "member_refs": [{"name": name, "pin": pin, "ref": ref} for name, pin, ref in same_repo],
         "origin_recorded": recorded is not None,
         "landed_by_another": landed_by_another,
+        "origin_head": origin_head,
         "members": members,
         "recurse": recurse,
         "recursed": recursed,
@@ -3956,6 +4025,7 @@ _STORE_JSON_SHAPES: dict[str, tuple[str, ...]] = {
         ".member_refs[].ref",
         ".origin_recorded  bool",
         ".landed_by_another  bool",
+        ".origin_head",
         ".members[].name",
         ".members[].pin",
         ".members[].upstream",

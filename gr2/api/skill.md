@@ -54,16 +54,17 @@ for m in $MEMBERS; do echo "$m $(git -C "$WS/$m" rev-parse HEAD)"; done
 
 The record carries every member at its current commit, including commits no member remote has; nothing is pushed to any member remote. Run it from the workspace root after Recipe 1.
 
-It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make a new workspace with `gr2 store init --mode full`, which writes that line. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"); `--mode` does not switch an existing store, so for one made without it, add the line by hand before the next `store commit`. The script stops and says so when it is missing.
+It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make the workspace with a plain `gr2 store init`, then add `mode = "full"` as the first line of its `grip.toml`. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"). `gr2 store init --mode full` does something else today: it makes a griplink root, a git repository on branch `main` with no `grip.toml` (its `--help` says so), so it is not the route for this recipe. The script stops and says so when it is missing.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 WS=/path/to/workspace                              # EDIT
 ROOT=/path/to/root.git                             # EDIT: the one address (an empty bare repository)
+[ -e "$ROOT" ] || git init -q --bare -b main "$ROOT"   # -b main: store push writes main, and a clone checks out HEAD
 cd "$WS"
 awk '/^\[/{exit} {print}' grip.toml | grep -q '^mode *= *"full"' \
-  || { echo 'grip.toml has no top-level mode = "full"; init a new workspace with --mode full, or add it as the first line (see above), then run again' >&2; exit 1; }
+  || { echo 'grip.toml has no top-level mode = "full"; add it as the first line (see above), then run again' >&2; exit 1; }
 gr2 store commit -m "workspace at its current commits"
 gr2 store check                                    # every member's pin is carried by the record
 gr2 store push --to "$ROOT"                        # pushes the record, and nothing to any member remote

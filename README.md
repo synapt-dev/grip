@@ -91,7 +91,24 @@ cargo install --path .
 
 ## Quick Start
 
-> This Quick Start is for gr1, the Rust `gr`. If you installed the gr2 alpha from PyPI, its `gr` runs gr2 in a directory with no gr1 workspace, so `gr init` fails there: start with [gr2/README.md](gr2/README.md) instead, or run these commands as `gitgrip`, the name every gr1 release also installs.
+Put two repositories side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`, then:
+
+```bash
+cd ~/ws
+gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
+gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
+gr2 workspace status ~/ws               # what kind of workspace this is
+gr2 store init ~/ws                     # the workspace snapshot store
+gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
+```
+
+That is the whole first step. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
+
+**Which `gr` did you get?** `pip install gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` and `gr sync` answer "No such command". gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
+
+## Quick Start (gr1)
+
+> This Quick Start is for gr1, the Rust tool. If you only installed gr2 from PyPI, start with the section above instead.
 
 ### 1. Create a manifest repository
 

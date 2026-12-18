@@ -51,15 +51,16 @@ def test_recipes_1_2_3_run_as_written_in_order(tmp_path: Path):
         urls.append(url)
     remote_main = {m: git(u, "rev-parse", "main") for m, u in zip(MEMBERS, urls)}
 
-    # Step 0, the workspace Recipe 2 asks for: "Make a new workspace with `gr2 store init --mode full`,
-    # which writes that line" (mode = "full", top-level in the root's grip.toml).
+    # Step 0, the workspace Recipe 2 asks for: "Make the workspace with a plain `gr2 store init`, then add
+    # `mode = "full"` as the first line of its `grip.toml`."
     ws = tmp_path / "ws"
-    init = subprocess.run([str(gr2_bin), "store", "init", str(ws), "--mode", "full",
+    init = subprocess.run([str(gr2_bin), "store", "init", str(ws),
                            *(a for m, u in zip(MEMBERS, urls) for a in ("--clone", f"{m}={u}"))],
                           capture_output=True, text=True, env=env)
-    assert init.returncode == 0, ("step 0: store init --mode full", init.stdout, init.stderr)
+    assert init.returncode == 0, ("step 0: store init", init.stdout, init.stderr)
     grip_toml = ws / "grip.toml"
-    assert grip_toml.is_file(), "step 0: the page says `store init --mode full` writes grip.toml; it wrote none"
+    assert grip_toml.is_file(), "step 0: `store init` wrote no grip.toml"
+    grip_toml.write_text('mode = "full"\n' + grip_toml.read_text(encoding="utf-8"), encoding="utf-8")
     top = grip_toml.read_text(encoding="utf-8").split("\n[", 1)[0]
     assert re.search(r'^mode *= *"full"', top, re.M), ("step 0: no top-level mode = \"full\"", top)
 
@@ -74,8 +75,7 @@ def test_recipes_1_2_3_run_as_written_in_order(tmp_path: Path):
         assert f"{m} {heads[m]}" in r1.stdout.splitlines(), ("Recipe 1: last loop does not print the head", m)
 
     # Recipe 2: record the workspace to ONE address; nothing is pushed to any member remote.
-    root = tmp_path / "root.git"
-    git(tmp_path, "init", "-q", "--bare", str(root))
+    root = tmp_path / "root.git"                   # Recipe 2 makes it, as the page prints
     r2 = run(edit(recipe(text, "### Recipe 2:"), WS=str(ws), ROOT=str(root)), env, tmp_path)
     assert r2.returncode == 0, ("Recipe 2", r2.stdout, r2.stderr)
     assert git(root, "for-each-ref", "--format=%(refname)"), "Recipe 2: the one address holds no ref"

@@ -90,9 +90,9 @@ def test_every_quick_start_command_runs_on_a_pypi_install(tmp_path):
     git =["git", "-c", "user.name=walk", "-c", "user.email=walk@example.invalid"]
     for name in ("repo-a", "repo-b"):
         bare = tmp_path / f"{name}.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
         seed = tmp_path / f"seed-{name}"
-        subprocess.run(["git", "init", "-q", str(seed)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
         subprocess.run([*git, "-C", str(seed), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
         subprocess.run(["git", "-C", str(seed), "push", "-q", str(bare), "HEAD:refs/heads/main"], check=True)
         subprocess.run(["git", "clone", "-q", str(bare), str(ws / name)], check=True)

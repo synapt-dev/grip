@@ -11,7 +11,13 @@ gr2 --version
 
 `--compile-bytecode` writes the `.pyc` files at install time; without it uv leaves them to the first `gr2` call, which then takes about a third of a second longer. pip compiles at install on its own.
 
-Without uv, a venv and pip do the same:
+Without uv, a venv and pip do the same. On Debian or Ubuntu, `python3 -m venv` fails until the venv module is installed, so install it first:
+
+```bash
+sudo apt install python3-venv    # Debian/Ubuntu only; if it still fails, install the versioned one it names, e.g. python3.12-venv
+```
+
+Then:
 
 ```bash
 python3 -m venv ~/gr2-venv && source ~/gr2-venv/bin/activate
@@ -36,6 +42,8 @@ mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review
 ## First five minutes
 
 Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. Put two clones side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`.
+
+**Before `gr2 workspace init`, push each repository's current commit to its remote.** gr2 records each member at the commit it is on, and later steps (lanes, the store, review) fetch that commit from the remote. A commit that exists only in your local clone makes them fail, one after another. `git status` in each repo should not say "Your branch is ahead", and a branch with no upstream needs `git push -u origin <branch>` first.
 
 ```bash
 cd ~/ws
@@ -193,6 +201,8 @@ The everyday commands, what `gr2 --help` shows. `gr2 help <command>` prints any 
 
 | Group | Verbs |
 |---|---|
+| `workspace` | init, materialize, status |
+| `exec` | run |
 | (top level) | branch, add, commit, push, status, update, footprint |
 | `lane` | create, enter, exit, list, push, remove |
 | `store` | init, add, commit, check, push, status, materialize |
@@ -208,14 +218,14 @@ What scripts, CI and other gr2 verbs call. These are hidden from `gr2 --help`, l
 | Group | Verbs |
 |---|---|
 | (top level) | change, plan, apply, prune, checkout, pull, follow, pin, promote, record |
-| `workspace` | init, init-from-topology, materialize, status, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
+| `workspace` | init-from-topology, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
 | `spec` | show, validate |
 | `lane` | show, resolve, bind, lease |
 | `sync` | wait |
 | `pr` | checks |
 | `review` | check, checkout-pr, read-pr, verify, repin, create-project, stamps, merged, blockers, list |
 | `store` | log, diff, checkout, migrate, migrate-reviews |
-| `exec` | status, run |
+| `exec` | status |
 | `repo` | status, projection-run |
 | `hooks` | trust, revoke, status, show, run |
 | `proto` | json |

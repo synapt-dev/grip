@@ -94,7 +94,18 @@ from .merge_verification import MergeVerificationTarget
 from . import platform as platform_ops
 from .platform import PRRef
 
+class _FirstStepsGroup(typer.core.TyperGroup):
+    """The root group: `workspace` and `exec` head the command list, since a new workspace starts there."""
+
+    FIRST = ("workspace", "exec")
+
+    def list_commands(self, ctx):
+        names = super().list_commands(ctx)
+        return [n for n in self.FIRST if n in names] + [n for n in names if n not in self.FIRST]
+
+
 app = typer.Typer(
+    cls=_FirstStepsGroup,
     help=(
         "The workspace layer for multi-repo work: a workspace over your repos, "
         "isolated lanes to work in, and one grouped review per slice.\n\n"
@@ -199,9 +210,9 @@ lease_app = typer.Typer(help="Lane lease operations", **group_settings())
 review_app = typer.Typer(help="Review and reviewer requirement operations.\n\n" + next_steps.REVIEW_ORDER, **group_settings())
 check_app = typer.Typer(help="Run and read exact-head checks on a Git remote", **group_settings())
 pr_app = typer.Typer(help="Cross-repo PR orchestration", **group_settings())
-workspace_app = typer.Typer(help="Workspace bootstrap and materialization", **group_settings())
+workspace_app = typer.Typer(help="Start here: set up a workspace over your repos (init, materialize, status)", **group_settings())
 spec_app = typer.Typer(help="Declarative workspace spec operations", **group_settings())
-exec_app = typer.Typer(help="Lane-aware execution planning and execution", **group_settings())
+exec_app = typer.Typer(help="Run one command in every repo of a lane", **group_settings())
 sync_app = typer.Typer(help="Workspace-wide sync inspection and execution", **group_settings())
 target_app = typer.Typer(help="Stored PR target (settings.target) that prune and future verbs default to", **group_settings())
 
@@ -211,9 +222,9 @@ lane_app.add_typer(lease_app, name="lease", hidden=True)
 app.add_typer(review_app, name="review")
 app.add_typer(check_app, name="check")
 app.add_typer(pr_app, name="pr")
-app.add_typer(workspace_app, name="workspace", hidden=True)
+app.add_typer(workspace_app, name="workspace")
 app.add_typer(spec_app, name="spec", hidden=True)
-app.add_typer(exec_app, name="exec", hidden=True)
+app.add_typer(exec_app, name="exec")
 app.add_typer(sync_app, name="sync")
 app.add_typer(target_app, name="target", hidden=True)
 hooks_app = typer.Typer(help="Bind (trust) or revoke member-hook consent records.", **group_settings())
@@ -1916,7 +1927,7 @@ def workspace_init(
         typer.echo("\n".join(lines))
 
 
-@workspace_app.command("init-from-topology")
+@workspace_app.command("init-from-topology", hidden=True)
 def workspace_init_from_topology(
     workspace_root: Optional[Path] = typer.Argument(None),
     default_unit: str = typer.Option("default", help="Default owner unit for declared repos"),
@@ -1972,7 +1983,7 @@ def workspace_materialize(
         typer.echo(spec_apply.render_apply_result(payload))
 
 
-@workspace_app.command("gitinclude")
+@workspace_app.command("gitinclude", hidden=True)
 def workspace_gitinclude(
     workspace_root: Optional[Path] = typer.Argument(None),
     check: bool = typer.Option(False, "--check", help="Report without writing .gitignore"),
@@ -2030,7 +2041,7 @@ def footprint_cmd(
     path: Annotated[Path, typer.Argument(help="Workspace root; defaults to the current directory.")] = Path("."),
     json_output: Annotated[bool, typer.Option("--json", help="Emit the rows as one JSON document.")] = False,
 ) -> None:
-    """Lists part of the state gr2 writes for one workspace; slice 1, not yet complete. Read-only: writes nothing."""
+    """Lists part of the state gr2 writes for one workspace (not yet all of it). Read-only: writes nothing."""
     from . import inventory
 
     root = path.resolve()
@@ -2079,7 +2090,7 @@ def status_cmd() -> None:
         raise typer.BadParameter(f"{exc.message}. {grip._store_init_advice(workspace_root)}") from exc
 
 
-@workspace_app.command("convert-clone")
+@workspace_app.command("convert-clone", hidden=True)
 def workspace_convert_clone_cmd(
     path: Path,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
@@ -2104,7 +2115,7 @@ def workspace_convert_clone_cmd(
         typer.echo(f"  was linked to: {receipt['old_common_dir']}")
 
 
-@workspace_app.command("detect-gr1")
+@workspace_app.command("detect-gr1", hidden=True)
 def workspace_detect_gr1(
     workspace_root: Optional[Path] = typer.Argument(None),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
@@ -2120,7 +2131,7 @@ def workspace_detect_gr1(
         raise typer.Exit(code=1)
 
 
-@workspace_app.command("migrate-gr1")
+@workspace_app.command("migrate-gr1", hidden=True)
 def workspace_migrate_gr1(
     workspace_root: Optional[Path] = typer.Argument(None),
     force: bool = typer.Option(False, "--force", help="Allow overwrite of an existing .grip/workspace_spec.toml"),
@@ -2159,7 +2170,7 @@ def workspace_migrate_gr1(
             typer.echo(f"\nSpec validation failed: {len(payload.get('validation_errors', []))} error(s).")
 
 
-@workspace_app.command("retire-gr1")
+@workspace_app.command("retire-gr1", hidden=True)
 def workspace_retire_gr1(
     workspace_root: Optional[Path] = typer.Argument(None),
     break_gr1_spawn: bool = typer.Option(
@@ -2183,7 +2194,7 @@ def workspace_retire_gr1(
         typer.echo(f"To undo: {payload['undo']}")
 
 
-@workspace_app.command("migrate-lane-state")
+@workspace_app.command("migrate-lane-state", hidden=True)
 def workspace_migrate_lane_state(
     workspace_root: Optional[Path] = typer.Argument(None),
     receipt: Path = typer.Option(..., "--receipt", help="New receipt path naming every lane tree the migration moved"),
@@ -2201,7 +2212,7 @@ def workspace_migrate_lane_state(
             typer.echo(f"  {row['source']} -> {row['dest']} ({row['files']} file(s))")
 
 
-@workspace_app.command("bootstrap-gr1")
+@workspace_app.command("bootstrap-gr1", hidden=True)
 def workspace_bootstrap_gr1(
     workspace_root: Optional[Path] = typer.Argument(None),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
@@ -3233,7 +3244,7 @@ def target_unset(
     typer.echo("target unset" if removed else "target was not set")
 
 
-@exec_app.command("status", cls=RootOptionCommand)
+@exec_app.command("status", hidden=True, cls=RootOptionCommand)
 def exec_status(
     workspace_root: Path,
     owner_unit: str,

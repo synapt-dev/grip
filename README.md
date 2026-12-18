@@ -93,7 +93,7 @@ cargo install --path .
 
 ## Quick Start
 
-Put two repositories side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`, then:
+Put two repositories side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`, each a clone with its commits pushed to its remote, then:
 
 ```bash
 cd ~/ws
@@ -106,7 +106,7 @@ gr2 store commit -m "first snapshot"    # record the workspace once; lanes start
 
 That is the whole first step. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
 
-**Which `gr` did you get?** `pip install gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` and `gr sync` answer "No such command". gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
+**Which `gr` did you get?** `pip install --pre gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` answer "No such command". gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
 
 ## Quick Start (gr1)
 

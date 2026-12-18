@@ -337,7 +337,11 @@ A pinned review is also committed into the workspace's own tree, so pushing the 
 carries it. `gr2 store push` and the workspace's pre-push hook (a plain `git push` of the
 branch) apply the same target rule to every review record in the history being pushed: a
 record that names a private member is refused (`visibility_mismatch`, exit 2) when the target
-reads public, and a record that cannot be read is refused too. A first push to a host-local
+reads public, and a record that cannot be read is refused too. A full-mode store also commits
+each member's unpushed commits into the same tree (`.grip/fields/<member>/layers/<pin>`), so the
+same push carries them: a layer of a member that no review record in the pushed history names
+is refused when the target is not host-local, and a member a record does name is judged by that
+record. A first push to a host-local
 target (`gr2 store push --to <path>`) goes. To push to an address you know is private, declare
 it in the workspace's `grip.toml`: `[store]` with `visibility = "private"` and `origin = "<the
 address>"`. The line is honoured only for that exact address, and gr2 does not check the

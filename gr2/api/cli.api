@@ -234,6 +234,7 @@ json  grip push .members[].pin                                        stable
 json  grip push .members[].state  enum(upstream,layer,unchecked)      stable
 json  grip push .members[].upstream                                   stable
 json  grip push .notes[]                                              stable
+json  grip push .origin_head                                          stable
 json  grip push .origin_recorded  bool                                stable
 json  grip push .recurse  enum(check,on-demand,none)                  stable
 json  grip push .recursed[].action  enum(same-repo,covered,pushed)    stable
@@ -936,6 +937,7 @@ json  store push .members[].pin                                       stable
 json  store push .members[].state  enum(upstream,layer,unchecked)     stable
 json  store push .members[].upstream                                  stable
 json  store push .notes[]                                             stable
+json  store push .origin_head                                         stable
 json  store push .origin_recorded  bool                               stable
 json  store push .recurse  enum(check,on-demand,none)                 stable
 json  store push .recursed[].action  enum(same-repo,covered,pushed)   stable

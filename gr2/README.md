@@ -41,23 +41,25 @@ mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review
 
 ## First five minutes
 
-Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. Put two clones side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`.
+Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. You need two git repositories of your own, each with a remote you can push to. Clone them side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`; gr2 calls each one a **member** of the workspace, and the folder that holds them the **workspace**.
 
 **Before `gr2 workspace init`, push each repository's current commit to its remote.** gr2 records each member at the commit it is on, and later steps (lanes, the store, review) fetch that commit from the remote. A commit that exists only in your local clone makes them fail, one after another. `git status` in each repo should not say "Your branch is ahead", and a branch with no upstream needs `git push -u origin <branch>` first.
+
+The **store** is gr2's record of the workspace: which commit each member is at. Lanes and reviews start from a recorded snapshot, so the walk records one.
 
 ```bash
 cd ~/ws
 gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
-gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
+gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit (a worker; see below)
 gr2 workspace status ~/ws               # what kind of workspace this is
 gr2 store init ~/ws                     # the workspace snapshot store (needed before review)
 gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
-gr2 footprint ~/ws                      # part of what gr2 wrote here (partial); writes nothing
+gr2 footprint ~/ws                      # optional: lists part of what gr2 wrote here; writes nothing
 ```
 
 `store commit` reads the workspace from the current directory, which is why the walk starts with `cd ~/ws`; from anywhere else, name it: `gr2 store commit -C ~/ws -m "..."`. It prints nothing on success; each repo it records for the first time gets one note on stderr.
 
-A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
+You can skip this paragraph for now. A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
 
 A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other:
 
@@ -65,6 +67,8 @@ A **unit** is one worker — you, or one agent — and `default` is created for 
 gr2 lane create ~/ws default feat-x --repos repo-a,repo-b --branch feat/x
 gr2 lane enter  ~/ws default feat-x --actor human:you
 ```
+
+`--actor` is a label of the form `<kind>:<name>`, such as `human:alice` or `agent:builder`; replace `you` with your own name. Without it, `lane enter` uses `GR2_ACTOR`, then `human:<your git user.name>` at a terminal.
 
 `lane create` prints the lane's record, then, per repo, the absolute directory you work in (`lane enter` prints the same directories as `repo_paths`):
 
@@ -81,7 +85,7 @@ gr2 add . --repo-path ~/ws/agents/default/lanes/feat-x/repo-a
 gr2 commit -m "my change" --workspace-root ~/ws --owner-unit default
 ```
 
-`commit` with the lane flags commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object:
+`commit` with the lane flags acts on the unit's current lane, the one `lane enter` entered (`--lane <name>` names another), and commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object. The `gr:<sha>` it prints names the whole change, across both repos, as one review; a reviewer opens it with `gr2 review open-project`, and `gr2 review --help` lists the steps that land a reviewed change:
 
 ```bash
 gr2 exec run ~/ws default --actor human:you -- git status --short   # one command, every lane repo
@@ -93,7 +97,7 @@ gr2 lane list ~/ws                                         # each lane: removabl
 gr2 lane remove ~/ws default feat-x                        # end it: its clones and record go
 ```
 
-`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` and `lane exit` require `--actor`. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
+`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` requires `--actor`; `lane enter` and `lane exit` fall back to `GR2_ACTOR`, then `human:<your git user.name>` at a terminal. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
 
 ## Full mode: one root, two desks
 

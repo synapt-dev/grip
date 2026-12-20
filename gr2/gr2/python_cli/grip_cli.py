@@ -3853,8 +3853,10 @@ def _native_store_materialize(root: Path) -> list[dict[str, str]]:
     _restore_root_files(root)
     # Registered only where the root's index holds the member's gitlink: init and every plain `git submodule` verb
     # match paths against the index, and registering a path the index lacks would only fail the verb after its work
-    # was done.
-    if not full and not has_foreign_gitmodules(root):
+    # was done. And only where the root carries a `.gitmodules` at all: init registers each member from that file, so a
+    # root whose members are bare gitlinks (none committed) has nothing to register from and git would print "No url
+    # found" once per member on a materialize that succeeded. The next `store commit` writes the file and registers.
+    if not full and not has_foreign_gitmodules(root) and (root / ".gitmodules").is_file():
         _register_submodules(root, [m["path"] for m in members
                                     if _store_git(root, "ls-files", "-s", "--", m["path"]).stdout.startswith("160000 ")])
     return materialized

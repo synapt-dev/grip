@@ -38,6 +38,7 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2`: `store materialize` no longer prints "No url found for submodule path" on a root with no `.gitmodules`.** A root whose members are committed as gitlinks with no `.gitmodules` (a cloned tutorial root) reached `git submodule init`, and git printed one failure line per member on a materialize that succeeded. Registration now runs only where the root carries a `.gitmodules` to register from; the next `store commit` writes the file and registers.
 - **`gr2`: a lane keeps its commits when the workspace cache drops them.** A lane or member clone made from
   the workspace cache used to borrow the cache's objects through an alternates file, so when a refresh pruned a
   branch and a gc removed its commit, the lane lost that commit and failed `git fsck` (grip#1731). Clones are now

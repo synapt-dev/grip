@@ -49,6 +49,13 @@ git clone <your-repo-a-url> ~/ws/repo-a
 git clone <your-repo-b-url> ~/ws/repo-b
 ```
 
+gr2 makes commits in your name, so git needs an identity. On a machine where `git config user.name` prints nothing, set one for this shell (no global setting changes):
+
+```text
+export GIT_AUTHOR_NAME="Your Name" GIT_AUTHOR_EMAIL="you@example.com"
+export GIT_COMMITTER_NAME="Your Name" GIT_COMMITTER_EMAIL="you@example.com"
+```
+
 **Before `gr2 workspace init`, push each repository's current commit to its remote.** gr2 records each member at the commit it is on, and later steps (lanes, the store, review) fetch that commit from the remote. A commit that exists only in your local clone makes them fail, one after another. `git status` in each repo should not say "Your branch is ahead", and a branch with no upstream needs `git push -u origin <branch>` first.
 
 The **store** is gr2's record of the workspace: which commit each member is at. Lanes and reviews start from a recorded snapshot, so the walk records one. Each command names the workspace folder, so you can run them from anywhere:
@@ -87,10 +94,11 @@ Edit there — not in your original clones. Stage and commit across the lane's r
 
 ```bash
 gr2 add . --repo-path ~/ws/agents/default/lanes/feat-x/repo-a
+gr2 add . --repo-path ~/ws/agents/default/lanes/feat-x/repo-b
 gr2 commit -m "my change" --workspace-root ~/ws --owner-unit default
 ```
 
-`commit` with the lane flags acts on the unit's current lane, the one `lane enter` entered (`--lane <name>` names another), and commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object. The `gr:<sha>` it prints names the whole change, across both repos, as one review; a reviewer opens it with `gr2 review open-project`, and `gr2 review --help` lists the steps that land a reviewed change:
+`commit` with the lane flags acts on the unit's current lane, the one `lane enter` entered (`--lane <name>` names another), and commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object. The `gr:<sha>` it prints names the whole change, across both repos, as one review; after `lane push` below, a reviewer opens it with `gr2 review open-project ~/ws gr:<sha> <owner_unit> <lane_name> --enter`, and `gr2 review --help` lists the steps that land a reviewed change:
 
 ```bash
 gr2 exec run ~/ws default --actor human:you -- git status --short   # one command, every lane repo

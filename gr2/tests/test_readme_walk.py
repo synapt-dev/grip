@@ -40,6 +40,23 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def _apply_readme_identity(monkeypatch) -> None:
+    """Set the git identity exactly as the README's first-five-minutes section tells a stranger to: its ``export
+    GIT_...`` lines, from a text block. Refuses when the section gives none."""
+    exports = [
+        line.strip()
+        for lang, body in _blocks(_section())
+        if lang == "text"
+        for line in body.splitlines()
+        if line.strip().startswith("export GIT_")
+    ]
+    assert exports, "the README's first five minutes gives no `export GIT_...` identity line for a fresh machine"
+    for line in exports:
+        for pair in shlex.split(line)[1:]:
+            name, _, value = pair.partition("=")
+            monkeypatch.setenv(name, value)
+
+
 @pytest.fixture
 def ws(tmp_path: Path, monkeypatch) -> Path:
     """Two clones side by side in one folder, as the README asks, each with a remote."""
@@ -47,7 +64,12 @@ def ws(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
-    (tmp_path / "home" / ".gitconfig").write_text("[user]\n\tname = You\n\temail = you@example.com\n")
+    # No global git identity: a stranger's fresh machine has none, and a fixture that wrote one here hid the
+    # README's missing identity step (gr2 commit refused "Author identity unknown" on a fresh HOME, 12-20).
+    # The identity comes from the README's own export lines, so the walk is only green if the README gives them.
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+    _apply_readme_identity(monkeypatch)
     root = tmp_path / "ws"
     root.mkdir()
     for name in ("repo-a", "repo-b"):
@@ -253,3 +275,21 @@ def test_the_readme_full_mode_walk_runs_across_two_desks(tmp_path: Path, monkeyp
         web = (desk / "web" / "README").read_text()
         assert "api: first change\n" in api and "api: a change from desk B\n" in api, (desk, api)
         assert "web: a change\n" in web, (desk, web)
+
+
+def test_the_readme_open_project_line_runs_as_printed(tmp_path: Path) -> None:
+    # The lane walk names `gr2 review open-project` inline, not in a fenced block, so the walk above never runs it.
+    # A stranger walk found the printed line refused "--enter is required" (12-20). That check runs before the id is
+    # read, so the line is called as printed, placeholders filled, against an empty directory.
+    section = _section()
+    found = re.findall(r"`(gr2 review open-project [^`]+)`", section)
+    assert found, "fixture check: the section names gr2 review open-project in inline code"
+    for line in found:
+        filled = (
+            line.replace("~/ws", str(tmp_path))
+            .replace("gr:<sha>", "gr:" + "0" * 40)
+            .replace("<owner_unit>", "default")
+            .replace("<lane_name>", "feat-x")
+        )
+        result = runner.invoke(app, shlex.split(filled)[1:])
+        assert "--enter is required" not in result.output, f"the README's line {line!r} refuses as printed"

@@ -5091,6 +5091,8 @@ def review_open(
     # before reading REPO/PR_NUMBER would refuse every legacy PR-head open.
     pr_head_positional = repo is not None and pr_number is not None
     if not pr_head_positional:
+        if target is not None:
+            _strip_gr_prefix(target)  # an empty or NUL id is refused as invalid_id before it is classified
         kind = review_dispatch.classify_open_target(target)
         if kind == "gr":
             # dispatch to the reconstruction path (open-gr); target is the bind commit
@@ -5537,7 +5539,13 @@ def _strip_gr_prefix(commit: str) -> str:
     here, before the id reaches git or the filesystem (where it would raise ValueError)."""
     if "\x00" in commit:
         _refuse(f"invalid_id: review id {commit!r} contains a NUL byte; give a gr:<sha> review id")
-    return commit[3:] if commit.startswith("gr:") else commit
+    sha = commit[3:] if commit.startswith("gr:") else commit
+    if not sha.strip():
+        # An empty id is most often a refused command's output captured into a shell variable (ID=$(gr2 review
+        # bind ...)). Without this it reaches the store as "" and comes back as "No review  is pinned".
+        _refuse(f"invalid_id: the review id {commit!r} is empty; give gr:<sha>, or leave the id out when the "
+                "workspace has exactly one pinned review")
+    return sha
 
 
 _PR_VERBS = frozenset({"create", "status", "checks", "view", "merge"})

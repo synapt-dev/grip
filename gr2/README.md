@@ -41,27 +41,32 @@ mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review
 
 ## First five minutes
 
-Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. You need two git repositories of your own, each with a remote you can push to. Clone them side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`; gr2 calls each one a **member** of the workspace, and the folder that holds them the **workspace**.
+Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. You need two git repositories of your own, each with a remote you can push to. Clone both into one new folder, `~/ws` here; gr2 calls each one a **member** of the workspace, and the folder that holds them the **workspace**:
+
+```text
+mkdir ~/ws
+git clone <your-repo-a-url> ~/ws/repo-a
+git clone <your-repo-b-url> ~/ws/repo-b
+```
 
 **Before `gr2 workspace init`, push each repository's current commit to its remote.** gr2 records each member at the commit it is on, and later steps (lanes, the store, review) fetch that commit from the remote. A commit that exists only in your local clone makes them fail, one after another. `git status` in each repo should not say "Your branch is ahead", and a branch with no upstream needs `git push -u origin <branch>` first.
 
-The **store** is gr2's record of the workspace: which commit each member is at. Lanes and reviews start from a recorded snapshot, so the walk records one.
+The **store** is gr2's record of the workspace: which commit each member is at. Lanes and reviews start from a recorded snapshot, so the walk records one. Each command names the workspace folder, so you can run them from anywhere:
 
 ```bash
-cd ~/ws
 gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
 gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit (a worker; see below)
 gr2 workspace status ~/ws               # what kind of workspace this is
 gr2 store init ~/ws                     # the workspace snapshot store (needed before review)
-gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
+gr2 store commit -C ~/ws -m "first snapshot"   # record the workspace once; lanes start from a recorded snapshot
 gr2 footprint ~/ws                      # optional: lists part of what gr2 wrote here; writes nothing
 ```
 
-`store commit` reads the workspace from the current directory, which is why the walk starts with `cd ~/ws`; from anywhere else, name it: `gr2 store commit -C ~/ws -m "..."`. It prints nothing on success; each repo it records for the first time gets one note on stderr.
+`store commit` prints nothing on success; each repo it records for the first time gets one note on stderr. `store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
 
 You can skip this paragraph for now. A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
 
-A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other:
+A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other. A lane always holds every member of the recorded workspace: `--repos` can be left out, and if you give it, it must name them all (here `repo-a,repo-b`); a subset is refused.
 
 ```bash
 gr2 lane create ~/ws default feat-x --repos repo-a,repo-b --branch feat/x
@@ -98,6 +103,15 @@ gr2 lane remove ~/ws default feat-x                        # end it: its clones 
 ```
 
 `lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` requires `--actor`; `lane enter` and `lane exit` fall back to `GR2_ACTOR`, then `human:<your git user.name>` at a terminal. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
+
+gr2 has no verb that throws away ONE lane's uncommitted work. `gr2 sync run ~/ws --dirty discard` discards the uncommitted work in every lane and shared repo of the workspace at once (and refreshes the repo caches), so use it only when that is what you want. To discard one lane, reset each of its repos with git, then run `lane exit` and `lane remove` as above (which still refuses a stash or a commit no remote has). This deletes the changes and any new untracked files for good:
+
+```text
+git -C ~/ws/agents/default/lanes/feat-x/repo-a reset --hard
+git -C ~/ws/agents/default/lanes/feat-x/repo-a clean -fd
+git -C ~/ws/agents/default/lanes/feat-x/repo-b reset --hard
+git -C ~/ws/agents/default/lanes/feat-x/repo-b clean -fd
+```
 
 ## Full mode: one root, two desks
 
@@ -164,6 +178,7 @@ Alpha 2 is a working local workspace layer. Verified by running the walk above:
 
 Not there yet:
 
+- No gr2 verb discards one lane's uncommitted work yet; `sync run --dirty discard` discards all of them at once, and the git lines under the lane walk do one by hand. A lane commit that was never pushed still blocks `lane remove`.
 - The full walk with **remote** PRs (`gr2 push`, `gr2 pr create`) is documented in `--help` but was not exercised in a clean environment for this README; treat those two as alpha.
 - `gr2 --help` and some verb output still say "prototype" in places; the wording is being cleaned up as verbs land.
 - The Rust `gr` (gr1) still owns `spawn`, `fleet`, and `manifest` until their gr2 ports land. Everything else — workspace sync, lanes, the multi-repo slice, its review — is gr2's job; if a verb is missing or wrong there, that is a bug worth reporting, not a reason to reach for gr1.

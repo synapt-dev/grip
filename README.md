@@ -93,16 +93,25 @@ cargo install --path .
 
 ## Quick Start
 
-Put two repositories side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`, each a clone with its commits pushed to its remote, then:
+You need two git repositories of your own, each with a remote you can push to (two small repos you own are fine). Clone both into one new folder and push any local commits first:
+
+```text
+mkdir ~/ws
+git clone <your-repo-a-url> ~/ws/repo-a
+git clone <your-repo-b-url> ~/ws/repo-b
+```
+
+Each command below names the workspace folder, so you can run them from anywhere:
 
 ```bash
-cd ~/ws
 gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
 gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
 gr2 workspace status ~/ws               # what kind of workspace this is
 gr2 store init ~/ws                     # the workspace snapshot store
-gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
+gr2 store commit -C ~/ws -m "first snapshot"   # record the workspace once; lanes start from a recorded snapshot
 ```
+
+`store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
 
 That is the whole first step. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
 

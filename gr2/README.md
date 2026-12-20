@@ -459,8 +459,9 @@ The read JSON contains `status`, `record_id` (the head's record-set blob id or
 null), `snapshot_oid`, `head`, `member_key`, `records`, and `reason`. Each
 observation retains its fields and adds a SHA-256 `observation_id`.
 
-A review over several members is checked as one set. `gr2 check set <workspace> <review> -- <command>`
-reconstructs every member at its pinned head side by side (`GR2_SET_ROOT`, `GR2_REVIEW_ID` and `GR2_SET_MEMBERS`
+A review over several members is checked as one set. `gr2 check set <workspace> <review> -- <command>` takes the
+`gr:<sha>` that `gr2 review pin` prints, not the project id from `review create-project` (that one is refused as
+`project_review_not_checked`). It reconstructs every member at its pinned head side by side (`GR2_SET_ROOT`, `GR2_REVIEW_ID` and `GR2_SET_MEMBERS`
 name them), runs the command once, and publishes one `set` observation per member remote, carrying the review and the
 identity of the set. With no `--check`, `gr2 review merge` on a multi-member review requires that record AND each
 member's `test` at its head: a member whose recorded `test` is red is refused and nothing lands, and a member with no

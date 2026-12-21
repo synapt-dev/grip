@@ -116,6 +116,11 @@ def _run_block(block: str, root: Path, monkeypatch, out: dict[str, str]) -> int:
 
 
 def test_the_readme_walk_runs_in_order_and_prints_what_it_shows(ws: Path, tmp_path: Path, monkeypatch) -> None:
+    _walk(ws, tmp_path, monkeypatch)
+
+
+def _walk(ws: Path, tmp_path: Path, monkeypatch) -> dict[str, str]:
+    """The section's walk, every gr2 line in order; returns each verb's stdout."""
     # A stranger's clean install has git on PATH and not this suite's venv (no pytest, no tools it brought), so the
     # walk runs with PATH reduced to git alone: a command the README shows that needs anything else goes red here.
     git_bin = tmp_path / "path-git-only"
@@ -152,6 +157,29 @@ def test_the_readme_walk_runs_in_order_and_prints_what_it_shows(ws: Path, tmp_pa
     for line in shown:
         path = Path(line.split(": ", 1)[-1])
         assert not path.exists(), f"`lane remove` left a path the README says it removes: {path}"
+    return lane
+
+
+def test_the_readme_open_project_line_opens_the_walks_review(ws: Path, tmp_path: Path, monkeypatch) -> None:
+    """r1: after the walk, the README's inline open-project line, filled as the README says, opens the review.
+
+    The walk's remotes are local paths, so the line takes --allow-local, as the README says it should. The lane name
+    is the README's own example. On grip dev 61768541 this refused: the review lane's branch label was "main", the
+    branch each member's clone has checked out."""
+    lane = _walk(ws, tmp_path, monkeypatch)
+    review_id = re.search(r"gr:[0-9a-f]{40}", lane["review create-project"]).group(0)
+    section = _section()
+    (line,) = re.findall(r"`(gr2 review open-project [^`]+)`", section)
+    example = re.search(r"`<lane_name>` is a new lane for the review, one not yet in use, such as `([^`]+)`", section)
+    assert example, "the README names an example review lane name"
+    assert "Add `--allow-local` when the remotes are local paths" in section
+    filled = (
+        line.replace("~/ws", str(ws)).replace("gr:<sha>", review_id)
+        .replace("<owner_unit>", "default").replace("<lane_name>", example.group(1))
+    ) + " --allow-local"
+    result = runner.invoke(app, shlex.split(filled)[1:], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert f"status=opened lane={example.group(1)}" in result.output, result.output
 
 
 def test_workspace_status_names_each_declared_repo_once_after_materialize(ws: Path, monkeypatch) -> None:

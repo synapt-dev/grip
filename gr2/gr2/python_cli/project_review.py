@@ -11,7 +11,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from gr2.prototypes import lane_workspace_prototype as lanes
-from . import grip, keys, review, spec_apply
+from . import gitops, grip, keys, review, spec_apply
 from .gitops import git
 
 _SHA40 = re.compile(r"\A[0-9a-f]{40}\Z")
@@ -294,6 +294,24 @@ def open_project_review(*, workspace: Path, owner_unit: str, lane_name: str, spe
     # known to be one portable component per dimension.
     lanes.validate_lane_path_component(owner_unit, "owner_unit")
     lanes.validate_lane_path_component(lane_name, "lane_name")
+    # A review lane gets its own branch label, never the repo's own branch: the lane
+    # isolation check refuses a label equal to a member's checked-out or integration
+    # branch, and enter/exit check this branch out in each review repo.
+    review_branch_label = f"review/{lane_name}"
+    lane_args = argparse.Namespace(workspace_root=workspace, owner_unit=owner_unit, lane_name=lane_name, type="review", repos=",".join(pin.key for pin in canonical_pins), branch=review_branch_label, source="project-review", default_commands=[], defer_checkout_paths=True)
+    # Every refusal the lane create would raise, before any clone exists, so a refused
+    # open leaves nothing behind. The label must also be a name git takes as a branch.
+    label_refusal = gitops.branch_name_refusal(review_branch_label)
+    if label_refusal is not None:
+        return ProjectReviewOutcome("refused", spec.grip_commit, (), (ProjectReviewFailure(lane_name, f"lane name {lane_name!r} cannot name a review branch: {label_refusal}"),), None, False)
+    try:
+        lanes.validate_lane(lane_args)
+    except SystemExit as exc:
+        reason = str(exc.code)
+        # The next step names a new lane only where the refusal is about the lane name being taken.
+        if reason.startswith(("refusing to replace existing lane", "refusing to create lane over existing")):
+            reason += ". A project review opens into a lane name not yet in use: pass a new <lane_name>, such as review-<name>."
+        return ProjectReviewOutcome("refused", spec.grip_commit, (), (ProjectReviewFailure(lane_name, reason),), None, False)
     observed: list[review.ReviewRecord] = []
     for pin in canonical_pins:
         source, branch = sources[pin.key]
@@ -303,9 +321,14 @@ def open_project_review(*, workspace: Path, owner_unit: str, lane_name: str, spe
             record = review.open_review_lane(source_repo_root=source, review_branch=branch, expected_head_sha=materialize_head, base_sha=pin.base, lane_repo_root=review_root / "repos" / pin.key, workspace_root=workspace, allow_local=allow_local, ephemeral=ephemeral, repo_name=repo_name, owner_unit=owner_unit, lane_name=lane_name, member=pin.key, workspace_evidence=True, echo=lambda _line: None)
         except Exception as exc:
             return ProjectReviewOutcome("partial", spec.grip_commit, tuple(observed), (ProjectReviewFailure(pin.key, str(exc)),), review_root, False)
+        # The review repo sits detached at the head; give it the lane's branch at that
+        # head, so entering or exiting the lane checks out the reviewed head, not main.
+        labelled = git(review_root / "repos" / pin.key, "checkout", "-B", review_branch_label, materialize_head, "--")
+        if labelled.returncode != 0:
+            return ProjectReviewOutcome("partial", spec.grip_commit, tuple(observed), (ProjectReviewFailure(pin.key, f"could not label the review repo with {review_branch_label}: {(labelled.stderr or labelled.stdout).strip()}"),), review_root, False)
         observed.append(record)
     try:
-        lanes.create_lane(argparse.Namespace(workspace_root=workspace, owner_unit=owner_unit, lane_name=lane_name, type="review", repos=",".join(pin.key for pin in canonical_pins), branch="main", source="project-review", default_commands=[], defer_checkout_paths=True))
+        lanes.create_lane(lane_args)
         _record_review_checkout(workspace, owner_unit, lane_name,
                                 "review-ephemeral" if ephemeral else "materialized", review_root)
         lanes.print_lane_repo_paths(workspace, owner_unit, lane_name)

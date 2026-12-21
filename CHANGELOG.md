@@ -25,6 +25,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Changed
 
+- gr2: `check set --at-remote-heads` refuses a project review id as `project_review_not_checked` and names
+  `gr2 review pin`, as `check set` already does; it used to report `bind_unreadable`.
+
 - **With only gr1 installed, `gr` runs gr1.** Outside any workspace with gr2 not installed, the `gr` in the
   gr1 binary runs gr1 and prints one line naming the gr2 install; a gr2 workspace with gr2 missing still
   refuses with exit 69. `gr --which` reports what a plain run would run.

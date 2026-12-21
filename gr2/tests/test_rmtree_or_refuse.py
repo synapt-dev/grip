@@ -235,7 +235,6 @@ class OpenReviewLaneCleanupTest(unittest.TestCase):
         self.source = self.tmp / "source"
         self.source_head = _init_repo(self.source, content="source\n")
         self.lane = self.tmp / "lane"
-        _init_repo(self.lane, content="lane\n")  # different content -> different HEAD
         self.workspace_root = self.tmp / "workspace"
         self.workspace_root.mkdir()
 
@@ -243,7 +242,13 @@ class OpenReviewLaneCleanupTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _open(self):
-        with patch.object(review_mod, "ensure_lane_checkout", return_value=True), \
+        def fake_checkout(*_args, **_kwargs):
+            # The lane lands DURING the call, at a different HEAD (different content): a freshly cloned lane at the
+            # wrong head. Created up front, the preflight would see an existing lane and refuse before this path.
+            _init_repo(self.lane, content="lane\n")
+            return True
+
+        with patch.object(review_mod, "ensure_lane_checkout", side_effect=fake_checkout), \
              patch.object(review_mod, "canonical_source_identity", return_value="x/y"), \
              patch.object(review_mod.gitops, "remote_origin_url", return_value="https://example/x.git"):
             return open_review_lane(

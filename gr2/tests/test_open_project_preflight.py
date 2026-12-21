@@ -59,3 +59,70 @@ def test_r3_control_a_clean_two_member_open_still_opens_both(world, tmp_path):
     assert opened.exit_code == 0 and "status=opened" in opened.output, opened.output
     for name, head in world["heads"].items():
         assert _git(_review_repo(world, "full-r3", name), "rev-parse", "HEAD") == head, name
+
+
+def _lane_dir(world: dict, lane: str) -> Path:
+    return world["ws"] / ".grip" / "state" / "lanes" / "default" / lane
+
+
+def _allocations(world: dict) -> list[Path]:
+    root = world["ws"] / ".grip" / "state" / "review-allocations"
+    return sorted(root.glob("*.json")) if root.exists() else []
+
+
+def _enter_lane_fails(monkeypatch) -> None:
+    from gr2.python_cli import project_review
+
+    def _boom(_args):
+        raise SystemExit("injected: enter_lane failed")
+
+    monkeypatch.setattr(project_review.lanes, "enter_lane", _boom)
+
+
+def test_r7_a_failure_after_the_lane_is_created_leaves_nothing_this_call_wrote(world, tmp_path, monkeypatch):
+    """GUESS at the injection (enter_lane raises) and at the outcome word (`refused`); fix both at the base run."""
+    _enter_lane_fails(monkeypatch)
+    sources = _sources(world, tmp_path, {"repo-a": "feat/x", "repo-b": "feat/x"})
+    failed = _open(world, "full-r7", "--sources-json", sources)
+    assert failed.exit_code != 0, failed.output
+    assert "injected: enter_lane failed" in failed.output, "the open never reached enter_lane: " + failed.output
+    assert "status=refused" in failed.output and "status=partial" not in failed.output, failed.output
+    for name in world["heads"]:
+        assert not _review_repo(world, "full-r7", name).exists(), name
+    assert not _lane_dir(world, "full-r7").exists(), "the lane record this call wrote is still there"
+    assert _allocations(world) == [], "the allocation row this call wrote is still there"
+
+
+def test_r8b_a_reopen_into_an_existing_lane_name_refuses_and_leaves_it_as_it_was(world, tmp_path):
+    """validate_lane refuses an existing lane name before any clone, so the cleanup never has an existing lane to
+    restore; this row pins that the second open touches nothing of the first."""
+    sources = _sources(world, tmp_path, {"repo-a": "feat/x", "repo-b": "feat/x"})
+    first = _open(world, "full-r8b", "--sources-json", sources)
+    assert first.exit_code == 0 and "status=opened" in first.output, first.output
+
+    def _state() -> tuple:
+        heads = {name: _git(_review_repo(world, "full-r8b", name), "rev-parse", "HEAD") for name in world["heads"]}
+        return (heads, _tree_digest(_lane_dir(world, "full-r8b")), [p.read_bytes() for p in _allocations(world)])
+
+    before = _state()
+    second = _open(world, "full-r8b", "--sources-json", sources)
+    assert second.exit_code != 0, second.output
+    assert "status=refused" in second.output and "not yet in use" in second.output, second.output
+    assert _state() == before, "a refused reopen changed the existing lane's clones, record or allocation"
+
+
+def test_r3b_an_existing_member_dir_at_another_head_refuses_untouched_and_clones_no_other_member(world, tmp_path):
+    """The real existing-dir case (the fixture shortcut in test_rmtree_or_refuse used to stand in for it).
+    GUESS: validate_lane passes because no lane record exists, so the refusal comes from the preflight."""
+    stale = _review_repo(world, "full-r3b", "repo-b")
+    stale.mkdir(parents=True)
+    _git(stale, "init", "-q")
+    _git(stale, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    before = _tree_digest(stale)
+    sources = _sources(world, tmp_path, {"repo-a": "feat/x", "repo-b": "feat/x"})
+    refused = _open(world, "full-r3b", "--sources-json", sources)
+    assert refused.exit_code != 0, refused.output
+    assert "preserved unchanged" in refused.output, refused.output
+    assert "status=refused" in refused.output and "status=partial" not in refused.output, refused.output
+    assert _tree_digest(stale) == before, "the existing dir was touched"
+    assert not _review_repo(world, "full-r3b", "repo-a").exists(), "member 1 was cloned before member 2 was checked"

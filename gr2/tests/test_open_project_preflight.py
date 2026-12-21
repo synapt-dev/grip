@@ -91,6 +91,8 @@ def test_r7_a_failure_after_the_lane_is_created_leaves_nothing_this_call_wrote(w
         assert not _review_repo(world, "full-r7", name).exists(), name
     assert not _lane_dir(world, "full-r7").exists(), "the lane record this call wrote is still there"
     assert _allocations(world) == [], "the allocation row this call wrote is still there"
+    records = world["ws"] / ".grip" / "state" / "reviews" / "default" / "full-r7"
+    assert not records.exists(), f"review records this call wrote are still there: {sorted(records.iterdir())}"
 
 
 def test_r8b_a_reopen_into_an_existing_lane_name_refuses_and_leaves_it_as_it_was(world, tmp_path):

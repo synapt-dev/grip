@@ -215,7 +215,8 @@ def _record_review_checkout(workspace: Path, owner_unit: str, lane_name: str, ki
     lanes.atomic_replace_text(path, text)
 
 
-def _undo_open(*, workspace: Path, review_root: Path, pins, clones_before: set[str], lane_path: Path,
+def _undo_open(*, workspace: Path, owner_unit: str, lane_name: str, review_root: Path, pins,
+               clones_before: set[str], lane_path: Path,
                lane_dir_before: bool, previously_present: bool) -> list[str]:
     """Remove what THIS call wrote after a failure past ``create_lane``; keep what existed before it.
 
@@ -228,9 +229,18 @@ def _undo_open(*, workspace: Path, review_root: Path, pins, clones_before: set[s
         except (OSError, CloneExecutionError) as exc:
             left.append(f"{label} ({exc})")
 
+    from .review_records import review_record_paths
     for pin in pins:
         if pin.key not in clones_before:
-            _try(f"repos/{pin.key}", lambda path=review_root / "repos" / pin.key: rmtree_or_refuse(path) if path.exists() else None)
+            repo = review_root / "repos" / pin.key
+            # `.legacy` is the workspace copy of the member's review record; the in-repo one goes with the clone.
+            record = review_record_paths(workspace, owner_unit, lane_name, pin.key, repo).legacy
+            _try(f"review record {pin.key}", lambda path=record: path.unlink(missing_ok=True))
+            _try(f"repos/{pin.key}", lambda path=repo: rmtree_or_refuse(path) if path.exists() else None)
+            try:
+                record.parent.rmdir()
+            except OSError:
+                pass
     if not lane_dir_before:  # validate_lane refuses an existing lane name before any clone, so only a new lane reaches here
         _try("lane dir", lambda: rmtree_or_refuse(lane_path.parent) if lane_path.parent.exists() else None)
     if not previously_present:
@@ -383,10 +393,10 @@ def open_project_review(*, workspace: Path, owner_unit: str, lane_name: str, spe
                                       disposable=ephemeral)
         lanes.enter_lane(argparse.Namespace(workspace_root=workspace, owner_unit=owner_unit, lane_name=lane_name, actor="project-review", notify_channel=False, recall=False))
     except (Exception, SystemExit) as exc:
-        leftover = _undo_open(workspace=workspace, review_root=review_root, pins=canonical_pins, clones_before=clones_before,
-                              lane_path=lane_path, lane_dir_before=lane_dir_before,
+        leftover = _undo_open(workspace=workspace, owner_unit=owner_unit, lane_name=lane_name, review_root=review_root,
+                              pins=canonical_pins, clones_before=clones_before, lane_path=lane_path, lane_dir_before=lane_dir_before,
                               previously_present=previously_present)
-        detail = str(exc) + (f"; cleanup left: {', '.join(leftover)}" if leftover else "; this call's clones, lane record and allocation were removed")
+        detail = str(exc) + (f"; cleanup left: {', '.join(leftover)}" if leftover else "; this call's clones, review records, lane record and allocation were removed")
         return ProjectReviewOutcome("refused", spec.grip_commit, (), (ProjectReviewFailure("transition", detail),), None, False)
     return ProjectReviewOutcome("opened", spec.grip_commit, tuple(observed), (), review_root, True)
 

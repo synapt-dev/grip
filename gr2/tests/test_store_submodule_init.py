@@ -60,6 +60,31 @@ def test_after_store_materialize_a_plain_update_remote_needs_no_init(tmp_path: P
     assert git(fresh / "beta", "rev-parse", "HEAD").stdout.strip() == dev_tip
 
 
+def test_materialize_a_root_with_gitlinks_and_no_gitmodules_prints_no_init_failure(tmp_path: Path) -> None:
+    """A root whose members are committed as gitlinks but which carries no `.gitmodules` (a stranger's tutorial root,
+    cloned fresh) reached `git submodule init` anyway, and git printed "No url found for submodule path" once per
+    member on a materialize that succeeded: a stderr that reads as failure on a success path. With no `.gitmodules`
+    there is nothing to register from, so materialize skips the registration and says nothing."""
+    root = _store(tmp_path, _on_dev)
+    git(root, "rm", "-q", "--cached", ".gitmodules")
+    (root / ".gitmodules").unlink()
+    git(root, "commit", "-q", "--no-verify", "-m", "drop the gitmodules")   # the store hook would stage it again
+    root_remote = tmp_path / "root.git"
+    run(tmp_path, "git", "init", "-q", "--bare", str(root_remote))
+    git(root, "remote", "add", "origin", str(root_remote))
+    git(root, "push", "-q", "-u", "origin", "HEAD:main")
+    git(root_remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    fresh = tmp_path / "fresh"
+    run(tmp_path, "git", "clone", "-q", str(root_remote), str(fresh))
+    assert not (fresh / ".gitmodules").exists(), "fixture check: the clone carries no .gitmodules"
+    assert git(fresh, "ls-files", "-s", "--", "beta").stdout.startswith("160000 "), "fixture check: beta is a gitlink"
+
+    done = gr2(fresh, "materialize")
+
+    assert done.returncode == 0, f"{done.stdout}\n{done.stderr}"
+    assert "No url found" not in done.stderr and "not registered" not in done.stderr, done.stderr
+
+
 def test_a_root_cloned_without_a_checkout_gets_its_index_back_and_registers_its_members(tmp_path: Path) -> None:
     """A --no-checkout clone has no index, so no plain `git submodule` verb could name a member there. Materialize now
     restores the root's committed index and files first, so the members are registered as in a normal clone, with no

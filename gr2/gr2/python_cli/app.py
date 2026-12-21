@@ -5291,6 +5291,11 @@ def pr_create(
     base_branch = base_branch or "main"
     resolved_lane = _resolve_lane_name(workspace_root, owner_unit, lane_name)
     lane_doc = lane_proto.load_lane_doc(workspace_root, owner_unit, resolved_lane)
+    from .push import review_lane_write_refusal
+
+    review_refusal = review_lane_write_refusal(lane_doc, owner_unit, resolved_lane, "opened as a PR")
+    if review_refusal is not None:
+        _refuse(review_refusal)
     # A bound lane's PR is opened FROM the author's worktree, not a materialized
     # clone, so it routes to the push-from-worktree path (verb #4): push the
     # reviewed head, refusing an empty range. It does not use the group/adapter

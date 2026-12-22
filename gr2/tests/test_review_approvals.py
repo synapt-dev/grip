@@ -339,8 +339,7 @@ def test_policy_unset_refuses_and_zero_is_explicit(tmp_path):
     assert approvals.approval_policy(tmp_path, 3)["source"] == "grip.toml and --approvals"
 
 
-@pytest.fixture
-def multi(world, tmp_path):
+def _two_members(world, tmp_path, visibility):
     """Extend the disposable single-member fixture to a two-member bind before approving."""
     from gr2.python_cli import grip
     workspace = world["workspace"]
@@ -357,16 +356,59 @@ def multi(world, tmp_path):
     members = {"member": dict(repo=world["member"], remote=world["remote"], head=world["head"], base=world["base"]),
                "beta": dict(repo=beta, remote=remote, head=head, base=world["base"])}
     rows = [{"key": key, "path": key, "remote": str(m["remote"]), "head": m["head"], "base": m["base"],
-             "ref": "refs/heads/main", "source": str(m["repo"]), "visibility": "public"} for key, m in members.items()]
+             "ref": "refs/heads/main", "source": str(m["repo"]), "visibility": visibility[key]}
+            for key, m in members.items()]
     # The original member was already pushed by world as its feature branch tip, which pins and records
     # pushed_before_pin (1.0521306); no receipt is needed.
     rid = grip.create_review_bind_commit(workspace, rows)
     git(workspace, "update-ref", "-d", "refs/dev.synapt.grip/__reviews__/v1/" + world["rid"])
-    for m in members.values():
+    for key, m in members.items():
         git(m["repo"], "push", m["remote"], "feature")
-        grip.publish_review_commit(workspace, rid, str(m["remote"]))
+        # publish refuses a public remote when a member is private, so only the private remotes hold the record
+        if visibility[key] == "private" or set(visibility.values()) == {"public"}:
+            grip.publish_review_commit(workspace, rid, str(m["remote"]))
         check_records.run_check(m["repo"], str(m["remote"]), m["head"], "test", [sys.executable, "-c", "pass"])
     return {**world, "rid": rid, "members": members}
+
+
+@pytest.fixture
+def multi(world, tmp_path):
+    return _two_members(world, tmp_path, {"member": "public", "beta": "public"})
+
+
+def _approval_tips(review):
+    ref = approvals.PREFIX + review["rid"]
+    return {key: git(m["remote"], "for-each-ref", "--format=%(objectname)", ref)
+            for key, m in review["members"].items()}
+
+
+@pytest.mark.parametrize("seen", ["public", "private"])
+def test_approve_writes_to_every_member_when_all_have_one_visibility(world, tmp_path, seen):
+    review = _two_members(world, tmp_path, {"member": seen, "beta": seen})
+    result = approve_as(review, "Approver B")
+    assert result.exit_code == 0, result.output
+    assert set(_approval_tips(review).values()) == {json.loads(result.stdout)["tip"]}
+
+
+def test_approve_refuses_what_publish_refuses_and_writes_to_no_remote(world, tmp_path):
+    review = _two_members(world, tmp_path, {"member": "public", "beta": "private"})
+    result = approve_as(review, "Approver B")
+    assert result.exit_code != 0, result.output
+    assert "visibility_mismatch: 'beta' is private" in result.output, result.output
+    assert _approval_tips(review) == {"member": "", "beta": ""}
+    public = review["members"]["member"]["remote"]
+    assert subprocess.run(["git", "-C", str(public), "cat-file", "-e", review["rid"]]).returncode != 0
+
+
+def test_approve_does_not_copy_a_lagging_chain_to_a_remote_publish_refuses(world, tmp_path, monkeypatch):
+    review = _two_members(world, tmp_path, {"member": "public", "beta": "private"})
+    with monkeypatch.context() as earlier:  # put a chain on the remotes with the check off
+        earlier.setattr(approvals, "_refuse_visibility", lambda *a: None)
+        assert approve_as(review, "Approver B").exit_code == 0
+    git(review["members"]["member"]["remote"], "update-ref", "-d", approvals.PREFIX + review["rid"])
+    result = approve_as(review, "Approver C")
+    assert result.exit_code != 0 and "visibility_mismatch" in result.output, result.output
+    assert _approval_tips(review)["member"] == ""
 
 
 def test_divergent_remote_tips_refuse_and_approve_repairs_a_linear_partial(multi):

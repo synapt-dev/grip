@@ -55,10 +55,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 ### Added
 
 - **`store push` and the pre-push hook refuse a private member's review record to a target that reads public.**
-  A review record is committed into the workspace's own tree, so a push of the workspace branch carries it. Every
-  record in the pushed history is read, and the push is refused (`visibility_mismatch`, exit 2) when a record names a
-  private member and the target reads public. A workspace can declare one private address in `[store]`.
-- **`store push` and the pre-push hook refuse the layers of a member no review record names, to a target that reads public.** A full-mode store commits each member's unpushed commits into the workspace tree as `.grip/fields/<member>/layers/<pin>`, so a push of the workspace branch carried them to any address. After the review-record check, a layer whose member no record in the pushed history names is refused (`visibility_mismatch`, exit 2) when the target is not host-local, unless the workspace's `[store]` declaration names that address; a member a record does name is judged by that record. A host-local target and a store with no layers push as before.
+  Every review record in the pushed history is read, and the push is refused (`visibility_mismatch`, exit 2) when a
+  record names a private member and the target reads public. A workspace can declare one private address in `[store]`.
+- **`store push` and the pre-push hook refuse the layers of a member no review record names, to a target that reads public.** A full-mode store keeps a member's unpushed commits in the workspace tree as `.grip/fields/<member>/layers/<pin>`. After the review-record check, a layer whose member no record in the pushed history names is refused (`visibility_mismatch`, exit 2) when the target is not host-local, unless the workspace's `[store]` declaration names that address; a member a record does name is judged by that record. A host-local target and a store with no layers push as before.
 
 ### Changed
 
@@ -69,8 +68,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - `check set`, with or without `--at-remote-heads`, refuses a project review id as `project_review_not_checked`
   and names `gr2 review pin`.
 
-- `gr2 --help` lists `workspace` and `exec` first. One-off migration and gr1 verbs under `workspace` are hidden
-  from its help and still run.
+- `gr2 --help` lists `workspace` and `exec` first. Several setup and migration verbs under `workspace`, and
+  `exec status`, are hidden from help and still run.
 
 - The workspace repo cache fetches branches, tags and gr2's own refs, no longer every ref the host keeps (for
   example `refs/pull/*`). Review caches still fetch every ref.
@@ -90,8 +89,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   machine; for any other address it names the mismatch and how to fix it.
 - **`review open-project` opens on a workspace whose members are checked out on `main`.** The review lane gets its
   own branch, `review/<lane_name>`, at the reviewed head.
-- **A refused or failed `review open-project` leaves nothing behind.** Every member is checked before any is
-  cloned, and a failure after the lane is created removes what that call wrote.
+- **A refused `review open-project` cleans up after itself.** Every member is checked before any is cloned, and a
+  failure while the lane is being set up removes what that call wrote. A clone that fails part way still returns
+  `partial` and can leave clones behind.
 
 ## [gr2 2.0.0a13] - 2026-12-15
 

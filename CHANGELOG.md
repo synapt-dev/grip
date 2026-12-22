@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a13]` below.
+Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a14]` below.
 
 ### Added
 
@@ -25,9 +25,6 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Changed
 
-- gr2: `check set --at-remote-heads` refuses a project review id as `project_review_not_checked` and names
-  `gr2 review pin`, as `check set` already does; it used to report `bind_unreadable`.
-
 - **With only gr1 installed, `gr` runs gr1.** Outside any workspace with gr2 not installed, the `gr` in the
   gr1 binary runs gr1 and prints one line naming the gr2 install; a gr2 workspace with gr2 missing still
   refuses with exit 69. `gr --which` reports what a plain run would run.
@@ -41,14 +38,6 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
-- **`gr2`: `store materialize` no longer prints "No url found for submodule path" on a root with no `.gitmodules`.** A root whose members are committed as gitlinks with no `.gitmodules` (a cloned tutorial root) reached `git submodule init`, and git printed one failure line per member on a materialize that succeeded. Registration now runs only where the root carries a `.gitmodules` to register from; the next `store commit` writes the file and registers.
-- **`gr2`: a lane keeps its commits when the workspace cache drops them.** A lane or member clone made from
-  the workspace cache used to borrow the cache's objects through an alternates file, so when a refresh pruned a
-  branch and a gc removed its commit, the lane lost that commit and failed `git fsck` (grip#1731). Clones are now
-  seeded by a local clone of the cache: git hardlinks the object files, so the clone owns every object it holds and
-  shares disk with the cache, and each seeded pack is marked `.keep` so a gc in the clone leaves it shared. A clone
-  made before this change that still borrows from its declared cache is reused as it is.
-
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old
@@ -61,11 +50,53 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
 
+## [gr2 2.0.0a14] - 2026-12-22
+
+### Added
+
+- **`store push` and the pre-push hook refuse a private member's review record to a target that reads public.**
+  A review record is committed into the workspace's own tree, so a push of the workspace branch carries it. Every
+  record in the pushed history is read, and the push is refused (`visibility_mismatch`, exit 2) when a record names a
+  private member and the target reads public. A workspace can declare one private address in `[store]`.
+- **`store push` and the pre-push hook refuse the layers of a member no review record names, to a target that reads public.** A full-mode store commits each member's unpushed commits into the workspace tree as `.grip/fields/<member>/layers/<pin>`, so a push of the workspace branch carried them to any address. After the review-record check, a layer whose member no record in the pushed history names is refused (`visibility_mismatch`, exit 2) when the target is not host-local, unless the workspace's `[store]` declaration names that address; a member a record does name is judged by that record. A host-local target and a store with no layers push as before.
+
+### Changed
+
+- **`review stamp` makes the same visibility check as `review publish`**, for every member remote, before it writes
+  the approval ref, and refuses with `visibility_mismatch` naming the member. A review whose members mix public and
+  private cannot be stamped, nor can a review of several members where one declares no visibility.
+
+- `check set`, with or without `--at-remote-heads`, refuses a project review id as `project_review_not_checked`
+  and names `gr2 review pin`.
+
+- `gr2 --help` lists `workspace` and `exec` first. One-off migration and gr1 verbs under `workspace` are hidden
+  from its help and still run.
+
+- The workspace repo cache fetches branches, tags and gr2's own refs, no longer every ref the host keeps (for
+  example `refs/pull/*`). Review caches still fetch every ref.
+
+- `review` commands refuse an empty review id as `invalid_id`.
+
+### Fixed
+
+- **A lane keeps its commits when the workspace cache drops them.** A lane or member clone made from
+  the workspace cache used to borrow the cache's objects through an alternates file, so when a refresh pruned a
+  branch and a gc removed its commit, the lane lost that commit and failed `git fsck` (grip#1731). Clones are now
+  seeded by a local clone of the cache: git hardlinks the object files, so the clone owns every object it holds and
+  shares disk with the cache, and each seeded pack is marked `.keep` so a gc in the clone leaves it shared. A clone
+  made before this change that still borrows from its declared cache is reused as it is.
+- **`store materialize` no longer prints "No url found for submodule path" on a root with no `.gitmodules`.** A root whose members are committed as gitlinks with no `.gitmodules` (a cloned tutorial root) reached `git submodule init`, and git printed one failure line per member on a materialize that succeeded. Registration now runs only where the root carries a `.gitmodules` to register from; the next `store commit` writes the file and registers.
+- **`store push` into an empty root sets the branch a clone checks out** when the root is a bare repository on this
+  machine; for any other address it names the mismatch and how to fix it.
+- **`review open-project` opens on a workspace whose members are checked out on `main`.** The review lane gets its
+  own branch, `review/<lane_name>`, at the reviewed head.
+- **A refused or failed `review open-project` leaves nothing behind.** Every member is checked before any is
+  cloned, and a failure after the lane is created removes what that call wrote.
+
 ## [gr2 2.0.0a13] - 2026-12-15
 
 ### Added
 
-- **`gr2` store push and the pre-push hook refuse the layers of a member no review record names, to a target that reads public.** A full-mode store commits each member's unpushed commits into the workspace tree as `.grip/fields/<member>/layers/<pin>`, so a push of the workspace branch carried them to any address. After the review-record check, a layer whose member no record in the pushed history names is refused (`visibility_mismatch`, exit 2) when the target is not host-local, unless the workspace's `[store]` declaration names that address; a member a record does name is judged by that record. A host-local target and a store with no layers push as before.
 - **`gr2` review publish refuses a private member.** A rows-json entry may carry `visibility` (`public` or `private`); bind records it only for a member that declares one, and absent or `""` binds undeclared. Publishing a review to a public target while any member is private now refuses with exit 2 before anything is pushed; a private target takes public members. An undeclared member (no recorded `visibility`, including every review bound before this change) reads public, so an old review of more than one member publishes only after its members are declared; a single-member review is exempt. A destination that is no member's remote reads public unless it is host-local (an absolute path or a file:// URL with no host). The review schema copy moves to revision b7233909 (Member field 15, `visibility`).
 
 - **`gr2 review pin --from-range --at-base`.** A frozen range cut on an older dev

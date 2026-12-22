@@ -90,8 +90,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - **`review open-project` opens on a workspace whose members are checked out on `main`.** The review lane gets its
   own branch, `review/<lane_name>`, at the reviewed head.
 - **A refused `review open-project` cleans up after itself.** Every member is checked before any is cloned, and a
-  failure while the lane is being set up removes what that call wrote. A clone that fails part way still returns
-  `partial` and can leave clones behind.
+  failure after the lane is created removes what that call wrote. A failure while cloning, or while naming a
+  clone's branch, still returns `partial` and can leave clones behind.
 
 ## [gr2 2.0.0a13] - 2026-12-15
 

@@ -451,7 +451,7 @@ settings:
 
 | Strategy | Description |
 |----------|-------------|
-| `all-or-nothing` | All PRs must merge together or none do |
+| `all-or-nothing` | Unless waived with `--skip-gate` or `--force`, every linked PR's gates are checked before any PR merges. Without `--force`, an unexpected merge error stops the remaining merges. A PR the platform reports as behind its base (unless `--update` brings it up to date), blocked by branch protection, or not merged after a reported success, or whose merge method the host does not permit, is counted as failed and the rest continue. PRs already merged stay merged (no rollback) |
 | `independent` | Each PR can be merged separately |
 
 ## Path Security

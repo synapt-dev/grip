@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -142,6 +143,34 @@ def _porcelain_up_to_date(stdout: str) -> bool:
     return bool(flags) and all(flag == "=" for flag in flags)
 
 
+_PORCELAIN_SUMMARY = re.compile(r"\[([^\]]+)\](?: \((.+)\))?")
+
+
+def _push_refusal(stdout: str, stderr: str, remote: str) -> str:
+    """A failed push as one sentence parsed from git's porcelain '!' line, then git's hint lines, then
+    git's other lines verbatim. Only the bare "Done" line is dropped (porcelain's end marker, not a
+    reason). When no '!' line parses, git's lines are returned as they came, so none are lost."""
+    lines = [
+        line
+        for part in (stdout.strip(), stderr.strip())
+        for line in part.splitlines()
+        if line != "Done"
+    ]
+    for line in stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or fields[0] != "!":
+            continue
+        ref = fields[1].partition(":")[2]
+        summary = _PORCELAIN_SUMMARY.fullmatch(fields[2])
+        if not ref or summary is None:
+            continue
+        reason = f" ({summary.group(2)})" if summary.group(2) else ""
+        sentence = f"{summary.group(1)}: {ref.removeprefix('refs/heads/')} on {remote}{reason}"
+        hints = [line for line in lines if line.startswith("hint:")]
+        return "\n".join([sentence, *hints, *(line for line in lines if not line.startswith("hint:"))])
+    return "\n".join(lines)
+
+
 def push_current_branch(
     repo: Path,
     *,
@@ -171,7 +200,7 @@ def push_current_branch(
     if pushed.returncode != 0:
         # --porcelain puts the per-ref reason ("[rejected] (fetch first)") on stdout and git's
         # error and hints on stderr; the refusal carries both.
-        detail = "\n".join(part for part in (pushed.stdout.strip(), pushed.stderr.strip()) if part)
+        detail = _push_refusal(pushed.stdout, pushed.stderr, selected_remote)
         raise PushError(detail or f"git push failed with exit {pushed.returncode}")
 
     remote_sha = _remote_branch_sha(repo, selected_remote, branch)
@@ -258,17 +287,35 @@ def push_lane(
         return _push_lane(workspace_root, owner_unit, lane_name, remote, set_upstream, force_with_lease)
 
 
+def review_lane_write_refusal(doc: dict, owner_unit: str, lane_name: str, verb: str) -> str | None:
+    """Why a review lane's branches may not leave this machine, or None for a work lane.
+
+    One sentence for `lane push` and `pr create`, so the two cannot drift. A lane is a
+    review lane here when it is review-ephemeral, or when `review open-project` made it
+    (a full-clone review lane is lane_kind "materialized" and would otherwise push its
+    review/<lane> branch to each member's origin)."""
+    if doc.get("lane_kind") == "review-ephemeral":
+        return (
+            f"lane {owner_unit}/{lane_name} is a review-ephemeral lane (read-only, disposable): "
+            f"it cannot be {verb}. A review lane never becomes a work lane."
+        )
+    if doc.get("creation_source") == "project-review":
+        return (
+            f"lane {owner_unit}/{lane_name} is a project review lane (opened by `gr2 review open-project`): "
+            f"it cannot be {verb}. A review lane never becomes a work lane."
+        )
+    return None
+
+
 def _push_lane(workspace_root, owner_unit, lane_name, remote, set_upstream, force_with_lease) -> list[LaneRepoPush]:
     from gr2.prototypes import lane_workspace_prototype as lane_proto
 
     from .commit import _lane_repo_targets
 
     doc = lane_proto.load_lane_doc(workspace_root, owner_unit, lane_name)
-    if doc.get("lane_kind") == "review-ephemeral":
-        raise PushError(
-            f"lane {owner_unit}/{lane_name} is a review-ephemeral lane (read-only, disposable): "
-            "it cannot be pushed. A review lane never becomes a work lane."
-        )
+    refusal = review_lane_write_refusal(doc, owner_unit, lane_name, "pushed")
+    if refusal is not None:
+        raise PushError(refusal)
     branch_map = doc.get("branch_map", {}) or {}
     rows: list[LaneRepoPush] = []
     for key, repo_root in _lane_repo_targets(workspace_root, owner_unit, lane_name, doc):

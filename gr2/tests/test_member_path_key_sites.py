@@ -2,6 +2,8 @@
 ``alpha/`` are the member ``alpha``. The key does not fold ``..``: ``a/../alpha`` is a different key, as git keeps it."""
 from __future__ import annotations
 
+import pytest
+
 from gr2.python_cli import declared_sets
 
 
@@ -20,8 +22,8 @@ def test_a_member_stored_as_alpha_slash_is_found_by_the_path_alpha():
 
 def test_behaviour_change_a_dot_dot_path_no_longer_matches_the_member_it_resolves_to():
     # Before, the loader and the lookup both ran normpath, which folds `..`; the member key does not.
-    declaration = declared_sets.parse({"members": [{"name": "alpha", "path": "a/../alpha"}]})
-    assert declaration.member_name("not-a-name", "alpha") is None
+    with pytest.raises(declared_sets.DeclaredSetError, match="member_path_outside_root"):  # a '..' part leaves no member
+        declared_sets.parse({"members": [{"name": "alpha", "path": "a/../alpha"}]})
     declaration = declared_sets.parse({"members": [{"name": "alpha", "path": "alpha"}]})
     assert declaration.member_name("not-a-name", "a/../alpha") is None
     assert declaration.member_name("not-a-name", "./alpha/") == "alpha"
@@ -56,6 +58,22 @@ def test_a_member_spelled_dot_slash_alpha_keeps_its_pin_and_its_declared_ref(tmp
     monkeypatch.setattr(app_mod.repo_proto, "declared_repo_state", spy)
     app_mod._scan_existing_repos(root)
     assert seen["alpha"] == (pin, "dev")
+
+
+def test_an_unmaterialized_member_spelled_dot_slash_alpha_keeps_its_declared_url(tmp_path):
+    from gr2.python_cli import app as app_mod
+
+    root = tmp_path / "root"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / ".gitmodules").write_text(
+        '[submodule "alpha"]\n\tpath = ./alpha\n\turl = https://example.invalid/x/alpha\n\tbranch = dev\n')
+    _git(root, "update-index", "--add", "--cacheinfo", "160000," + "ab" * 20 + ",alpha")
+    _git(root, "add", ".gitmodules")
+    _git(root, "commit", "-q", "-m", "root")
+    (root / "alpha").mkdir()
+    [entry] = app_mod._scan_existing_repos(root)
+    assert (entry["path"], entry["url"], entry.get("ref")) == ("alpha", "https://example.invalid/x/alpha", "dev")
 
 
 def test_a_grip_toml_dot_slash_alpha_carries_the_review_record_for_alpha(tmp_path, monkeypatch):

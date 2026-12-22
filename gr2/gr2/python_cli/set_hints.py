@@ -28,7 +28,7 @@ MAX_PATHS = 3
 
 
 def _removed_names(repo: Path, base: str, head: str) -> set[str]:
-    diff = gitops.run(repo, "diff", "-U0", "--no-color", "--no-ext-diff", base, head)
+    diff = gitops.real_history_run(repo, "diff", "-U0", "--no-color", "--no-ext-diff", base, head)
     if diff.returncode:
         return set()
     minus: set[str] = set()
@@ -43,10 +43,12 @@ def _removed_names(repo: Path, base: str, head: str) -> set[str]:
 
 def _paths_by_name(repo: Path, names: list[str], head: str) -> dict[str, list[str]]:
     """Every path at `head` naming each of `names` as a whole word, in ONE git grep, not one per name. The names go
-    in on stdin (`-f -`), so a large removal never meets the argument-length limit."""
+    in on stdin (`-f -`), so a large removal never meets the argument-length limit. Read with replace refs off
+    (real_history_run), so a replaced `head` is grepped through its own tree, not the replacement's."""
     if not names:
         return {}
-    found = gitops.run(repo, "grep", "-w", "-F", "-o", "-f", "-", head, input="".join(f"{n}\n" for n in names))
+    found = gitops.real_history_run(repo, "grep", "-w", "-F", "-o", "-f", "-", head,
+                                    input="".join(f"{n}\n" for n in names))
     if found.returncode:
         return {}
     by_name: dict[str, set[str]] = {}
@@ -69,7 +71,7 @@ def _identifier_first(name: str) -> tuple[bool, str]:
 def _merge_base_with_default(repo: Path, head: str) -> str | None:
     """Where the member's change starts when the root commit's parent does not say: its merge-base with the clone's
     record of the remote default branch (origin/HEAD, which `git clone` sets)."""
-    base = gitops.run(repo, "merge-base", head, "refs/remotes/origin/HEAD")
+    base = gitops.real_history_run(repo, "merge-base", head, "refs/remotes/origin/HEAD")
     return base.stdout.strip() or None if base.returncode == 0 else None
 
 

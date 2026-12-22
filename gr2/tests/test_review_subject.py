@@ -60,7 +60,8 @@ def test_invalid_explicit_subject_never_falls_back(bound_subject, capsys, explic
         app_module.resolve_review_subject(ws, explicit)
     assert error.value.exit_code == 2
     diagnostic = capsys.readouterr().err
-    assert "not_bound:" in diagnostic
+    # An empty id is refused as invalid_id before any store read; every other bad id reaches the store as not_bound.
+    assert ("invalid_id:" if explicit == "" else "not_bound:") in diagnostic
     assert "the only pinned review" not in diagnostic
 
 

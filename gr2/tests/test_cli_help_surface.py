@@ -33,6 +33,8 @@ PORCELAIN = frozenset({
     "check set",
     "check show",
     "commit",
+    "exec run",
+    "footprint",
     "lane create",
     "lane enter",
     "lane exit",
@@ -65,6 +67,9 @@ PORCELAIN = frozenset({
     "sync run",
     "sync status",
     "update",
+    "workspace init",
+    "workspace materialize",
+    "workspace status",
 })
 TOP_LEVEL = frozenset(p.split()[0] for p in PORCELAIN)
 
@@ -121,12 +126,12 @@ def test_the_visible_commands_are_exactly_the_porcelain() -> None:
         f"porcelain but hidden or gone: {sorted(PORCELAIN - visible)}"
     )
     top = {name for name, cmd in _root().commands.items() if not getattr(cmd, "hidden", False)}
-    assert top == TOP_LEVEL and len(top) == 12, sorted(top)
+    assert top == TOP_LEVEL and len(top) == 15, sorted(top)
 
 
 def test_help_and_bare_gr2_list_the_porcelain_and_no_plumbing(colored: bool) -> None:
     hidden_top = {name for name, cmd in _root().commands.items() if getattr(cmd, "hidden", False)}
-    assert {"workspace", "grip", "hooks", "config", "plan", "apply", "help"} <= hidden_top
+    assert {"grip", "hooks", "config", "plan", "apply", "help"} <= hidden_top
     for args in (["--help"], []):
         _, output = _help(args)
         listed = _listed_commands(output)
@@ -153,6 +158,15 @@ def test_every_hidden_path_still_runs_by_its_full_name() -> None:
     for path in hidden:
         code, output = _help(path.split() + ["--help"])
         assert code == 0 and "Usage:" in output, (path, output[-300:])
+
+
+def test_workspace_and_exec_head_the_command_list(colored: bool) -> None:
+    # A new workspace starts with `gr2 workspace init` and runs work with `gr2 exec run`, so those two
+    # groups are the first rows a stranger reads in `gr2 --help` and `gr2 help -a`.
+    for args in (["--help"], ["help", "-a"]):
+        _, output = _help(args)
+        rows = re.findall(r"^│ ([a-z][a-z0-9-]*) ", output, re.M)
+        assert rows[:2] == ["workspace", "exec"], (args, rows)
 
 
 def test_compat_paths_are_listed_nowhere(colored: bool) -> None:

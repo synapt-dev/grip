@@ -30,7 +30,9 @@ A review goes through five steps, in this order:
   2. gr2 review publish  push every member's pinned head to its own remote,
                          then put the pinned review there
   3. gr2 review stamp    an approver other than the author stamps it; in their
-                         own workspace, after gr2 review receive
+                         own workspace, after gr2 review receive. Alone, with
+                         no other approver and no approvals required in
+                         grip.toml: no stamp; merge with --approvals 0
   4. gr2 check run       record the check at the exact head on the remote; a
                          review over several members needs only gr2 check set,
                          one command over every member: merge accepts on the
@@ -39,10 +41,19 @@ A review goes through five steps, in this order:
 Each refusal along the way names the next command."""
 
 
-def self_approval(workspace: str, review: str) -> str:
-    return (f"next: a different approver stamps it from their own workspace, after receiving it there: "
+def self_approval(workspace: str, review: str, floor: int | None = 0) -> str:
+    # floor: grip.toml's [approvals] required, which --approvals can only raise. The solo merge is printed only when
+    # it is 0, since under a floor it refuses; None (the policy could not be read) prints neither, as the merge
+    # refuses that policy too.
+    line = (f"next: a different approver stamps it from their own workspace, after receiving it there: "
             f"gr2 review receive <their-workspace> {_shown(review)} --remote <member-remote>, then "
             f"gr2 review stamp <their-workspace> {_shown(review)}")
+    if floor == 0:
+        return f"{line}; with no other approver: gr2 review merge {_shown(workspace)} {_shown(review)} --approvals 0"
+    if floor:
+        return (f"{line}; this workspace requires {floor} approval(s) (grip.toml [approvals] required), so a second "
+                f"approver is needed")
+    return line
 
 
 def head_not_fetched(repo: str, remote: str, head: str, workspace: str, review: str) -> str:
@@ -67,6 +78,103 @@ def _stamp_base_moved(branch: str, review: str) -> str:
     # the author's verb and the review it applies to.
     return (f"next: no stamp was written; {_shown(branch)} moved after the pin. Ask the author to run "
             f"gr2 review update <their workspace> {_shown(review)} and ask for a stamp on the review it prints")
+
+
+def _stamp_remote_unreadable(remote: str | None, review: str) -> str:
+    # Private, like _stamp_base_moved. `remote` is None when it holds a credential: the line then never prints it.
+    target = f"git ls-remote -- {_shown(remote)}" if remote is not None else "git ls-remote on the member's remote"
+    return (f"next: no stamp was written; the member's remote could not be read. Check that {target} succeeds "
+            f"from this machine, then stamp {_shown(review)} again")
+
+
+def _publish_unresolved_merge(workspace: str, review: str, clone: str) -> str:
+    """The `next` of a bare `review publish` refused because a member clone is mid-merge. Not update's line: a merge
+    commit moves HEAD past the pin (publish then refuses head_moved_since_pin), so the publish rerun follows an abort."""
+    return (f"gr2 review publish {_shown(workspace)} {_shown(review)}   # after git -C {_shown(clone)} merge --abort; "
+            f"to keep the merge instead, commit it and run gr2 review update {_shown(workspace)} {_shown(review)}")
+
+
+def _publish_feature_moved(workspace: str, clone: str, remote: str, observed: str) -> str | None:
+    """feature_moved's `next`: pull the remote's commits, then pin again. publish pushes head:refs/heads/<branch>
+    without -u, so the clone usually has no upstream and a bare pull fails; the pull names the member's recorded
+    remote and the branch the refusal observed (`remote <branch> at <sha>`). Neither known: no command is safe."""
+    seen = re.fullmatch(r"remote (\S+) at (\S+)", observed)
+    if not seen or not remote:
+        return None
+    return (f"gr2 review pin {_shown(workspace)}   # after git -C {_shown(clone)} pull --no-rebase {_shown(remote)} "
+            f"{_shown(seen.group(1))}; publish the new gr: id (the remote's {_escaped(seen.group(1))} is at "
+            f"{_escaped(seen.group(2))})")
+
+
+# The `next` of each refusal a bare `review publish` raises, keyed by refusal: (workspace, review, member key, clone,
+# remote, observed) -> the next command. None is deliberate: no command is safe to print, so the human lines say what to
+# check instead (PUBLISH_REFUSED_CHECK). Every refusal a publish raises has a key here and a check where its key
+# is None.
+PUBLISH_REFUSED_NEXT = {
+    "unresolved_merge": lambda ws, rid, key, clone, remote, seen: _publish_unresolved_merge(ws, rid, clone),
+    "no_branch": None,
+    "head_moved_since_pin": lambda ws, rid, key, clone, remote, seen: (
+        f"gr2 review pin {_shown(ws)}   # pins the clones' current heads as a new review; publish that gr: id. "
+        f"To publish {_shown(rid)} instead, move {_shown(clone)} back to the pinned commit"),
+    "member_clone_missing": None,
+    "member_carried": None,
+    "review_remote_required": None,
+    "feature_moved": lambda ws, rid, key, clone, remote, seen: _publish_feature_moved(ws, clone, remote, seen),
+    "remote_unreadable": None,
+    "remote_credentials": None,
+    "visibility_mismatch": None,
+    "lane_ambiguous": None,
+    "local_path_remote": None,
+}
+# A `next` runs as printed, so it never carries a `<placeholder>`: a value the review does not record is a check.
+# A check is a line, or (clone) -> the line where the clone's path is known.
+PUBLISH_REFUSED_CHECK = {
+    "no_branch": lambda clone: ("check: name a branch for the pinned commit (the review records the base it targets, "
+                                f"not the feature branch): git -C {_shown(clone)} switch -c <branch>, then rerun gr2 "
+                                "review publish"),
+    "member_clone_missing": ("check: the clone named in refused: is gone, and with it any head not yet pushed; restore "
+                             "it at that path with the pinned head (gr2 review show prints it) on a branch, then "
+                             "rerun gr2 review publish"),
+    "member_carried": ("check: the member named in refused: carries a change on the full root that is not yet a member "
+                       "commit (gr2 status shows it); gr2 promote <member> writes it into the member, and a review "
+                       "pinned before that does not carry it"),
+    "review_remote_required": ("check: pass --remote <https url of the review remote>; the member's recorded remote "
+                               "is neither HTTPS nor an absolute path, and --remote sends the review ref only"),
+    "remote_unreadable": "check: the member's recorded remote URL, the network, and your access to it; then rerun",
+    "remote_credentials": "check: the recorded remote carries a credential; pin again from a clone whose remote has none",
+    "visibility_mismatch": ("check: see each member's visibility with gr2 review show <workspace> <review>; a member with no declared visibility must declare one (gr2 review pin --visibility "
+                            "<key>=public|private); a private member can go only to a private or host-local remote "
+                            "(gr2 review publish --remote <path>); then rerun"),
+    "local_path_remote": ("check: the member's recorded remote is a path on this host, so its review stays here; "
+                          "publish to a local destination instead: gr2 review publish <workspace> <review> --remote "
+                          "<absolute path>, or pin again from a clone whose remote is a network URL (https or ssh) "
+                          "on another host"),
+    "lane_ambiguous": ("check: which units have a lane entered (gr2 lane list <workspace>); exit all but the one under "
+                       "review (gr2 lane exit <workspace> <unit>), then rerun gr2 review publish"),
+}
+
+
+def _publish_refused_next(workspace: str, review: str, refusal: str, key: str, clone: str, remote: str,
+                         observed: str, visibility: dict[str, str] | None = None,
+                         destination: str | None = None) -> str | None:
+    """`visibility` is each member's declared visibility in the refused review: a printed repin carries it as
+    --visibility, else the new review declares none and publish refuses it visibility_mismatch. `destination` is the
+    --remote of the refused publish: a printed publish rerun carries it, else the rerun is the bare form."""
+    build = PUBLISH_REFUSED_NEXT.get(refusal)
+    line = build(workspace, review, key, clone, remote, observed) if build else None
+    if line and line.startswith("gr2 review pin ") and visibility:
+        pin, sep, rest = line.partition("   # ")
+        flags = " ".join(f"--visibility {_shown(f'{k}={v}')}" for k, v in sorted(visibility.items()))
+        line = f"{pin} {flags}{sep}{rest}"
+    if line and line.startswith("gr2 review publish ") and destination is not None:
+        run, sep, rest = line.partition("   # ")
+        line = f"{run} --remote {_shown(destination)}{sep}{rest}"
+    return line
+
+
+def _publish_refused_check(refusal: str, clone: str) -> str | None:
+    check = PUBLISH_REFUSED_CHECK.get(refusal)
+    return check(clone) if callable(check) else check
 
 
 def _update_lines(workspace: str, receipt: dict) -> list[str]:
@@ -103,6 +211,43 @@ def _update_lines(workspace: str, receipt: dict) -> list[str]:
     return lines
 
 
+def _merge_partial_line(code: int, receipt: dict) -> str | None:
+    # Exit 4 only: what landed is otherwise in the JSON alone. Exit 4 is partial OR unknown, so a member is "not merged"
+    # only when its target was measured unmerged and no push may still land; an unmeasured member, or one whose push
+    # went unconfirmed, is "not known". A bind fault measured nothing and says so with its refusal code. Every printed
+    # field goes through _shown, so no receipt value can forge a line or colour the terminal.
+    if code != 4:
+        return None
+    members = receipt.get("members") or []
+    if not members:
+        return f"partial: nothing measured ({_shown(str(receipt.get('refused') or 'unknown').split(':', 1)[0])})"
+    sides = {"merged": [], "not merged": [], "not known": []}
+    # The line prints only when the run is mixed: one member merged and one did not or is not known. A merged member
+    # that carries a code (stranded or unmeasured after the merge) counts as the one not complete.
+    landed = incomplete = False
+    for m in members:
+        reason = str(m.get("refused") or "").split(":", 1)[0]
+        code_shown = _shown(reason) if reason else ""
+        if m.get("final") == "merged":
+            landed = True
+            incomplete = incomplete or bool(reason)
+            notes = [_shown(str(m.get("merged") or "?")[:12])]
+            if m.get("state") == "already_merged":
+                notes.append("earlier run")
+            if reason:
+                notes.append(code_shown)
+            sides["merged"].append(f"{_shown(m['key'])} ({'; '.join(notes)})")
+        elif m.get("final") == "unmerged" and reason != "push_unconfirmed":
+            incomplete = True
+            sides["not merged"].append(f"{_shown(m['key'])} ({code_shown or 'no refusal code'})")
+        else:
+            incomplete = True
+            sides["not known"].append(f"{_shown(m['key'])} ({code_shown or 'unknown'})")
+    if not (landed and incomplete):
+        return None
+    return "partial: " + "; ".join(f"{side} {', '.join(keys)}" for side, keys in sides.items() if keys)
+
+
 def _head_fetch(repo: str, remote: str, head: str) -> str:
     # Private, so the skill's refusal table keeps one row per printed code. The command a refusal prints for a clone
     # that lacks the pinned head; shell-quoted, so a path with a space runs as printed.
@@ -114,6 +259,15 @@ def _open_from_range(workspace: str, review: str) -> str:
     # remote: a lane opened from the range the review carries needs no fetch of the head. No --lane-dir placeholder,
     # so the line runs as printed in a shell; open picks its default lane directory.
     return f"gr2 review open {_shown(workspace)} {_shown(review)}"
+
+
+def _pushed_branch_ambiguous(branches: str) -> list[str]:
+    # Private, so the skill's refusal table keeps one row per printed code. No command answers this one (the caller
+    # picks the branch), and a next line must run as printed, so next is null and the check line names the branches.
+    # Each name is escaped as the refused line escapes it; a branch name cannot hold a space, so the split is exact.
+    return ["next: null",
+            f"check: {', '.join(_shown(b) for b in branches.split(', '))} all hold this head; "
+            "--source must be a clone checked out on one of them"]
 
 
 def _unpushed_pin(path: str, sha: str, remote: str, branch: str | None, grip_toml: str, compat: bool) -> str:
@@ -170,7 +324,7 @@ def remote_branch_diverged() -> str:
 
 
 def merge_row(refused: str, *, workspace: str, review: str, remote: str, path: str, head: str,
-              checks: tuple[str, ...], siblings: dict | None = None) -> str | None:
+              checks: tuple[str, ...], siblings: dict | None = None, into: str | None = None) -> str | None:
     """The next command for one member's merge refusal, or None when no single command answers it. ``siblings`` maps
     a declared-set member's name to what the gate found for it: the newest review of it at its pin in this workspace
     (or None), its remote, its clone and its target's live head."""
@@ -237,10 +391,13 @@ def merge_row(refused: str, *, workspace: str, review: str, remote: str, path: s
                         f"with --check set; if the member itself is broken")
         return (f"next: the check failed at this head{together or ';'} "
                 "fix it, commit a new head, then pin, stamp, check and publish that head")
-    if refused.startswith("feature_moved"):
+    if (refused.startswith("feature_moved")
+            and refused.split(":", 1)[0] in ("feature_moved", "feature_moved_before_push")):
+        # Only the two codes the gate writes: a code that merely starts like them falls through to no line. The
+        # startswith stays for scripts/dump_skill.py, which reads a dispatcher's codes from its startswith calls.
         # Name the check over the moved set, then the two real ways to merge it. "Pin the new head" alone pointed
         # at head_already_on_remote, which refuses a head already pushed, so the two refusals pointed at each other.
-        moved = re.match(r"feature_moved: remote (\S+) is ", refused)
+        moved = re.match(r"feature_moved(?:_before_push)?: remote (\S+) is ", refused)
         branch = moved.group(1).removeprefix("refs/heads/") if moved else "<branch>"
         return (f"next: the feature branch moved after the pin; to check the set as it is now: gr2 check set "
                 f"{_shown(workspace)} {_shown(review)} --at-remote-heads {_shown(branch)} -- <your combined test command>. "
@@ -249,7 +406,7 @@ def merge_row(refused: str, *, workspace: str, review: str, remote: str, path: s
     if refused.startswith("base_moved"):
         # Name the target the merge measured, so update merges THAT branch and not the remote's default.
         moved = re.match(r"base_moved: remote (\S+) is ", refused)
-        into = moved.group(1).removeprefix("refs/heads/") if moved else "<branch>"
+        into = moved.group(1).removeprefix("refs/heads/") if moved else into or "<branch>"
         return (f"next: the target moved after the pin; bring every member up to it and pin again: "
                 f"gr2 review update {_shown(workspace)} {_shown(review)} --into {_shown(into)}")
     if refused.startswith("head_already_on_target"):
@@ -319,7 +476,7 @@ def _partial_moved_row(*, workspace: str, key: str, member_path: str, path: str,
         merge = f'gr2 review merge {_shown(workspace)} "$R" --from {_shown(feature)} --into {_shown(into)}'
         if approvals is not None:
             merge += f" --approvals {approvals}"
-        pushed = f" && git -C {_shown(p)} push {_shown(rem)} {_shown(feature)}" if push else ""
+        pushed = f" && git -C {_shown(p)} push {_shown(rem)} {_shown('refs/heads/' + feature)}" if push else ""
         return (f"R=$(gr2 review pin {_shown(workspace)} --repo {_shown(k)} --path {_shown(mpath)} --remote "
                 f"{_shown(rem)} --base {_shown(b)} --head {_shown(head)} --ref {_shown('refs/heads/' + into)} --source "
                 f"{_shown(p)}){pushed} && gr2 review publish {_shown(workspace)} \"$R\" --remote {_shown(rem)} && "
@@ -341,4 +498,4 @@ def _partial_moved_row(*, workspace: str, key: str, member_path: str, path: str,
     return (f"next: {', '.join(_shown(k) for k in landed)} already merged and {_shown(key)}'s feature branch moved, so "
             f"this review cannot merge {_shown(key)}; pin {_shown(key)} alone on a new head{then}. First bring the "
             f"branch up and commit your change: git -C {_shown(path)} pull --ff-only {_shown(remote)} "
-            f"{_shown(feature)}; then, with <your new commit> its sha, run: {' && '.join(steps)}")
+            f"{_shown('refs/heads/' + feature)}; then, with <your new commit> its sha, run: {' && '.join(steps)}")

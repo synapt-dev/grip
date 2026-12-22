@@ -180,7 +180,10 @@ def test_fetch_line_under_json_rides_the_payload_not_stderr(tmp_path, mode):
     result = gr2(root, "push", "--json")
     assert "added to remote.origin.fetch" not in result.stderr, result.stderr
     payload = json.loads(result.stdout + result.stderr)
-    assert payload["notes"] == [f"added to remote.origin.fetch: {LINE}"], payload
+    assert payload["notes"][0] == f"added to remote.origin.fetch: {LINE}", payload
+    # The only other note a first push into the fixture's empty bare may carry is the origin HEAD one:
+    # present when the host's init.defaultBranch is not main, absent when it is.
+    assert all(n.startswith("origin was empty, so its HEAD now names refs/heads/main") for n in payload["notes"][1:]), payload
     _advance(root, "alpha")
     gr2(root, "commit", "-m", "alpha moved")
     assert json.loads(gr2(root, "push", "--json").stdout)["notes"] == []

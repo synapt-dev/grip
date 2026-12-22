@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from gr2.python_cli import gitops
+
 # Each class a reader would try first. A list of (label, name) so a test id never carries the raw bytes.
 HOSTILE_NAMES: list[tuple[str, str]] = [
     ("slash", "/"),
@@ -71,7 +73,7 @@ def snapshot(root: Path) -> Snapshot:
     snap = Snapshot()
     for repo in _repos(root):
         key = str(repo.relative_to(root)) if repo != root else "."
-        for line in _git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines():
+        for line in gitops.for_each_ref_rows(_git(repo, "for-each-ref", "--format=%(refname) %(objectname)")):
             ref, _, sha = line.partition(" ")
             snap.refs[f"{key}:{ref}"] = sha
         counts = {k: v for k, _, v in (l.partition(": ") for l in _git(repo, "count-objects", "-v").splitlines())}

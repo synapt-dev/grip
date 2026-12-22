@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Multi-repo workflow tool for synchronized branches, linked PRs, and atomic merges.
+  Multi-repo workflow tool for synchronized branches, linked PRs, and gated merges.
 </p>
 
 ---
@@ -18,7 +18,7 @@
 
 > The Rust gr2 prototype is frozen as reference material; active gr2 work is Python-first and governed by the [core-engine seam](gr2/docs/CORE-ENGINE-SEAM.md).
 
-Manage multiple related repositories as a single workspace with synchronized branches, linked pull requests, and atomic merges.
+Manage multiple related repositories as a single workspace with synchronized branches, linked pull requests, and gated merges.
 
 Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/repo), gitgrip brings manifest-based multi-repo management to any project.
 
@@ -38,12 +38,14 @@ Inspired by Android's [repo tool](https://source.android.com/docs/setup/create/r
 - **Multi-platform support** - Works with GitHub, GitLab, Azure DevOps, and Bitbucket (even mixed in one workspace)
 - **Synchronized branches** - Create and checkout branches across all repos at once
 - **Linked PRs** - Create pull requests that reference each other across repos
-- **Atomic merges** - All-or-nothing merge strategy ensures repos stay in sync
+- **Gated merges** - Every linked PR's gates (approval, checks, mergeable) are checked before any PR merges, unless waived with `--skip-gate` or `--force`; the merges themselves are separate platform merges, so a PR already merged stays merged if a later one fails
 - **Status dashboard** - See the state of all repos at a glance
 
 ## Installation
 
 ### gr2 (Python CLI, alpha)
+
+This section installs gr2. The sections after it (Homebrew, crates.io, GitHub Releases, source) install gr1, the Rust tool; pick one.
 
 gr2 is the workspace layer for multi-repo work: a workspace over your repos,
 isolated lanes to work in, and one grouped review per slice. Install the alpha
@@ -90,6 +92,34 @@ cargo install --path .
 ```
 
 ## Quick Start
+
+You need two git repositories of your own, each with a remote you can push to (two small repos you own are fine). Clone both into one new folder and push any local commits first:
+
+```text
+mkdir ~/ws
+git clone <your-repo-a-url> ~/ws/repo-a
+git clone <your-repo-b-url> ~/ws/repo-b
+```
+
+Each command below names the workspace folder, so you can run them from anywhere:
+
+```bash
+gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
+gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
+gr2 workspace status ~/ws               # what kind of workspace this is
+gr2 store init ~/ws                     # the workspace snapshot store
+gr2 store commit -C ~/ws -m "first snapshot"   # record the workspace once; lanes start from a recorded snapshot
+```
+
+`store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
+
+That is the whole first step. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
+
+**Which `gr` did you get?** `pip install --pre gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` answer "No such command". gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
+
+## Quick Start (gr1)
+
+> This Quick Start is for gr1, the Rust tool. If you only installed gr2 from PyPI, start with the section above instead.
 
 ### 1. Create a manifest repository
 
@@ -376,7 +406,7 @@ the manifest).
 
 #### `gr pr merge`
 
-Merge all linked PRs atomically.
+Merge all linked PRs, after checking each one's gates. The merges are separate platform merges, not one transaction: a PR already merged stays merged if a later one fails. See Merge Strategies for which failures stop the remaining merges.
 
 | Option | Description |
 |--------|-------------|
@@ -493,8 +523,8 @@ gripspaces:
 
 ### Merge Strategies
 
-- **all-or-nothing** - All linked PRs must be approved before any can merge
-- **independent** - PRs can be merged independently
+- **all-or-nothing** - Without `--force`, an unexpected merge error stops the remaining merges; with `--force` they continue. A PR the platform reports as behind its base (unless `--update` brings it up to date), blocked by branch protection, or not merged after a reported success, or whose merge method the host does not permit, is counted as failed and the rest continue. PRs already merged stay merged (no rollback)
+- **independent** - Every failed merge is reported and the rest continue
 
 ## Multi-Platform Support
 
@@ -710,6 +740,12 @@ cp docs/SKILL.md .claude/skills/gitgrip/SKILL.md
 ```
 
 Or copy from an existing gitgrip workspace.
+
+That file covers `gr` (gr1). For `gr2`, the skill ships inside the package; print it with `gr2 help agent`:
+
+```bash
+mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review/SKILL.md
+```
 
 ### What the Skill Provides
 

@@ -5,6 +5,7 @@ exact-head check record, and the gate's verdict read back from the remote.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 
@@ -372,3 +373,284 @@ def test_a_printed_next_line_escapes_control_characters_and_quotes_each_value():
         assert all(c.isprintable() for c in line), repr(line)
         assert len(line.splitlines()) == 1 and line.startswith("next: "), line  # no forged second line
     assert "/my ws" in shlex.split(lines[1]), lines[1]
+
+
+def test_a_push_refused_mid_run_is_partial_and_a_rerun_after_the_cause_clears_finishes_it(slice2, tmp_path):
+    # The README's partial-merge paragraph: separate pushes, so one member can land while another is refused; the
+    # exit is 4, `review merged` reads the same state, and a rerun skips the landed member and pushes the rest.
+    record_set(slice2)
+    beta = slice2["members"]["beta"]
+    hook = beta["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'main is closed for now' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    argv = ["review", "merge", slice2["review"], "--from", "feat", "--into", "main", "--approvals", "0"]
+    first = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\n{first.output}exit {first.exit_code}")
+    assert first.exit_code == merge_gate.EXIT_PARTIAL, first.output
+    landed = mains(slice2)
+    assert landed["beta"] == beta["base"], "the refused member's target did not move"
+    assert landed["alpha"] != slice2["members"]["alpha"]["base"], "the earlier member landed"
+    receipt = {m["key"]: m for m in json.loads(next(l for l in first.output.splitlines() if l.startswith("{")))["members"]}
+    assert receipt["alpha"]["state"] == "merged" and not receipt["alpha"].get("push_error"), receipt["alpha"]
+    assert receipt["beta"]["state"] == "unmerged" and receipt["beta"]["push_error"], receipt["beta"]
+    state = runner.invoke(app, ["review", "merged", slice2["review"], "--into", "main"])
+    print(f"$ gr2 review merged {slice2['review']} --into main\n{state.output}exit {state.exit_code}")
+    assert state.exit_code == merge_gate.EXIT_PARTIAL, state.output
+    read = {m["key"]: m["merged"] for m in json.loads(next(l for l in state.output.splitlines() if l.startswith("{")))["members"]}
+    assert read == {"alpha": landed["alpha"], "beta": None}, read
+    hook.unlink()  # the cause clears
+    again = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\n{again.output}exit {again.exit_code}")
+    assert again.exit_code == merge_gate.EXIT_MERGED, again.output
+    rerun = {m["key"]: m["state"] for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rerun == {"alpha": "already_merged", "beta": "merged"}, rerun
+    assert mains(slice2)["alpha"] == landed["alpha"], "the rerun did not merge the landed member twice"
+    parents = git(beta["remote"], "rev-list", "--parents", "-n", "1", "main").split()[1:]
+    assert parents == [beta["base"], beta["head"]], parents
+
+
+def test_a_partial_merge_names_what_merged_and_what_did_not_on_stderr(slice2):
+    # Exit 4: one stderr line names each landed member with its sha and each other member with its reason code;
+    # stdout stays the one JSON receipt.
+    record_set(slice2)
+    hook = slice2["members"]["beta"]["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'main is closed for now' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    argv = ["review", "merge", slice2["review"], "--from", "feat", "--into", "main", "--approvals", "0"]
+    out = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\nstdout: {out.stdout}stderr: {out.stderr}exit {out.exit_code}")
+    assert out.exit_code == merge_gate.EXIT_PARTIAL, out.output
+    assert len(out.stdout.splitlines()) == 1, out.stdout
+    receipt = json.loads(out.stdout)
+    assert receipt["exit"] == merge_gate.EXIT_PARTIAL, receipt
+    sha = mains(slice2)["alpha"][:12]
+    lines = [l for l in out.stderr.splitlines() if l.startswith("partial:")]
+    assert lines == [f"partial: merged alpha ({sha}); not merged beta (push_rejected)"], out.stderr
+
+
+def test_a_full_merge_prints_no_partial_line(slice2):
+    record_set(slice2)
+    argv = ["review", "merge", slice2["review"], "--from", "feat", "--into", "main", "--approvals", "0"]
+    out = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\nstdout: {out.stdout}stderr: {out.stderr}exit {out.exit_code}")
+    assert out.exit_code == merge_gate.EXIT_MERGED, out.output
+    assert len(out.stdout.splitlines()) == 1, out.stdout
+    assert json.loads(out.stdout)["exit"] == merge_gate.EXIT_MERGED, out.stdout
+    assert "partial:" not in out.stderr, out.stderr
+
+
+def test_the_readme_names_the_partial_line_the_helper_prints():
+    # The code never says more than the README: the sentence under the exit codes names the line's shape, and the
+    # helper's line starts with that shape's literal prefix.
+    from pathlib import Path
+
+    from gr2.python_cli import next_steps
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    shape = "`partial: merged <key> (<sha12>); not merged <key> (<reason>); not known <key> (<reason>)`"
+    assert shape in readme, "README names the exit-4 stderr line"
+    assert "`partial: nothing measured (<code>)`" in readme, "README names the no-members line"
+    assert "shows it beside the sha as `<key> (<sha12>; <code>)`" in readme, "README names the merged-with-code entry"
+    prefix = shape.strip("`").split("<", 1)[0]
+    receipt = {"members": [{"key": "alpha", "final": "merged", "merged": "a" * 40},
+                           {"key": "beta", "final": "unmerged", "refused": "push_rejected: main is closed"},
+                           {"key": "gamma", "final": "unknown", "refused": None}]}
+    line = next_steps._merge_partial_line(merge_gate.EXIT_PARTIAL, receipt)
+    assert prefix == "partial: merged " and line.startswith(prefix), line
+    assert line == f"partial: merged alpha ({'a' * 12}); not merged beta (push_rejected); not known gamma (unknown)", line
+
+
+@pytest.mark.parametrize("code", ["platform_head_moved_after_merge", "platform_head_unmeasured_after_merge"])
+def test_a_merged_member_with_a_code_shows_the_code_beside_the_sha(code):
+    # Exit 4 with every member merged: the stranded or unmeasured member's code is the one thing the line can name.
+    from gr2.python_cli import next_steps
+    receipt = {"members": [{"key": "alpha", "final": "merged", "merged": "a" * 40, "refused": f"{code}: PR #7 detail"},
+                           {"key": "beta", "final": "merged", "merged": "a" * 40, "refused": None}]}
+    line = next_steps._merge_partial_line(merge_gate.EXIT_PARTIAL, receipt)
+    assert line == f"partial: merged alpha ({'a' * 12}; {code}), beta ({'a' * 12})", line
+
+
+def test_a_bind_fault_partial_line_says_nothing_was_measured():
+    # merge_gate._unmeasured: exit 4 with no members; the line names the receipt's refusal code, not "merged none".
+    from gr2.python_cli import next_steps
+    code, receipt = merge_gate._unmeasured("r1", "main", "feat", "bind_unreadable: OSError: gone")
+    assert code == merge_gate.EXIT_PARTIAL and receipt["members"] == [], receipt
+    assert next_steps._merge_partial_line(code, receipt) == "partial: nothing measured (bind_unreadable)"
+
+
+# The line prints only for a mixed run, so each member forge has a clean partner on the other side.
+_LANDED = {"key": "beta", "final": "merged", "merged": "b" * 40}
+_REFUSED = {"key": "beta", "final": "unmerged", "refused": "push_rejected: main is closed"}
+
+
+@pytest.mark.parametrize("receipt", [
+    pytest.param({"members": [{"key": "alpha", "final": "merged", "merged": "ab\npartial: "}, _REFUSED]}, id="sha-newline"),
+    pytest.param({"members": [{"key": "alpha", "final": "merged", "merged": "\x1b[2K\rforged"}, _REFUSED]},
+                 id="sha-escape"),
+    pytest.param({"members": [], "refused": "x\npartial"}, id="no-members-code-newline"),
+    pytest.param({"members": [], "refused": 7}, id="no-members-code-int"),
+    pytest.param({"members": [{"key": "alpha", "final": "merged", "merged": "a" * 40, "refused": 7}]}, id="member-code-int"),
+    pytest.param({"members": [{"key": "alpha", "final": "merged", "merged": "a" * 40, "refused": "x\npartial"}]},
+                 id="merged-code-newline"),
+    pytest.param({"members": [{"key": "alpha", "final": "unmerged", "refused": "x\npartial"}, _LANDED]},
+                 id="unmerged-code-newline"),
+    # An unknown member's line shows its code, never its final, so the forge rides in refused.
+    pytest.param({"members": [{"key": "alpha", "final": "unknown", "refused": "\x1b[2K\rforged"}, _LANDED]},
+                 id="final-escape"),
+])
+def test_no_receipt_field_forges_a_line(receipt):
+    # Every field the partial line prints goes through _shown: one line, no terminal escape, no raw control byte.
+    from gr2.python_cli import next_steps
+    line = next_steps._merge_partial_line(merge_gate.EXIT_PARTIAL, receipt)
+    assert line is not None, "a mixed receipt prints the partial line"
+    assert line.startswith("partial: ") and len(line.splitlines()) == 1, line
+    assert not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in line), repr(line)
+
+
+def test_an_unconfirmed_push_is_not_known_not_unmerged():
+    # A push that timed out may still land: the member is "not known", even when the target then read unmerged.
+    from gr2.python_cli import next_steps
+    receipt = {"members": [{"key": "alpha", "final": "merged", "merged": "b" * 40},
+                           {"key": "beta", "final": "unmerged", "refused": "push_unconfirmed: timed out"}]}
+    line = next_steps._merge_partial_line(merge_gate.EXIT_PARTIAL, receipt)
+    assert line == f"partial: merged alpha ({'b' * 12}); not known beta (push_unconfirmed)", line
+
+
+def test_a_member_never_measured_is_not_known():
+    # final == "unknown" (a member the run never selected, or a measurement fault): never "not merged".
+    from gr2.python_cli import next_steps
+    receipt = {"members": [{"key": "alpha", "final": "merged", "merged": "c" * 40},
+                           {"key": "beta", "final": "unknown", "refused": None}]}
+    line = next_steps._merge_partial_line(merge_gate.EXIT_PARTIAL, receipt)
+    assert line == f"partial: merged alpha ({'c' * 12}); not known beta (unknown)", line
+
+
+def test_a_member_that_moves_after_a_half_land_is_refused_with_a_next_line_and_the_run_stays_partial(slice2):
+    # The README's half-land paragraph: a member whose branch moved before the rerun is refused by the same preflight,
+    # the refusal carries a `next:` step in the receipt, its target does not move, and the run still exits 4.
+    record_set(slice2)
+    beta = slice2["members"]["beta"]
+    hook = beta["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'main is closed for now' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    argv = ["review", "merge", slice2["review"], "--from", "feat", "--into", "main", "--approvals", "0"]
+    first = runner.invoke(app, argv)
+    assert first.exit_code == merge_gate.EXIT_PARTIAL, first.output
+    hook.unlink()  # the cause clears, but beta's branch moved meanwhile
+    move(beta)
+    again = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\n{again.output}exit {again.exit_code}")
+    assert again.exit_code == merge_gate.EXIT_PARTIAL, again.output
+    rows = {m["key"]: m for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rows["alpha"]["state"] == "already_merged", rows["alpha"]
+    assert rows["beta"]["refused"].startswith("feature_moved"), rows["beta"]
+    assert rows["beta"]["next"].startswith("next: "), rows["beta"]
+    assert mains(slice2)["beta"] == beta["base"], "the moved member's target did not move"
+
+
+def test_a_moved_member_after_a_half_land_gets_its_new_pin_and_the_waiting_members_in_its_next(tmp_path, monkeypatch):
+    # The moved member's next is the new pin for that member (by --path), and the members the refusal left unpushed
+    # ride on it, each named in the "(then ..., not pushed after the refusal" clause.
+    s = make_slice(tmp_path, monkeypatch, ("alpha", "beta", "gamma"))
+    record_set(s)
+    beta = s["members"]["beta"]
+    hook = beta["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'main is closed for now' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    argv = ["review", "merge", s["review"], "--from", "feat", "--into", "main", "--approvals", "0"]
+    first = runner.invoke(app, argv)
+    assert first.exit_code == merge_gate.EXIT_PARTIAL, first.output
+    hook.unlink()
+    move(beta)
+    again = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\n{again.output}exit {again.exit_code}")
+    assert again.exit_code == merge_gate.EXIT_PARTIAL, again.output
+    rows = {m["key"]: m for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rows["beta"]["refused"].startswith("feature_moved"), rows["beta"]
+    step = rows["beta"].get("next", "")
+    assert "gr2 review pin" in step and "--path beta" in step, step
+    assert "(then gamma, not pushed after the refusal" in step, step
+
+
+def _half_land(s, approvals="0"):
+    """alpha lands, a pre-receive hook on beta refuses its push; the hook is then removed (the cause clears)."""
+    hook = s["members"]["beta"]["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'main is closed for now' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    first = runner.invoke(app, ["review", "merge", s["review"], "--from", "feat", "--into", "main", "--approvals", approvals])
+    assert first.exit_code == merge_gate.EXIT_PARTIAL, first.output
+    hook.unlink()
+
+
+def _stamp(s, monkeypatch):
+    for k in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(k, "Approver B")
+    stamped = runner.invoke(app, ["review", "stamp", s["review"]])
+    print(f"$ gr2 review stamp {s['review']}\n{stamped.output}exit {stamped.exit_code}")
+    return stamped
+
+
+def _rerun_with_one_approval(s):
+    argv = ["review", "merge", s["review"], "--from", "feat", "--into", "main", "--approvals", "1"]
+    again = runner.invoke(app, argv)
+    print(f"$ gr2 {' '.join(argv)}\n{again.output}exit {again.exit_code}")
+    return again
+
+
+def test_a_stamp_after_a_half_land_counts_and_the_rerun_finishes(slice2, monkeypatch):
+    # With approvals required, the recovery for a half-landed review is stamp, then rerun. The landed member's head
+    # is already on its target; the stamp still signs while another member has yet to land.
+    record_set(slice2)
+    _half_land(slice2)
+    stamped = _stamp(slice2, monkeypatch)
+    assert stamped.exit_code == 0, stamped.output
+    assert "head_already_on_target" not in stamped.output and "no gr2 command lands it again" not in stamped.output
+    again = _rerun_with_one_approval(slice2)
+    assert again.exit_code == merge_gate.EXIT_MERGED, again.output
+    rerun = {m["key"]: m["state"] for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rerun == {"alpha": "already_merged", "beta": "merged"}, rerun
+
+
+def test_an_unstamped_rerun_after_a_half_land_refuses_only_the_unmerged_member_and_names_the_stamp(slice2):
+    # With approvals required and no stamp, the rerun refuses: the landed member stays already_merged with no
+    # refusal of its own; the member yet to land is refused for the missing approval and its next line is the stamp.
+    record_set(slice2)
+    _half_land(slice2)
+    again = _rerun_with_one_approval(slice2)
+    assert again.exit_code == merge_gate.EXIT_PARTIAL == 4, again.output
+    rows = {m["key"]: m for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rows["alpha"]["state"] == "already_merged", rows["alpha"]
+    assert rows["alpha"]["refused"] is None, rows["alpha"]
+    assert rows["beta"]["refusal"]["code"] == "approvals_insufficient", rows["beta"]
+    assert rows["beta"]["refused"] == "approvals_insufficient: 0 of 1", rows["beta"]
+    assert rows["beta"]["next"].startswith("next: "), rows["beta"]
+    assert f"gr2 review stamp {slice2['author']} {slice2['review']}" in rows["beta"]["next"], rows["beta"]
+
+
+def test_a_stamp_after_every_member_landed_still_refuses_head_already_on_target(slice2, monkeypatch):
+    record_set(slice2)
+    done = runner.invoke(app, ["review", "merge", slice2["review"], "--from", "feat", "--into", "main", "--approvals", "0"])
+    assert done.exit_code == merge_gate.EXIT_MERGED, done.output
+    stamped = _stamp(slice2, monkeypatch)
+    assert stamped.exit_code == 2, stamped.output
+    text = " ".join(stamped.output.split())
+    assert "head_already_on_target: alpha: the reviewed head" in text, text
+    assert "next: nothing to merge; the reviewed head is already in the target" in text, text
+
+
+def test_a_stamp_before_the_half_land_is_counted_by_the_rerun(slice2, monkeypatch):
+    # The control: stamped before anything landed, the same half-land and rerun reach exit 0.
+    record_set(slice2)
+    stamped = _stamp(slice2, monkeypatch)
+    assert stamped.exit_code == 0, stamped.output
+    _half_land(slice2, approvals="1")
+    again = _rerun_with_one_approval(slice2)
+    assert again.exit_code == merge_gate.EXIT_MERGED, again.output
+    rerun = {m["key"]: m["state"] for m in json.loads(next(l for l in again.output.splitlines() if l.startswith("{")))["members"]}
+    assert rerun == {"alpha": "already_merged", "beta": "merged"}, rerun
+
+
+def test_the_readme_half_land_paragraph_names_the_stamp_before_the_rerun():
+    from pathlib import Path
+    text = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text().split())
+    assert ("When the merge requires approvals, `gr2 review stamp` the same review before the rerun if the review is not stamped yet: it stamps while "
+            "any member has yet to land.") in text

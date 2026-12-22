@@ -82,7 +82,7 @@ def test_lane_branch_starts_at_pin(shim, capsys):
 def test_pr_create_refuses(shim, capsys, monkeypatch):
     m = {"key": "r", "commit": _commit(shim), "remote": "origin"}
     subprocess.run(["git", "-C", str(shim), "checkout", "-q", "-b", "x"], check=True)
-    monkeypatch.setattr(app, "resolve_review_subject", lambda ws, review: ("gr:t", [m]))
+    monkeypatch.setattr(app, "resolve_review_subject", lambda ws, review, **_: ("gr:t", [m]))
     monkeypatch.setattr(app.pr_ops, "review_pr_groups", lambda ws, target: [])
     monkeypatch.setattr(app.platform_ops, "get_platform_adapter", lambda platform: None)
     monkeypatch.setattr(app.platform_ops, "adapter_api_version", lambda adapter: 1)

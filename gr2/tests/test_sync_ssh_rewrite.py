@@ -134,7 +134,7 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if cmd[:2] == ["git", "clone"]:
+            if "clone" in cmd[:4] or "fetch" in cmd[:6]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 
@@ -143,10 +143,14 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         cache_path = tmp_path / "cache" / "app.git"
         gitops_mod.ensure_repo_cache("git@github.com:synapt-dev/app.git", cache_path, local_source=None)
 
-        clone_cmds = [c for c in recorded if c[:2] == ["git", "clone"]]
+        clone_cmds = [c for c in recorded if "clone" in c[:4]]
         assert len(clone_cmds) == 1
         assert "https://github.com/synapt-dev/app.git" in clone_cmds[0]
         assert "git@github.com:synapt-dev/app.git" not in clone_cmds[0]
+        # The narrow seed's follow-up fetch (gr2's own refs) takes the same rewritten url.
+        fetch_cmds = [c for c in recorded if "fetch" in c[:6]]
+        assert fetch_cmds and all("git@github.com:synapt-dev/app.git" not in c for c in fetch_cmds)
+        assert "https://github.com/synapt-dev/app.git" in fetch_cmds[0]
 
     def test_network_clone_respects_disabled_rewrite(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from gr2.python_cli import gitops as gitops_mod
@@ -158,7 +162,7 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if cmd[:2] == ["git", "clone"]:
+            if "clone" in cmd[:4] or "fetch" in cmd[:6]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 
@@ -167,7 +171,7 @@ class TestEnsureRepoCacheUsesRewrittenUrl:
         cache_path = tmp_path / "cache" / "app.git"
         gitops_mod.ensure_repo_cache("git@github.com:synapt-dev/app.git", cache_path, local_source=None)
 
-        clone_cmds = [c for c in recorded if c[:2] == ["git", "clone"]]
+        clone_cmds = [c for c in recorded if "clone" in c[:4]]
         assert "git@github.com:synapt-dev/app.git" in clone_cmds[0]
 
 
@@ -181,7 +185,7 @@ class TestEnsureRepoCacheRefreshRepointsSshOrigin:
     def test_refresh_repoints_ssh_origin_before_updating(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         """An EXISTING cache whose origin is still `git@github.com:...` (pre-fix
         state, or a human's working SSH) must have its origin repointed to the
-        rewritten https url before `remote update --prune` runs -- otherwise
+        rewritten https url before `fetch --prune -- origin` runs -- otherwise
         every refresh after the very first seed keeps failing the same way."""
         from gr2.python_cli import gitops as gitops_mod
 
@@ -202,7 +206,7 @@ class TestEnsureRepoCacheRefreshRepointsSshOrigin:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if cmd[:2] == ["git", "--git-dir"] and "update" in cmd:
+            if cmd[:1] == ["git"] and "--git-dir" in cmd and "fetch" in cmd:  # any flag order, e.g. the hooks-off -c
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 
@@ -215,9 +219,9 @@ class TestEnsureRepoCacheRefreshRepointsSshOrigin:
         assert len(set_url_cmds) == 1
         assert set_url_cmds[0][-1] == "https://github.com/synapt-dev/app.git"
 
-        update_idx = next(i for i, c in enumerate(recorded) if "update" in c)
+        update_idx = next(i for i, c in enumerate(recorded) if "fetch" in c)
         set_url_idx = next(i for i, c in enumerate(recorded) if "set-url" in c)
-        assert set_url_idx < update_idx, "origin must be repointed BEFORE remote update runs"
+        assert set_url_idx < update_idx, "origin must be repointed BEFORE the refresh fetch runs"
 
     def test_refresh_does_not_touch_an_already_https_origin(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from gr2.python_cli import gitops as gitops_mod
@@ -239,7 +243,7 @@ class TestEnsureRepoCacheRefreshRepointsSshOrigin:
         def fake_run(cmd, *args, **kwargs):
             cmd = gitops_mod.logical_argv(cmd)  # the command as written, without the shared flags
             recorded.append(list(cmd))
-            if cmd[:2] == ["git", "--git-dir"] and "update" in cmd:
+            if cmd[:1] == ["git"] and "--git-dir" in cmd and "fetch" in cmd:  # any flag order, e.g. the hooks-off -c
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return real_run(cmd, *args, **kwargs)
 

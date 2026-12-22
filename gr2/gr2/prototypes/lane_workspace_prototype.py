@@ -1099,33 +1099,8 @@ def _origin_default_branch(repo_path: Path, url: str | None = None) -> str | Non
             return ref.split("/", 1)[1]
     if not url:
         return None
-    remote = gitops.git(
-        repo_path, "ls-remote", "--symref", "--", url, "HEAD", timeout=_LS_REMOTE_TIMEOUT_SECONDS
-    )
-    if remote.returncode != 0:
-        # A git that never returned is the same answer as a git that refused:
-        # "cannot tell". The bound above is what makes that reachable at all — an
-        # origin that accepts and says nothing used to block the verb outright.
-        return None
-    # Only the row named exactly HEAD: ls-remote answers "HEAD" by tail, so a symref
-    # refs/heads/a/HEAD is listed too, and splitlines cut a target holding U+2028 or
-    # U+0085 into a piece that ended in HEAD. Two such rows, or one that is not
-    # "ref: <target>", cannot tell.
-    try:
-        rows = gitops.ls_remote_rows(remote.stdout, symref=True)
-    except gitops.LsRemoteMalformed:
-        return None
-    heads = [left for left, name in rows if name == "HEAD" and left.startswith("ref:")]
-    if len(heads) != 1:
-        return None
-    ref = heads[0].removeprefix("ref: ")
-    # Strip the PREFIX, never split on every slash: a default branch whose
-    # name contains one (`release/1.x`) came back as its last segment, so the
-    # guard compared the requested branch against a string the origin never
-    # reported and the no-isolation lane was created in silence.
-    if ref == heads[0] or " " in ref or not ref.startswith("refs/heads/") or ref == "refs/heads/":
-        return None
-    return ref.removeprefix("refs/heads/")
+    # Bounded: an origin that accepts and never replies is "cannot tell", the same as one that refuses.
+    return gitops.remote_head_branch(repo_path, url, timeout=_LS_REMOTE_TIMEOUT_SECONDS)
 
 
 def _lane_branch_refusal(workspace_root: Path, spec: dict, repo: str, branch: str) -> str | None:
@@ -1170,7 +1145,29 @@ def _lane_branch_refusal(workspace_root: Path, spec: dict, repo: str, branch: st
     )
 
 
+def validate_lane(args: argparse.Namespace) -> None:
+    """Run every refusal create_lane would raise before it writes anything, and write nothing.
+
+    A caller that must materialize clones before the lane doc exists (a project review)
+    calls this first, so a lane create_lane would refuse never leaves clones behind. It is
+    the same code as create_lane's own checks (_prepare_lane), not a copy of them, so a
+    refusal added there is a refusal here. An existing, unchanged lane passes, as it does
+    in create_lane.
+    """
+    _prepare_lane(args)
+
+
 def create_lane(args: argparse.Namespace) -> int:
+    prepared = _prepare_lane(args)
+    workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, unchanged = prepared
+    if unchanged:
+        print(f"lane already exists unchanged: {metadata_path}")
+        return 0
+    return _write_lane(args, workspace_root, metadata, expected, lane_root, metadata_path, lane_kind)
+
+
+def _prepare_lane(args: argparse.Namespace):
+    """create_lane's checks, in order, ending before the first write. Returns what the write needs."""
     workspace_root = args.workspace_root.resolve()
     validate_lane_path_component(args.owner_unit, "owner_unit")
     validate_lane_path_component(args.lane_name, "lane_name")
@@ -1279,8 +1276,7 @@ def create_lane(args: argparse.Namespace) -> int:
     # scaffolding. The locked recheck below still protects a racing creator.
     if metadata_path.exists():
         if metadata_path.read_text() == expected:
-            print(f"lane already exists unchanged: {metadata_path}")
-            return 0
+            return workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, True
         raise SystemExit(f"refusing to replace existing lane: {metadata_path}")
     if lane_root.exists():
         raise SystemExit(f"refusing to create lane over existing path: {lane_root}")
@@ -1288,6 +1284,10 @@ def create_lane(args: argparse.Namespace) -> int:
         physical = workspace_root / metadata.checkout_root
         if physical.exists() or physical.is_symlink():
             raise SystemExit(f"refusing to create lane over existing checkout path: {physical}")
+    return workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, False
+
+
+def _write_lane(args, workspace_root, metadata, expected, lane_root, metadata_path, lane_kind) -> int:
     with exclusive_lock(lane_creation_lock_file(workspace_root, args.owner_unit, args.lane_name)):
         if metadata_path.exists():
             if metadata_path.read_text() == expected:
@@ -1846,6 +1846,7 @@ def create_review_lane(args: argparse.Namespace) -> int:
         pr_associations=[association],
     )
     create_lane(create_args)
+    args.created_lane_file = getattr(create_args, "created_lane_file", None)
     print(f"created review lane {args.owner_unit}/{lane_name} for {association}")
     return 0
 

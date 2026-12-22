@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -59,6 +61,18 @@ def _is_ntfs_dot(name: str, needle: str, short_prefix: str) -> bool:
             return False
         i += 1
     return _ntfs_tail(name[8:])
+
+
+def submodule_name_bad(name: str) -> bool:
+    """True when git refuses ``name`` as a submodule name: git's check_submodule_name ported whole. The name is bad when
+    it is empty or holds a ``..`` part, a part being cut at EITHER separator (``/`` or ``\\``) on every platform."""
+    if not name:
+        return True
+
+    def dotdot_at(i: int) -> bool:
+        return name.startswith("..", i) and (i + 2 == len(name) or name[i + 2] in "/\\")
+
+    return dotdot_at(0) or any(c in "/\\" and dotdot_at(i + 1) for i, c in enumerate(name))
 
 
 def fsck_bad_name(name: str) -> str | None:
@@ -327,6 +341,64 @@ def _repo_dir(args, cwd: Path | None) -> Path | None:
     return here
 
 
+_POSIX = os.name == "posix"  # sessions and killpg exist only here
+
+
+def _own_group(env: dict | None) -> bool:
+    """True when git cannot prompt, so it may lead its own session without losing the terminal.
+
+    A process outside the terminal's foreground group that reads /dev/tty gets SIGTTIN and stops, so a call that
+    could prompt (a credential or host-key question) keeps today's group and today's single-pid kill. Off POSIX
+    there is no session or killpg, so every call keeps today's kill."""
+    if not _POSIX:
+        return False
+    if (os.environ if env is None else env).get("GIT_TERMINAL_PROMPT") == "0":
+        return True
+    stdin = sys.stdin
+    try:
+        return stdin is None or not stdin.isatty()
+    except (AttributeError, ValueError):
+        return True
+
+
+def _kill_group(pid: int) -> None:
+    # macOS refuses killpg with EPERM when the group's only member is a zombie (git exited at the deadline):
+    # nothing live is left to kill, so that is the same as a group already gone.
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_group(argv: list[str], *, cwd: Path | None, input, env: dict | None, text: bool,
+               timeout: float | None) -> subprocess.CompletedProcess:
+    """subprocess.run, except git leads its own session and an expiry kills the whole group.
+
+    Killing git alone leaves what it started (an upload-pack, ssh, a credential helper) running, reparented."""
+    with subprocess.Popen(argv, cwd=cwd, env=env, text=text, start_new_session=True,
+                          stdin=subprocess.PIPE if input is not None else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            stdout, stderr = proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc.pid)
+            proc.kill()
+            # A descendant in its own session can hold the pipes open forever, so the drain is bounded (as run() waits).
+            try:
+                proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe and not pipe.closed:
+                        pipe.close()
+                proc.wait()
+            raise
+        except BaseException:
+            # An interrupt (Ctrl-C) no longer reaches git's own session from the terminal, so it is killed here.
+            _kill_group(proc.pid)
+            raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
 def _spawn(argv: list[str], *, cwd: Path | None, input, binary: bool, env: dict | None,
            timeout: float | None, raise_timeout: bool) -> subprocess.CompletedProcess:
     """The one place gr2 starts git: an expiry is rc 124 with empty output unless the caller asks for the raise.
@@ -338,8 +410,12 @@ def _spawn(argv: list[str], *, cwd: Path | None, input, binary: bool, env: dict 
     if command == "clone":
         timeout = None
     try:
-        proc = subprocess.run(argv, cwd=cwd, input=input, env=_child_env(env), capture_output=True, text=not binary,
-                              check=False, timeout=timeout)
+        child_env = _child_env(env)
+        if timeout is not None and _own_group(child_env):
+            proc = _run_group(argv, cwd=cwd, input=input, env=child_env, text=not binary, timeout=timeout)
+        else:
+            proc = subprocess.run(argv, cwd=cwd, input=input, env=child_env, capture_output=True, text=not binary,
+                                  check=False, timeout=timeout)
         # `config` (which credential_values runs to read the remote urls) is not in NETWORK, so this cannot recurse.
         if proc.returncode == 0 or binary or command not in NETWORK:
             return proc
@@ -402,10 +478,12 @@ def run_argv(argv: list[str], *, cwd: Path | None = None, input: str | bytes | N
 
 
 def clone(*args: str, cwd: Path | None = None, binary: bool = False, env: dict | None = None,
-          timeout: float | None = None) -> subprocess.CompletedProcess:
+          timeout: float | None = None, config: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """`git clone <args>`: the one place gr2 clones. Unbounded by default, because a clone's
-    duration scales with the repository, not with anything gr2 controls."""
-    return run_argv(["git", "clone", *args], cwd=cwd, binary=binary, env=env, timeout=timeout)
+    duration scales with the repository, not with anything gr2 controls. `config` pins key=value
+    pairs with `-c` ahead of `clone`, so they rule over the user's global for this clone only."""
+    pins = [arg for pair in config for arg in ("-c", pair)]
+    return run_argv(["git", *pins, "clone", *args], cwd=cwd, binary=binary, env=env, timeout=timeout)
 
 
 def logical_argv(argv) -> list[str]:
@@ -483,6 +561,44 @@ def ls_remote_rows(listing: str, symref: bool = False) -> list[tuple[str, str]]:
         if not (_OID.fullmatch(oid) or (symref and oid.startswith("ref: "))):
             raise LsRemoteMalformed(f"ls-remote answered a row whose oid is not an object id: {line[:80]!r}")
         rows.append((oid, name))
+    return rows
+
+
+def remote_head_branch(cwd: Path, url: str, timeout: float | None = 5.0) -> str | None:
+    """The branch a remote's HEAD names, as ``ls-remote --symref <url> HEAD`` reports it, or None when the remote
+    cannot be read, names no HEAD, or names something that is not a plain branch. Only the row named exactly HEAD
+    counts (ls-remote matches "HEAD" by tail, so refs/heads/a/HEAD is listed too), and only the refs/heads/ PREFIX is
+    stripped, so a branch such as release/1.x survives whole."""
+    proc = git(cwd, "ls-remote", "--symref", "--", url, "HEAD", timeout=timeout)
+    if proc.returncode != 0:
+        return None
+    try:
+        rows = ls_remote_rows(proc.stdout, symref=True)
+    except LsRemoteMalformed:
+        return None
+    heads = [left for left, name in rows if name == "HEAD" and left.startswith("ref:")]
+    if len(heads) != 1:
+        return None
+    ref = heads[0].removeprefix("ref: ")
+    if ref == heads[0] or " " in ref or not ref.startswith("refs/heads/") or ref == "refs/heads/":
+        return None
+    return ref.removeprefix("refs/heads/")
+
+
+def ls_tree_rows(listing: str) -> list[tuple[str, str, str, str]]:
+    """(mode, type, oid, name) per entry of ``git ls-tree -z`` output, split on NUL. Without -z git C-quotes a name
+    that holds a tab, newline, quote or backslash (and, under core.quotePath, any non-ASCII byte), so the quoted text
+    would be read as the name; str.splitlines also cuts at U+2028 and U+0085, which a name may hold. A non-empty entry
+    without a tab or without three meta fields raises ValueError rather than be dropped."""
+    rows = []
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        meta, tab, name = entry.partition("\t")
+        fields = meta.split(" ")
+        if not tab or len(fields) != 3:
+            raise ValueError(f"ls-tree answered an entry that is not a row: {entry[:80]!r}")
+        rows.append((fields[0], fields[1], fields[2], name))
     return rows
 
 
@@ -771,7 +887,102 @@ def conflicting_files(path: Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | None = None) -> bool:
+def _cache_git(cache_repo_root: Path, args: list[str]):
+    """Every git run on an existing repo cache that can run a hook goes through here, with the cache's hooks switched off. A config allowlist
+    cannot see an executable file such as <cache>/hooks/reference-transaction, which the refresh fetch would run with no
+    config key at all; `core.hooksPath=/dev/null` names a path that cannot hold a hook, so git runs none and errors on
+    none."""
+    return run_argv(["git", "-c", "core.hooksPath=/dev/null", "--git-dir", str(cache_repo_root), *args])
+
+
+def _refuse_planted_cache_remotes(cache_repo_root: Path) -> None:
+    """A repo cache holds one remote, origin. Any `remotes.*` group key or any other remote's key is state gr2
+    never writes, so the cache is refused as corrupt, naming the KEY (never its value, which may be a URL)."""
+    from .grip import GripCorruptError  # lazy, as _shown_arg
+
+    proc = _cache_git(cache_repo_root, ["config", "--null", "--name-only", "--get-regexp", r"^remotes?\."]
+    )
+    if proc.returncode not in (0, 1):
+        raise GripCorruptError(f"cannot read repo cache config {cache_repo_root}: {(proc.stderr or '').strip()[:160]}")
+    for key in (proc.stdout or "").split("\0"):
+        if not key:
+            continue
+        if key.startswith("remotes.") or not key.startswith("remote.origin.") or key.count(".") != 2:
+            shown = ascii(key) if unsafe_in_identifier(key) else key
+            raise GripCorruptError(f"repo cache {cache_repo_root} holds a remote gr2 never writes: config key {shown}")
+
+
+# The only keys a repo cache's OWN config may hold; every other key is refused before the refresh fetch, naming the
+# first one (sorted) and never its value. A denylist cannot name the keys nobody thought of (include.path,
+# uploadpack.*Hook, protocol.*.allow), so this is an allowlist: what `git clone --mirror` writes (core.* for a bare
+# repo, plus the two core keys git writes on a case-insensitive or macOS filesystem) and what gr2 writes itself
+# (`remote set-url origin`). No core key that names a program (hooksPath, fsmonitor, sshCommand, askPass, editor,
+# pager, gitProxy) is here. `config --list` does not follow include.path, so include.* and includeIf.* are refused
+# by not being allowed, not judged through. Sections and key names arrive lowercased; the subsection keeps its case.
+_CACHE_ALLOWED_KEYS = frozenset(
+    {
+        "core.repositoryformatversion",
+        "core.filemode",
+        "core.bare",
+        "core.ignorecase",
+        "core.precomposeunicode",
+        "remote.origin.url",
+        "remote.origin.fetch",
+        "remote.origin.mirror",
+        "remote.origin.tagopt",
+        # gr2 writes this itself on every review mirror (the review read lane and open-gr), so a later blobless read
+        # of the mirror may filter; a boolean, it names no program.
+        "uploadpack.allowfilter",
+        # A user's init.defaultRefFormat or a sha256 source makes `clone --mirror` write these; held to the values
+        # below, since any other value names a format this check has not seen.
+        "extensions.refstorage",
+        "extensions.objectformat",
+    }
+)
+_CACHE_ALLOWED_VALUES = {
+    "extensions.refstorage": frozenset({"files", "reftable"}),
+    "extensions.objectformat": frozenset({"sha1", "sha256"}),
+}
+
+
+def _refuse_cache_keys_outside_allowlist(cache_repo_root: Path) -> None:
+    from .grip import GripCorruptError  # lazy, as _shown_arg
+
+    proc = _cache_git(cache_repo_root, ["config", "--local", "--list", "--null"])
+    if proc.returncode != 0:
+        raise GripCorruptError(f"cannot read repo cache config {cache_repo_root}: {(proc.stderr or '').strip()[:160]}")
+    # With --null each entry is "key\nvalue" (or a bare key); a key whose value is outside its listed values is
+    # refused like an unlisted key.
+    entries = [entry.partition("\n") for entry in (proc.stdout or "").split("\0") if entry]
+    disallowed = sorted(
+        {
+            key
+            for key, _, value in entries
+            if key not in _CACHE_ALLOWED_KEYS or value.lower() not in _CACHE_ALLOWED_VALUES.get(key, {value.lower()})
+        }
+    )
+    if disallowed:
+        key = disallowed[0]
+        shown = ascii(key) if unsafe_in_identifier(key) else key
+        raise GripCorruptError(
+            f"repo cache {cache_repo_root} holds a config key gr2 does not allow: config key {shown}; a cache holds"
+            f" objects only, so removing {cache_repo_root} makes gr2 seed a fresh one"
+        )
+
+
+# A WORKSPACE cache narrows to these: branches, tags and gr2's own review/approval/check refs. A full mirror also
+# copies every refs/pull/* a host keeps (29,666 for django, a 778 MiB pack against 281 MiB for a plain clone), which
+# no workspace lane reads: `review checkout-pr` fetches a PR head from the member's origin, not from the cache. Review
+# caches pass no refspecs and stay full mirrors, since a fork PR head lives only under refs/pull.
+WORKSPACE_CACHE_REFSPECS = (
+    "+refs/heads/*:refs/heads/*",
+    "+refs/tags/*:refs/tags/*",
+    "+refs/dev.synapt.grip/*:refs/dev.synapt.grip/*",
+)
+
+
+def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | None = None,
+                      full_mirror: bool = False) -> bool:
     """Ensure a local bare mirror exists for a repo URL.
 
     When the cache does not yet exist and ``local_source`` names an existing git
@@ -786,25 +997,54 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     An EXISTING cache self-heals the same way before refreshing: its origin is
     repointed to the effective url first (a cache seeded before this fix
     existed, or by a human whose own SSH works, must not keep failing on every
-    later refresh), then ``remote update --prune`` runs.
+    later refresh), then the effective url is fetched with the mirror refspec.
 
-    Returns True if a cache was created, False if it already existed and was refreshed.
+    By default a network seed and every refresh take WORKSPACE_CACHE_REFSPECS only; ``full_mirror=True`` (the review
+    caches) keeps +refs/*:refs/*. Narrow is the default so a caller that forgets the argument fails toward the small
+    cache, never back toward every pull ref. A refresh prunes only inside the refspecs'
+    destinations, so a narrowed refresh of a cache seeded as a full mirror leaves its other refs (refs/pull/*)
+    in place: deleting them could drop objects a lane borrows through its alternates. A seed from a local checkout
+    stays a mirror of that checkout either way: a checkout holds no host pull refs, and its remote-tracking refs may
+    be the only ref to a pinned commit before the first network refresh.
+
+    Returns True if a cache was created, False if it already existed and was refreshed, or already held a mirror of
+    another repo (origin neither url nor the effective url) and was left untouched.
     """
+    fetch_refspecs = ("+refs/*:refs/*",) if full_mirror else WORKSPACE_CACHE_REFSPECS
     effective_url = _effective_remote_url(url)
 
     if cache_repo_root.exists():
-        if not is_git_dir(cache_repo_root):
+        bare_proc = _cache_git(cache_repo_root, ["rev-parse", "--is-bare-repository"])
+        if bare_proc.returncode != 0 or bare_proc.stdout.strip() != "true":
             raise SystemExit(f"repo cache path exists but is not a git dir: {cache_repo_root}")
 
+        # A cache path names a repo by its last path segment, so it can already hold a mirror of ANOTHER repo with
+        # the same name. Fetching this url into it would mix two repos' refs and prune the other's; `remote update`
+        # refreshed such a mirror from its own origin. Read origin before the heal (set-url would overwrite it) and
+        # leave a mirror whose origin is neither url nor effective_url untouched: callers then find this repo's
+        # objects missing from it and fall back to the remote.
+        origin_proc = _cache_git(cache_repo_root, ["config", "--get-all", "remote.origin.url"])
+        if origin_proc.stdout.splitlines() not in ([url], [effective_url]):
+            return False
+
         if effective_url != url:
-            remote_proc = run_argv(["git", "--git-dir", str(cache_repo_root), "remote", "set-url", "origin", effective_url])
+            remote_proc = _cache_git(cache_repo_root, ["remote", "set-url", "origin", effective_url])
             if remote_proc.returncode != 0:
                 raise SystemExit(
                     f"failed to repoint repo cache origin to {_shown_arg(effective_url)}:\n"
                     f"{remote_proc.stderr or remote_proc.stdout}"
                 )
 
-        proc = run_argv(["git", "--git-dir", str(cache_repo_root), "remote", "update", "--prune"])
+        # The refresh fetches the effective URL with the mirror's own refspec, never a remote NAME. `remote update`
+        # fetched EVERY remote on the mirror, so a remote planted there named `--upload-pack=<cmd>` reached git's
+        # argv as an option and ran <cmd> on every `sync run`; and `fetch -- origin` still expands a
+        # `remotes.origin` group, whose members git fetches in child processes with no `--` (and a group naming
+        # origin itself recurses without end). A URL argument never consults remotes.* or remote.*.
+        if not effective_url or effective_url.startswith("-") or unsafe_in_identifier(effective_url):
+            raise SystemExit(f"refusing to refresh repo cache {cache_repo_root}: url is option-shaped or holds a control character")
+        _refuse_planted_cache_remotes(cache_repo_root)
+        _refuse_cache_keys_outside_allowlist(cache_repo_root)
+        proc = _cache_git(cache_repo_root, ["fetch", "--prune", "--", effective_url, *fetch_refspecs])
         if proc.returncode != 0:
             raise SystemExit(f"failed to refresh repo cache {cache_repo_root}:\n{proc.stderr or proc.stdout}")
         return False
@@ -822,17 +1062,26 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
     seed_source = str(local_source) if seed_from_local else effective_url
 
     cache_repo_root.parent.mkdir(parents=True, exist_ok=True)
-    proc = clone("--mirror", "--", seed_source, str(cache_repo_root))
+    # An empty template, so a user's init.templateDir config (gc.auto, hooks) is not copied into the cache;
+    # the remote named origin and a umask share mode, so a user's clone.defaultRemoteName or
+    # core.sharedRepository cannot write keys the refresh refuses or skips.
+    narrow_seed = not full_mirror and not seed_from_local
+    proc = clone("--bare" if narrow_seed else "--mirror", "--template=", "--origin", "origin", "--", seed_source,
+                 str(cache_repo_root), config=("core.sharedRepository=umask",))
     if proc.returncode != 0:
         raise SystemExit(f"failed to seed repo cache {_shown_arg(seed_source)} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
+    if narrow_seed:
+        # `clone --bare` brings branches and tags; the refspecs' other namespaces (gr2's own refs) come in one fetch.
+        proc = _cache_git(cache_repo_root, ["fetch", "--", seed_source, *fetch_refspecs])
+        if proc.returncode != 0:
+            raise SystemExit(f"failed to seed repo cache {_shown_arg(seed_source)} -> {cache_repo_root}:\n{proc.stderr or proc.stdout}")
 
     if seed_from_local:
         # The mirror's origin must be the URL that will actually work for a
         # later refresh (`remote update`), not necessarily the raw spec url --
         # an unreachable SSH url here would just move today's seed failure
         # to every future refresh instead.
-        remote_proc = run_argv(
-            ["git", "--git-dir", str(cache_repo_root), "remote", "set-url", "origin", effective_url],
+        remote_proc = _cache_git(cache_repo_root, ["remote", "set-url", "origin", effective_url],
         )
         if remote_proc.returncode != 0:
             raise SystemExit(
@@ -840,6 +1089,43 @@ def ensure_repo_cache(url: str, cache_repo_root: Path, *, local_source: Path | N
                 f"origin to {_shown_arg(effective_url)}:\n{remote_proc.stderr or remote_proc.stdout}"
             )
     return True
+
+
+# A commit fetched into a narrowed cache by sha is held by a ref here, a namespace no cache refspec's destination
+# covers, so no refresh's --prune removes it and a lane that borrows it through alternates keeps its objects.
+CACHE_PIN_NAMESPACE = "refs/dev.synapt.grip-pins/"
+_HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def ensure_commit_in_cache(url: str, cache_repo_root: Path, sha: str) -> bool:
+    """Make ``sha`` a commit in the cache, fetching it from ``url`` by sha when the narrowed cache lacks it (a pin
+    held only by a host pull ref, which a full mirror carried). Returns True when the commit is in the cache after
+    the call, False when the cache is another repo's mirror or the host would not serve the sha; the caller then
+    refuses before anything moves. The fetch runs the refresh's own guards first.
+
+    In this repo's own cache the pin is held under CACHE_PIN_NAMESPACE whether it was fetched or already present: a
+    commit already present may be held only by a branch ref, which a narrowed refresh prunes once the host deletes
+    the branch (a full mirror also kept it through the host's refs/pull/*), and a lane borrowing it through
+    alternates would then lose its objects at the cache's next gc. Another repo's cache is never written."""
+    if not _HEX_SHA.fullmatch(sha or ""):
+        raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: pin is not a full lowercase hex sha")
+    effective_url = _effective_remote_url(url)
+    origin_proc = _cache_git(cache_repo_root, ["config", "--get-all", "remote.origin.url"])
+    own_cache = origin_proc.stdout.splitlines() in ([url], [effective_url])
+    if git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0:
+        if own_cache:
+            _cache_git(cache_repo_root, ["update-ref", f"{CACHE_PIN_NAMESPACE}{sha}", sha])
+        return True
+    if not own_cache:
+        return False
+    if not effective_url or effective_url.startswith("-") or unsafe_in_identifier(effective_url):
+        raise SystemExit(f"refusing to fetch into repo cache {cache_repo_root}: url is option-shaped or holds a control character")
+    _refuse_planted_cache_remotes(cache_repo_root)
+    _refuse_cache_keys_outside_allowlist(cache_repo_root)
+    proc = _cache_git(cache_repo_root, ["fetch", "--no-tags", "--", effective_url, f"{sha}:{CACHE_PIN_NAMESPACE}{sha}"])
+    if proc.returncode != 0:
+        return False
+    return git(cache_repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
 def clone_repo(url: str, target_repo_root: Path, *, reference_repo_root: Path | None = None) -> bool:

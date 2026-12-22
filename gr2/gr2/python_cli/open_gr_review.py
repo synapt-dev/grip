@@ -24,6 +24,7 @@ from gr2.prototypes import lane_workspace_prototype as lane_proto
 
 from . import grip, project_review, review
 from .clone_exec import IncompleteRemoval, rmtree_or_refuse
+from . import gitops
 from .gitops import git
 from .review_run import _OUTPUT_LOG_NAME as _RUN_LOG_NAME
 from .review_run import _MARKER_KIND, _MARKER_NAME, _RECEIPT_NAME as _RUN_RECEIPT_NAME
@@ -117,6 +118,61 @@ def close_open_gr_lane(lane_dir: Path, *, workspace_root: Path | None = None) ->
     return result
 
 
+_RECEIPT_MAX_DEPTH = 64
+
+
+def _nested_too_deep(text: str, limit: int = _RECEIPT_MAX_DEPTH) -> bool:
+    """Whether `text` opens more than `limit` brackets at once, counting outside strings only, so brackets or
+    an escaped quote inside a string do not count. It walks the same decoded text json.loads reads and stops
+    at the first bracket past the limit, without recursion."""
+    depth, in_string, escaped = 0, False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _read_run_receipt(path: Path) -> dict:
+    """The run receipt at `path`, or {} when there is none. A receipt that exists but cannot be read or
+    parsed, or is not a JSON object, is corrupt: close refuses it by name before anything moves."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        # A directory or an unreadable file is named as what it is, not as bad JSON.
+        raise OpenGrReviewError(f"corrupt run receipt: cannot be read ({type(exc).__name__}); "
+                                f"nothing removed, recovery at {path}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except ValueError:
+        raise OpenGrReviewError(f"corrupt run receipt: not valid JSON; nothing removed, recovery at {path}") from None
+    if _nested_too_deep(text):
+        raise OpenGrReviewError(f"corrupt run receipt: nested deeper than {_RECEIPT_MAX_DEPTH} levels; "
+                                f"nothing removed, recovery at {path}")
+    try:
+        receipt = json.loads(text)
+    # Nesting deeper than the parser's recursion limit is RecursionError, not ValueError.
+    except (ValueError, RecursionError):
+        raise OpenGrReviewError(f"corrupt run receipt: not valid JSON; nothing removed, recovery at {path}") from None
+    if not isinstance(receipt, dict):
+        raise OpenGrReviewError(f"corrupt run receipt: not a JSON object; nothing removed, recovery at {path}")
+    return receipt
+
+
 def _refuse_local_work(target: Path, allocation: dict) -> None:
     """Close removes the lane, so it first refuses when the lane holds work that exists nowhere
     else: in a member repository, a staged, unstaged or untracked change (the review's own
@@ -137,12 +193,7 @@ def _refuse_local_work(target: Path, allocation: dict) -> None:
     from .review_runners import RUNNER_CREATED_PATHS
     # A runner's own outputs (cargo's target/ and Cargo.lock, ...) are the review's, exactly as
     # `review run` treats them; the receipt names the runner that wrote them.
-    try:
-        receipt = json.loads((target / _RUN_RECEIPT_NAME).read_text())
-    except (OSError, ValueError):
-        receipt = None
-    if not isinstance(receipt, dict):
-        receipt = {}
+    receipt = _read_run_receipt(target / _RUN_RECEIPT_NAME)
     runner = receipt.get("runner")
     created = RUNNER_CREATED_PATHS.get(runner if isinstance(runner, str) else "", {})
     # What the run's install itself created (setuptools' top-level `build/`), as the run's receipt names it, file by
@@ -153,7 +204,6 @@ def _refuse_local_work(target: Path, allocation: dict) -> None:
     found: list[str] = []
     members = [target / item["path"] for item in allocation["members"]]
     if not (target / ".git").exists():
-        from .review_run import _LEGACY_MARKERS
         member_names = {m.relative_to(target).parts[0] for m in members if m != target}
         # The upstream and downstream members `review run` cloned into the lane root are the review's
         # too, and are examined below exactly like a member, so work inside one still refuses.
@@ -163,9 +213,7 @@ def _refuse_local_work(target: Path, allocation: dict) -> None:
         # The exact names the review writes at the root, as regular files: its marker, receipt and
         # run logs (one per member, in either spelling). The shared environment is the `.venv`
         # directory, checked separately. Nothing else is the review's.
-        own = {_MARKER_NAME, *_LEGACY_MARKERS, _RUN_RECEIPT_NAME, _RUN_LOG_NAME,
-               *(f"{key}{_RUN_LOG_NAME}" for key in member_names),
-               *(f"{_RUN_LOG_NAME}.{key}" for key in member_names)}
+        own = _lane_own_names(member_names)
         for entry in sorted(target.iterdir()):
             name = entry.name
             if name in member_names or (name == ".venv" and entry.is_dir()) \
@@ -188,9 +236,23 @@ def _refuse_local_work(target: Path, allocation: dict) -> None:
         if stashes:
             found.append(f"uncommitted work in {path}: a stash")
         # Every ref and every reflog entry (a commit left only in the reflog is still work), less
-        # what a remote has, the reviewed HEAD, and the stashes reported above.
-        unpublished = ask(path, "rev-list", "--exclude=refs/stash", "--all", "--reflog",
-                          "--not", "--remotes", "HEAD", *stashes).split()
+        # what a remote has, the reviewed HEAD, and the stashes reported above. A remote's tags count as
+        # what it has: git keeps no remote-tag refs, so a read lane cloned from
+        # the review mirror carries the mirror's tags as local ones, and every commit only a tag reaches read
+        # as lane work. The one reader lane remove uses asks each remote outside the lane (one that resolves into
+        # the lane holds only the lane's own tags), and a remote that cannot be asked
+        # refuses the close; its shas go in on stdin, as ^sha lines, since a remote can hold hundreds of tags.
+        from .app import _remote_tag_shas
+        try:
+            held = _remote_tag_shas(path, removing=target)
+        except SystemExit as exc:
+            raise OpenGrReviewError(f"lane {target}: {exc}; close refused") from None
+        proc = gitops.run_argv(["git", "rev-list", "--exclude=refs/stash", "--all", "--reflog", "--not", "--remotes",
+                                "HEAD", *stashes, "--stdin"], cwd=path, input="".join(f"^{sha}\n" for sha in held))
+        if proc.returncode != 0:
+            raise OpenGrReviewError(f"lane {target}: could not read {path} (git rev-list): "
+                                    f"{(proc.stderr or proc.stdout).strip()}; close refused")
+        unpublished = proc.stdout.split()
         if unpublished:
             found.append(f"unpublished commits in {path}: {', '.join(c[:12] for c in unpublished)}")
     if found:
@@ -205,21 +267,37 @@ def _lane_relative(target: Path, repo: Path, rel: str) -> str:
     return rel if prefix == "." else f"{prefix}/{rel}"
 
 
+def _lane_own_names(keys) -> set[str]:
+    """The names the review writes at a lane root as regular files: its marker (and the legacy one), its
+    receipt, its run log, and each key's run log in either spelling, derived from the keys themselves."""
+    from .review_run import _LEGACY_MARKERS
+    return {_MARKER_NAME, *_LEGACY_MARKERS, _RUN_RECEIPT_NAME, _RUN_LOG_NAME,
+            *(f"{key}{_RUN_LOG_NAME}" for key in keys), *(f"{_RUN_LOG_NAME}.{key}" for key in keys)}
+
+
 def _run_placed_members(target: Path, receipt: dict, member_names: set[str]) -> list[str]:
     """The upstream and downstream members `review run` cloned into the lane root, as its receipt records
     them: a key named in the run's selection, whose directory at the lane root is a real git clone (not a
     symlink) with HEAD at the pin the run recorded for it. A key is placed only if bind would accept it
     (grip.plain_member_key) and its grip.member_key_fold is not a member's or another key's. Anything else at
-    the root, a clone the receipt does not name included, stays unknown, and close refuses it."""
+    the root, a clone the receipt does not name included, stays unknown, and close refuses it. A key that is
+    not a string makes the receipt corrupt, and close refuses it by name."""
     selection = receipt.get("downstream") if receipt.get("kind") == "review-run" else None
     if not isinstance(selection, dict) or not isinstance(selection.get("pins"), dict):
         return []
     pins = selection["pins"]
     keys = [k for role in ("upstream", "downstream") if isinstance(selection.get(role), list)
             for k in selection[role]]
-    keys = [k for k in dict.fromkeys(keys) if isinstance(k, str)]
+    # Checked before any hashing: a list or dict key would raise TypeError at the dedup below.
+    for k in keys:
+        if not isinstance(k, str):
+            raise OpenGrReviewError(f"corrupt run receipt: a member key is {type(k).__name__}, not a name; "
+                                    f"nothing removed, recovery at {target / _RUN_RECEIPT_NAME}")
+    keys = list(dict.fromkeys(keys))
     folded = [grip.member_key_fold(k) for k in keys]
     taken = {grip.member_key_fold(name) for name in member_names}
+    # Nor a key a case-insensitive filesystem reads as a file the review writes at the root (_lane_own_names).
+    taken |= {grip.member_key_fold(name) for name in _lane_own_names([*member_names, *keys])}
     placed = []
     for key in keys:
         if not grip.plain_member_key(key) or grip.member_key_fold(key) in taken \
@@ -239,6 +317,10 @@ def _run_placed_members(target: Path, receipt: dict, member_names: set[str]) -> 
 def _preserve_allocated_runs(workspace: Path, target: Path, allocation: dict) -> list[dict]:
     archive = allocation_path(workspace, target).with_suffix("")
     paths = list(dict.fromkeys([target, *(target / item["path"] for item in allocation["members"])]))
+    # Every receipt is read before the first copy: a corrupt MEMBER receipt refused after the root's copy
+    # left that archive partial.
+    for path in paths:
+        _read_run_receipt(path / _RUN_RECEIPT_NAME)
     result = []
     for path in paths:
         relative = str(path.relative_to(target))
@@ -274,15 +356,17 @@ def _preserve_run_artifacts(lane_dir: Path, *, archive_root: Path | None = None)
     # Sibling of the lane (NOT under it), `.resolve()` so it is a true sibling even when
     # lane_dir was passed relative.
     lane_dir = lane_dir.resolve()
-    receipt = json.loads(receipt_src.read_text())
+    receipt = _read_run_receipt(receipt_src)
     # Key the preserved dir by (gr short commit, run timestamp), both taken from the
     # receipt the run wrote. Keying only by lane name let a SECOND close of the same
     # lane name overwrite the first close's receipt and log in place, so door 1's
     # "the evidence survives close" held for one close per lane name only. A distinct
     # run (a reopen + rerun) has a distinct `created`, so it lands beside the first
     # rather than on top of it; the same run closed twice is idempotent.
-    gr_short = (receipt.get("gr_commit") or "unknown")[:12]
-    created = receipt.get("created") or "no-timestamp"
+    # Only strings key it: an int gr_commit raised TypeError at the slice.
+    gr_commit, created = receipt.get("gr_commit"), receipt.get("created")
+    gr_short = (gr_commit if isinstance(gr_commit, str) and gr_commit else "unknown")[:12]
+    created = created if isinstance(created, str) and created else "no-timestamp"
     key = re.sub(r"[^A-Za-z0-9._-]", "-", f"{gr_short}-{created}")
     dest = (archive_root or lane_dir.parent / f"{lane_dir.name}.review-run") / key
     dest.mkdir(parents=True, exist_ok=True)
@@ -305,10 +389,14 @@ def _preserve_run_artifacts(lane_dir: Path, *, archive_root: Path | None = None)
     # A multi-member lane keeps one log per member, `<lane>/<key>.grip-review-run.log`, named
     # by the receipt (each member entry, and a refusal's own `output_log`). Carry each out
     # the same way, so the evidence for every member survives the close.
+    # A field of the wrong type is skipped, not refused, as gr_commit is: `members` only as a list and only its
+    # object entries, `output_log` only as a string. A skipped value names no file, so no log bytes it could name
+    # are left behind, and the .original above keeps the receipt byte for byte.
     member_logs: dict[str, str] = {}
-    for entry in [receipt, *receipt.get("members", [])]:
+    members = receipt.get("members")
+    for entry in [receipt, *(m for m in (members if isinstance(members, list) else []) if isinstance(m, dict))]:
         name = entry.get("output_log")
-        if not name or name == _RUN_LOG_NAME or name != Path(name).name:
+        if not isinstance(name, str) or not name or name == _RUN_LOG_NAME or name != Path(name).name:
             continue
         src = lane_dir / name
         if not src.is_file():
@@ -389,7 +477,7 @@ def resolve_sources_from_pins(
             raise OpenGrReviewError(f"{pin.key}: its recorded remote carries credentials or cannot be parsed; nothing was fetched")
         mirror = root / f"{_mirror_basename(location)}.git"
         try:
-            review.gitops.ensure_repo_cache(location, mirror)
+            review.gitops.ensure_repo_cache(location, mirror, full_mirror=True)
         except SystemExit as exc:
             raise OpenGrReviewError(
                 f"cannot ensure review mirror for {pin.key!r} at {mirror} from {location!r}: {exc}"
@@ -614,8 +702,15 @@ def provision_lane_venv(
         cwd=lane_dir, text=True, capture_output=True,
     )
     if create.returncode != 0:
+        # venv reports some failures (a missing ensurepip) on stdout alone, so the
+        # reason is read from both streams; each stream keeps its last 500 characters,
+        # so a long one cannot push the other's reason out.
+        said = "\n".join(
+            s for s in (create.stdout.strip()[-500:], create.stderr.strip()[-500:]) if s
+        )
         raise OpenGrReviewError(
-            f"lane venv creation failed in {lane_dir}: {create.stderr.strip()}"
+            f"lane venv creation failed in {lane_dir} (exit {create.returncode}): "
+            f"{said or 'no output'}"
         )
     # One editable install; when extras are declared they ride the SAME install so the
     # test deps land in the venv, not the desk. A stray extra name pip cannot resolve

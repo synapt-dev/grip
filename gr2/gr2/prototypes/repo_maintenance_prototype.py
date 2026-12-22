@@ -387,7 +387,9 @@ def root_submodule_declarations(workspace_root: Path) -> dict[str, dict[str, str
     """What the root's ``.gitmodules`` declares per member PATH.
 
     Keyed by path rather than by submodule name, since the two are different
-    strings and only the path is what a workspace uses.
+    strings and only the path is what a workspace uses. The submodule name is
+    kept in each spec as ``name``: a full root's member is its section name,
+    not its ``<m>.griplink/001.2_pin`` path.
     """
     gitmodules = workspace_root / ".gitmodules"
     if not gitmodules.is_file():
@@ -406,7 +408,7 @@ def root_submodule_declarations(workspace_root: Path) -> dict[str, dict[str, str
         name, _, field = key[len("submodule.") :].rpartition(".")
         if not name or field not in ("path", "url", "branch"):
             continue
-        fields.setdefault(name, {})[field] = value
+        fields.setdefault(name, {"name": name})[field] = value
     return {spec["path"]: spec for spec in fields.values() if spec.get("path")}
 
 
@@ -817,7 +819,7 @@ def _restore_tracking_refs(staging_path: Path, owner_root: Path, *, keep_origin:
     and none are left.
     """
     listed = run_git(staging_path, "for-each-ref", "--format=%(refname)", "refs/remotes/origin")
-    for ref in listed.stdout.split():
+    for ref in gitops.for_each_ref_rows(listed.stdout):
         run_git(staging_path, "update-ref", "--no-deref", "-d", ref)
     if not keep_origin:
         return
@@ -1300,11 +1302,14 @@ def classify(target: RepoTarget, status: RepoStatus, policy: RepoPolicy) -> Plan
             policy,
         )
 
+    # ahead/behind are counted against the local tracking ref, and nothing
+    # here fetches: a remote that moved since the last fetch is invisible,
+    # so the reason says what was compared rather than claiming alignment.
     if status.behind == 0 and status.ahead == 0:
         return PlannedAction(
             target,
             "no_change",
-            "repo is already aligned with upstream",
+            f"repo matches {status.upstream} as last fetched (status does not fetch)",
             status,
             policy,
         )

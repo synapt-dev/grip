@@ -676,7 +676,11 @@ def review_merge(workspace: Path, review_id: str, *, into: str = "main", feature
             required = policy["required"]
             approval_receipt = dict(policy)
             if required:
-                approval_receipt = approvals.count_approvals(root, view["id"])
+                # A member merged before this run has its target moved by its own merge: the count skips its base,
+                # so that move is never the refusal copied onto the ready members (each ready base is still read).
+                merged_before = frozenset(r["key"] for r in rows if r["state"] == "already_merged")
+                approval_receipt = approvals.count_approvals(root, view["id"],
+                                                             **({"merged": merged_before} if merged_before else {}))
                 approval_receipt.update(policy)
                 if approval_receipt["count"] < required:
                     raise approvals.ApprovalRefused(f"approvals_insufficient: {approval_receipt['count']} of {required}")
@@ -697,7 +701,7 @@ def review_merge(workspace: Path, review_id: str, *, into: str = "main", feature
                 step = next_steps.merge_row(r["refused"], workspace=str(root), review="gr:" + view["id"].removeprefix("gr:"),
                                             remote=m["remote"], path=str((workspace / m["path"]).resolve()),
                                             head=m["head"], checks=tuple(required_checks),
-                                            siblings=siblings.get(m["key"], {}))
+                                            siblings=siblings.get(m["key"], {}), into=into)
                 if step:
                     r["next"] = step
             expected, observed = r.pop("_heads", (None, None))
@@ -855,7 +859,7 @@ def review_merge(workspace: Path, review_id: str, *, into: str = "main", feature
             step = next_steps.merge_row(r["refused"], workspace=str(root), review="gr:" + view["id"].removeprefix("gr:"),
                                         remote=m["remote"], path=str((workspace / m["path"]).resolve()),
                                         head=m["head"], checks=tuple(required_checks),
-                                        siblings=siblings.get(m["key"], {}))
+                                        siblings=siblings.get(m["key"], {}), into=into)
             if step:
                 r["next"] = step
 
@@ -879,7 +883,8 @@ def review_merge(workspace: Path, review_id: str, *, into: str = "main", feature
     waiting_given = False
     for r, m in zip(rows, view["members"]):
         refused = r["refused"] or ""
-        target_moved = refused.startswith(("base_moved", "target_moved_at_push"))
+        # A base_moved with no measured heads has no new target to pin.
+        target_moved = refused.startswith(("base_moved", "target_moved_at_push")) and r.get("_heads") is not None
         if landed and (refused.startswith("feature_moved") or target_moved) and r.get("final") == "unmerged":
             r["next"] = next_steps._partial_moved_row(
                 workspace=str(root), key=m["key"], member_path=m["path"], path=str((workspace / m["path"]).resolve()),

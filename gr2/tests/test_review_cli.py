@@ -26,6 +26,8 @@ import sys
 
 from pathlib import Path
 
+import pytest
+
 from typer.testing import CliRunner
 
 from gr2.python_cli import grip
@@ -268,7 +270,8 @@ def test_bind_refuses_cleanly_when_the_plumbing_store_is_absent(tmp_path):
     )
     assert result.exit_code == 2, result.output
     assert "Traceback" not in result.output  # clean error text, not a stack trace
-    assert "grip init" in result.output  # names the remediation, not just the symptom
+    assert "store init" in result.output  # names the remediation, not just the symptom
+    assert "grip init" not in result.output  # one remedy: `grip init` refuses on this directory too
     assert str(ws) in result.output  # names WHERE, not just that something's missing
 
 
@@ -445,12 +448,24 @@ def test_bind_rows_json_rejects_empty_list(tmp_path):
 # "Traceback").
 
 
-def _run_bind_real(ws: Path, rows_json: Path) -> subprocess.CompletedProcess:
+def _run_bind_real(ws: Path, rows_json: Path, columns: int | None = None) -> subprocess.CompletedProcess:
+    env = None
+    if columns is not None:
+        env = {**os.environ, "COLUMNS": str(columns)}
     return subprocess.run(
         [sys.executable, "-m", "gr2.python_cli.app", "review", "bind",
          str(ws), "--rows-json", str(rows_json)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env,
     )
+
+
+def _flat(text: str) -> str:
+    """The error panel word-wraps at the terminal width, so a phrase like
+    "invalid JSON" splits across lines once the path before it is long enough.
+    Drop the ANSI escapes and panel borders and collapse whitespace so the
+    assertion reads the message, not the layout.
+    """
+    return " ".join(_plain(text).replace("\u2502", " ").split())
 
 
 def test_bind_rows_json_malformed_json_is_clean_error(tmp_path):
@@ -460,7 +475,24 @@ def test_bind_rows_json_malformed_json_is_clean_error(tmp_path):
     r = _run_bind_real(ws, bad)
     assert r.returncode != 0
     assert "Traceback" not in (r.stdout + r.stderr)
-    assert "invalid JSON" in (r.stdout + r.stderr)
+    assert "invalid JSON" in _flat(r.stdout + r.stderr)
+
+
+@pytest.mark.parametrize("columns", [40, 60])
+def test_bind_rows_json_malformed_json_error_is_width_proof(tmp_path, columns):
+    # The panel is columns - 4 wide inside its borders; a path longer than that
+    # is folded, and when its last piece ends 11 short of the edge the wrap
+    # lands between "invalid" and "JSON". Pad the file name to put it there.
+    ws = _grip_ws(tmp_path)
+    inner = columns - 4
+    base = len(str(tmp_path)) + len("/.json")
+    stem = (inner - 11 - base) % inner + inner
+    bad = tmp_path / ("b" * stem + ".json")
+    bad.write_text("not json {{{")
+    r = _run_bind_real(ws, bad, columns=columns)
+    assert r.returncode != 0
+    assert "Traceback" not in (r.stdout + r.stderr)
+    assert "invalid JSON" in _flat(r.stdout + r.stderr)
 
 
 def test_bind_rows_json_missing_file_is_clean_error(tmp_path):
@@ -477,7 +509,7 @@ def test_bind_rows_json_non_dict_entry_is_clean_error(tmp_path):
     r = _run_bind_real(ws, f)
     assert r.returncode != 0
     assert "Traceback" not in (r.stdout + r.stderr)
-    assert "must be a JSON object" in (r.stdout + r.stderr)
+    assert "must be a JSON object" in _flat(r.stdout + r.stderr)
 
 
 # --- A JSON number in a string field must refuse, not
@@ -504,3 +536,60 @@ def test_bind_rows_json_int_remote_is_clean_error(tmp_path):
     assert r.returncode != 0
     assert "Traceback" not in (r.stdout + r.stderr)
     assert "must be a string" in (r.stdout + r.stderr)
+
+
+# --- A missing-field refusal must name the entry. An entry with no key is
+# named by its 1-based place in the file, not '?'; one that used "repo" is told
+# the field is "key". "repo" is still not accepted.
+
+
+def _flat_out(r: subprocess.CompletedProcess) -> str:
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", r.stdout + r.stderr).split())
+
+
+def test_bind_rows_json_repo_without_key_names_the_entry_and_the_field(tmp_path):
+    ws = _grip_ws(tmp_path)
+    f = tmp_path / "repo.json"
+    f.write_text(json.dumps([{"repo": "a", "remote": "origin", "base": "aa", "head": "aa"}]))
+    out = _flat_out(_run_bind_real(ws, f))
+    assert "rows-json entry #1 is missing key" in out
+    assert 'not "repo"' in out
+    assert "'?'" not in out
+
+
+def test_bind_rows_json_second_entry_missing_remote_is_named_by_its_key(tmp_path):
+    ws = _grip_ws(tmp_path)
+    f = tmp_path / "two.json"
+    f.write_text(json.dumps([
+        {"key": "one", "remote": "/x/y.git", "base": "aa", "head": "bb"},
+        {"key": "two", "base": "aa", "head": "bb"},
+    ]))
+    out = _flat_out(_run_bind_real(ws, f))
+    assert "rows-json entry 'two' is missing remote" in out
+    assert "repo" not in out
+
+
+def test_bind_rows_json_entry_with_no_key_is_named_by_place(tmp_path):
+    ws = _grip_ws(tmp_path)
+    f = tmp_path / "nokey.json"
+    f.write_text(json.dumps([{"remote": "origin", "base": "aa", "head": "aa"}]))
+    out = _flat_out(_run_bind_real(ws, f))
+    assert "rows-json entry #1 is missing key" in out
+    assert "repo" not in out
+
+
+def test_bind_rows_json_keyless_entry_type_error_is_named_by_place(tmp_path):
+    ws = _grip_ws(tmp_path)
+    f = tmp_path / "keyless-type.json"
+    f.write_text(json.dumps([{"repo": "a", "remote": "origin", "base": "aa", "head": 456}]))
+    out = _flat_out(_run_bind_real(ws, f))
+    assert "rows-json entry #1 field 'head' must be a string" in out
+    assert "'?'" not in out
+
+
+def test_bind_rows_json_non_string_key_is_not_used_as_the_label(tmp_path):
+    ws = _grip_ws(tmp_path)
+    f = tmp_path / "int-key.json"
+    f.write_text(json.dumps([{"key": 5, "remote": "origin", "base": "aa", "head": "aa"}]))
+    out = _flat_out(_run_bind_real(ws, f))
+    assert "rows-json entry #1 field 'key' must be a string" in out

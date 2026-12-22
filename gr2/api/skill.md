@@ -9,14 +9,15 @@ Use gr2 when one piece of work spans several repositories. Inside a single repos
 
 ## This page is the help
 
-Everything an operator needs for the jobs below is on this page, and the reference at the end of this file is generated from this version's own code. Read `gr2 <verb> --help` only for a verb this page does not cover. If a verb refuses, read its refusal: it names the condition and usually prints the next command.
+Everything an operator needs for the jobs below is on this page, and the reference at the end of this file is generated from this version's own code. An installed gr2 prints this page with `gr2 help agent`. Read `gr2 <verb> --help` only for a verb this page does not cover. If a verb refuses, read its refusal: it names the condition and usually prints the next command.
 
 ## Verb map (one line each)
 
 | Job | Command (run where) |
 |---|---|
-| move a member to its remote's main | `git fetch -q origin && gr2 branch main --base origin/main` (member checkout) |
-| stage and commit in one member | `gr2 add <paths>`, `gr2 commit -m "<msg>"` (member checkout) |
+| move a member to its remote's main | `git fetch -q origin && git switch -C main origin/main` (member checkout) |
+| start a branch for a change | `git switch -c <name>` (member checkout) |
+| stage and commit in one member | `git add <paths>`, `git commit -m "<msg>"` (member checkout; inside a member you use git) |
 | record the whole workspace | `gr2 store commit -m "<msg>"` (workspace root) |
 | confirm the record carries every pin | `gr2 store check` (workspace root) |
 | show members, pins and record state | `gr2 store status` (workspace root) |
@@ -27,7 +28,7 @@ Everything an operator needs for the jobs below is on this page, and the referen
 
 ## Recipes: whole jobs, one script each
 
-Each recipe is ONE script: write it once, run it once, and read its output at the end instead of probing between steps. Change only the lines marked EDIT. Every command in it is gr2 or plain shell.
+Each recipe is ONE script: write it once, run it once, and read its output at the end instead of probing between steps. Change only the lines marked EDIT. Every command in it is gr2, git inside a member, or plain shell.
 
 ### Recipe 1: bring every member to its remote main, then commit the same change in each
 
@@ -39,12 +40,12 @@ cd "$WS"
 MEMBERS="alpha beta"                               # EDIT: the member directories
 for m in $MEMBERS; do
   ( cd "$WS/$m"
-    git fetch -q origin                            # gr2 has no fetch verb; this is the one Git step
-    gr2 branch main --base origin/main             # main, at the remote's merged main
+    git fetch -q origin                            # inside a member you use git
+    git switch -q -C main origin/main              # main, at the remote's merged main
     mkdir -p pkg                                   # EDIT: the change, the same in every member
     printf 'def wip():\n    return "not pushed"\n' > pkg/wip.py
-    gr2 add pkg/wip.py
-    gr2 commit -m "$m: work in progress (not pushed)" )
+    git add pkg/wip.py
+    git commit -q -m "$m: work in progress (not pushed)" )
 done
 for m in $MEMBERS; do echo "$m $(git -C "$WS/$m" rev-parse HEAD)"; done
 ```
@@ -53,16 +54,17 @@ for m in $MEMBERS; do echo "$m $(git -C "$WS/$m" rev-parse HEAD)"; done
 
 The record carries every member at its current commit, including commits no member remote has; nothing is pushed to any member remote. Run it from the workspace root after Recipe 1.
 
-It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make a new workspace with `gr2 store init --mode full`, which writes that line. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"); `--mode` does not switch an existing store, so for one made without it, add the line by hand before the next `store commit`. The script stops and says so when it is missing.
+It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make the workspace with a plain `gr2 store init`, then add `mode = "full"` as the first line of its `grip.toml`. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"). `gr2 store init --mode full` does something else today: it makes a griplink root, a git repository on branch `main` with no `grip.toml` (its `--help` says so), so it is not the route for this recipe. The script stops and says so when it is missing.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 WS=/path/to/workspace                              # EDIT
 ROOT=/path/to/root.git                             # EDIT: the one address (an empty bare repository)
+[ -e "$ROOT" ] || git init -q --bare -b main "$ROOT"   # -b main: store push writes main, and a clone checks out HEAD
 cd "$WS"
 awk '/^\[/{exit} {print}' grip.toml | grep -q '^mode *= *"full"' \
-  || { echo 'grip.toml has no top-level mode = "full"; init a new workspace with --mode full, or add it as the first line (see above), then run again' >&2; exit 1; }
+  || { echo 'grip.toml has no top-level mode = "full"; add it as the first line (see above), then run again' >&2; exit 1; }
 gr2 store commit -m "workspace at its current commits"
 gr2 store check                                    # every member's pin is carried by the record
 gr2 store push --to "$ROOT"                        # pushes the record, and nothing to any member remote
@@ -107,7 +109,7 @@ gr2 check set "$WS" "$REVIEW" -- "$T/set-test.sh"  # exit 0 pass, 1 fail (it pri
 
 ### Recipe 5: approve a teammate's review
 
-Run it in YOUR workspace: the approval is made as that workspace's `git user.name`, and the author cannot approve their own review. Run it once to see the ranges and read the change; run it again with `APPROVE=1` to test and stamp. It runs the set test itself (as in Recipe 4) and stops before stamping when that test fails.
+Run it in YOUR workspace: the approval is made as `GIT_AUTHOR_NAME`, else that workspace's `git user.name`, and the author cannot approve their own review. Run it once to see the ranges and read the change; run it again with `APPROVE=1` to test and stamp. It runs the set test itself (as in Recipe 4) and stops before stamping when that test fails.
 
 ```bash
 #!/bin/bash
@@ -116,7 +118,7 @@ WS=/path/to/your/workspace                         # EDIT: your workspace root
 REVIEW=gr:0000000000000000000000000000000000000000 # EDIT: the full review ID the author sent you
 REMOTE=/path/to/alpha.git                          # EDIT: any one member's remote (the author published the review to each)
 gr2 review receive "$WS" "$REVIEW" --remote "$REMOTE" --all   # also fetches every member's pinned head from its own remote; exit 4 names any it could not
-gr2 review show "$WS" "$REVIEW"                    # each member's commit range and the files it changes
+gr2 review show "$WS" "$REVIEW"                    # each member's commit range, visibility and the files it changes
 [ "${APPROVE:-}" = 1 ] || { echo "Read each member's range above (git diff <start>..<end> in that member), then run this again with APPROVE=1 to test and stamp."; exit 0; }
 T=$(mktemp -d)
 cat > "$T/set-test.sh" <<'EOF'
@@ -139,8 +141,8 @@ What these recipes do not need: `--help` on any of the verbs above, `git log` or
 The order matters, because each step refuses until the one before it is done:
 
 1. `gr2 store init` once per workspace.
-2. Commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused.
-3. `gr2 push` each member's branch.
+2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused. At the pin, declare what is true of each member's repository: `--visibility <member>=public|private`, once per member (or each row's `visibility` field in `--rows-json`). A member with no declaration reads public, so declare `private` for every private repository, including in a review of one member, where nothing refuses an undeclared member. A review of more than one member with any member undeclared is refused at step 4 with `visibility_mismatch`. A private member publishes only to a private or host-local remote (an absolute path, or a `file://` URL with no host); a target that is no member's remote and is not host-local reads public. If a private member is refused because the target is public, the fix is a different target, not a different declaration.
+3. `git push` each member's branch, inside that member.
 4. `gr2 review publish` the review to each member remote.
 5. Each reviewer runs `gr2 review receive` in their own workspace, then `gr2 review stamp`. The author cannot approve their own review.
 6. `gr2 check run` at the exact reviewed head (and `gr2 check set` when the review covers several members), then `gr2 check show` to read what is recorded.
@@ -181,6 +183,7 @@ Create or amend a commit from the staged index.
 - `--workspace-root`: Lane-aware: commit each repo of a lane in this workspace (requires --owner-unit)
 - `--owner-unit`: Lane-aware: the unit whose lane to commit across
 - `--lane`: Lane-aware: lane name (defaults to the unit's current lane)
+- `-a/--all`: At a full-mode workspace root: stage each member's tracked changes first, as git commit -a does
 
 ### gr2 store init
 
@@ -189,7 +192,7 @@ Initialize a native store at cwd or the supplied root.
 - `<workspace_root>` (optional)
 - `--member`: Declare a member checkout by its path relative to the root (repeatable). Named paths win over the root's own spec and over sibling discovery; a named path that is not a checkout refuses the verb.
 - `--clone`: Declare a member from a url: NAME=URL clones it at <root>/NAME and records it (repeatable). The root is created when it does not exist.
-- `--mode`: The workspace mode of a new store: "compat" (the default) or "full". Full writes `mode = "full"` into grip.toml, so each member is recorded by its own commit as the gitlink, its fields sit in the .grip/fields sidecar, and a pin need not be on a remote. A grip.toml that declares another mode, or an existing store in another mode (no mode line is compat), is refused.
+- `--mode`: The workspace mode of a new store: "compat" (the default) or "full". Full makes the root a git repository on branch main with no grip.toml. Inside it, each member is checked out under <member>.griplink, holding the member's own commit as the gitlink, and <member> links to that checkout. A pin need not be on a remote. A grip.toml that declares another mode, or an existing store in another mode (no mode line is compat), is refused.
 - `--root/-C`: The workspace root to act on (default: the current directory).
 - `--json`: Emit machine-readable JSON
 
@@ -244,10 +247,10 @@ Pin a review gr commit for one or more repository rows; print ``gr:<commit>``.
 - `--remote`: Remote URL or absolute path of the row (relative paths and remote names are not resolved from your shell's directory)
 - `--base`: Base SHA (must be the live remote head of --ref)
 - `--head`: Reviewed head SHA (the pre-push head under review)
-- `--ref` [default: refs/heads/dev]: Target ref whose live head must equal --base
+- `--ref`: Target ref whose live head must equal --base (default: the remote's HEAD branch, as ls-remote --symref reports it)
 - `--path`: Workspace path for the row (defaults to --repo)
 - `--source`: Author clone holding the pre-push head; required to carry the range so `review open` can reconstruct
-- `--from-range`: A frozen range.patch (freeze-public-range.sh output). Carries the range so `review open` reconstructs, deriving the head-tree by applying it over --base in a throwaway clone — NO author clone that holds the head is needed. Exclusive with --source.
+- `--from-range`: A frozen range.patch (freeze-public-range.sh output). Carries the range so `review open` reconstructs, deriving the head-tree by applying it over --base in a throwaway clone — NO author clone that holds the head is needed. Exclusive with --source. It does not read the repo, remote, base or head from the patch: give --repo, --remote, --base and --head too. A head that is a merge has no patch form; pin it with --source and a repository that holds the head and the base (the clone it was made in, or this host's review mirror of the remote).
 - `--at-base`: With --from-range: pin at --base, the dev the range was cut on, even when --ref has moved past it; read-only (nothing is rebased) and recorded in the pin as at-base
 - `--title`: Platform title text (NORM-hashed into the object)
 - `--body`: Platform body text (NORM-hashed into the object)
@@ -264,6 +267,8 @@ Push one branch and verify its immutable remote commit.
 - `--set-upstream/-u`: (no help text in the code)
 - `--force-with-lease`: Replace the remote ref only if its observed value still matches
 - `--repo-path`: Repo to operate on (defaults to cwd; gr2 verbs are single-repo)
+- `--root`: Push the full-mode workspace root (the default)
+- `--allow-rewind`: At a full-mode workspace root: let a member move back from what the remote recorded, recorded
 
 ### gr2 review publish
 
@@ -288,7 +293,7 @@ Receive and validate an exact native review before pinning it locally.
 
 ### gr2 review stamp
 
-Stamp the review: append an unsigned exact-head approval as git user.name, on every member remote.
+Stamp the review: append an unsigned exact-head approval as GIT_AUTHOR_NAME, else the workspace git user.name, on every member remote.
 
 - `<workspace_root>` (optional)
 - `<review_id>` (optional)
@@ -464,7 +469,7 @@ next: gr2 review publish '<workspace>' '<review>' --remote '<remote>'
 
 ### self_approval
 
-next: a different approver stamps it from their own workspace, after receiving it there: gr2 review receive <their-workspace> '<review>' --remote <member-remote>, then gr2 review stamp <their-workspace> '<review>'
+next: a different approver stamps it from their own workspace, after receiving it there: gr2 review receive <their-workspace> '<review>' --remote <member-remote>, then gr2 review stamp <their-workspace> '<review>'; with no other approver: gr2 review merge '<workspace>' '<review>' --approvals 0
 
 ### target_deleted_at_push
 

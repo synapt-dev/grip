@@ -85,7 +85,7 @@ def test_w3_leases_names_the_real_tip(tmp_path, sep):
 def test_t1_pr_create_reads_one_remote_tip(tmp_path, sep, monkeypatch, capsys):
     remote, clone, a, _ = _world(tmp_path, sep)
     m = {"key": "m", "commit": a, "remote": str(remote)}
-    monkeypatch.setattr(app, "resolve_review_subject", lambda *_: ("t", [m]))
+    monkeypatch.setattr(app, "resolve_review_subject", lambda *_, **__: ("t", [m]))
     monkeypatch.setattr(app.pr_ops, "review_pr_groups", lambda *_: [])
     monkeypatch.setattr(app.platform_ops, "get_platform_adapter", lambda *_: object())
     monkeypatch.setattr(app.platform_ops, "adapter_api_version", lambda *_: 1)

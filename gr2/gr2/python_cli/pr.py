@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import EventType, emit, emit_after_outcome
+from .review import ReviewError, host_pr_head_oid
 from .merge_verification import (
     CompletedMerge,
     MergeVerificationTarget,
@@ -40,6 +41,7 @@ from .platform import (
 __all__ = [
     "MergeMethod",
     "PRHeadPinError",
+    "PRUnpinnedError",
     "PRMergeError",
     "PRMergeGroupError",
     "PRMergeOutcomeUnknownError",
@@ -65,6 +67,10 @@ class UnpermittedMergeMethodError(RuntimeError):
             f"merge method {requested.value!r} is not permitted here "
             f"(permitted: {allowed}); refusing rather than substituting another method"
         )
+
+
+def _is_full_sha(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
 
 
 def _parse_method(name: str, *, source: str) -> MergeMethod:
@@ -124,7 +130,132 @@ class PRMergeError(RuntimeError):
         super().__init__(f"merge failed for {repo}#{pr_number}: {reason}{suffix}")
 
 
-class PRHeadPinError(PRMergeError):
+class PRPrePassRefusal(PRMergeError):
+    """The pre-pass refused before the first merge: nothing happened.
+
+    The CLI prints the refusal, exits with `exit_code` and writes nothing: no
+    event, no group_state change, because no merge was attempted.
+    """
+
+    status = "refused"
+    exit_code = 1
+
+    def __init__(
+        self,
+        repo: str,
+        pr_number: int,
+        reason: str,
+        *,
+        members: list[dict[str, Any]] | None = None,
+    ) -> None:
+        # Every pinned member the pass read: repo, number, pin, host_head, state.
+        self.members = list(members or [])
+        super().__init__(repo, pr_number, reason, completed=[])
+
+
+class ClosedMembersError(PRPrePassRefusal):
+    """A recorded PR is closed on the host, so NOTHING merged.
+
+    A recorded number is only a claim about the host; a PR closed since it was
+    recorded must not be merged by number. `closed` names every closed member.
+    """
+
+    status = "refused_closed"
+
+    def __init__(self, closed: list[tuple[str, int]]) -> None:
+        self.closed = list(closed)
+        repo, number = self.closed[0]
+        super().__init__(repo, number, ", ".join(f"{r}#{n} is closed" for r, n in self.closed))
+
+
+class ReplacementRefusedError(PRPrePassRefusal):
+    """`accept_replacement` found no ONE open PR it may take in a closed member's place, so NOTHING merged:
+    none at the reviewed head, several, or one on another base."""
+
+    status = "refused_closed"
+
+
+class ReplacementUnreadableError(PRPrePassRefusal):
+    """The open PRs at a closed member's reviewed head, or a base to compare, could not be read.
+    Unknown is never read as none or as a match: refuse, as an unreadable head does."""
+
+    status = "refused_unreadable"
+    exit_code = 5
+
+
+class PRHeadUnreadableError(PRPrePassRefusal):
+    """The host's current PR head could not be read, so the answer is unknown.
+
+    An unreadable head is not a moved head and not a matching one: refuse.
+    """
+
+    status = "refused_unreadable"
+    exit_code = 5
+
+    def __init__(
+        self,
+        repo: str,
+        pr_number: int,
+        reason: str,
+        *,
+        members: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(
+            repo,
+            pr_number,
+            f"the host's current head could not be read ({reason}); nothing merged",
+            members=members,
+        )
+
+
+class PRUnpinnedError(PRPrePassRefusal):
+    """A member carries no reviewed head pin, so NOTHING merged.
+
+    There is no unpinned mode: a merge lands only bytes somebody read, and a
+    member with no pin has no read to hold it to.
+    """
+
+    status = "refused_unpinned"
+    exit_code = 4
+
+    def __init__(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        unpinned: list[tuple[str, int]],
+        ambiguous: list[tuple[str, int, list[str]]] = (),
+    ) -> None:
+        self.unpinned = [name for name, _ in unpinned]
+        # A member given two or more disagreeing pins is AMBIGUOUS, and the refusal
+        # names every pin it was given, never just the member.
+        self.ambiguous = {name: list(shas) for name, _, shas in ambiguous}
+        parts = []
+        if self.unpinned:
+            parts.append(f"no reviewed head bound for {', '.join(self.unpinned)}")
+        for name, shas in self.ambiguous.items():
+            parts.append(f"{name}: {_count_word(len(shas))} pins, {_and_join([sha[:12] for sha in shas])}")
+        reason = "; ".join(parts) + "; pin every member to the head you read. Nothing merged."
+        members = [
+            {"repo": name, "number": number, "pin": None, "host_head": None, "state": "UNPINNED"}
+            for name, number in unpinned
+        ] + [
+            {"repo": name, "number": number, "pin": None, "pins": list(shas), "host_head": None,
+             "state": "AMBIGUOUS"}
+            for name, number, shas in ambiguous
+        ]
+        super().__init__(repo, pr_number, reason, members=members)
+
+
+def _count_word(count: int) -> str:
+    return {2: "two", 3: "three", 4: "four"}.get(count, str(count))
+
+
+def _and_join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+class PRHeadPinError(PRPrePassRefusal):
     """A pinned member's head moved after the reads, so NOTHING merged.
 
     `completed` is always empty by construction: the pin pass runs before the
@@ -134,6 +265,9 @@ class PRHeadPinError(PRMergeError):
     defect the pin exists to prevent.
     """
 
+    status = "refused_head_moved"
+    exit_code = 3
+
     def __init__(
         self,
         repo: str,
@@ -141,7 +275,8 @@ class PRHeadPinError(PRMergeError):
         *,
         expected: str,
         actual: str | None,
-        completed: list[CompletedMerge],
+        completed: list[CompletedMerge] | None = None,
+        members: list[dict[str, Any]] | None = None,
     ) -> None:
         self.expected = expected
         self.actual = actual
@@ -153,7 +288,7 @@ class PRHeadPinError(PRMergeError):
             "is not the same as an unchanged one. Re-bind the review to the current head "
             "and read it again, or pass the head you actually read."
         )
-        super().__init__(repo, pr_number, reason, completed=completed)
+        super().__init__(repo, pr_number, reason, members=members)
 
 
 class PRMergeTargetError(PRMergeError):
@@ -291,6 +426,37 @@ def review_pr_groups(workspace_root: Path, review_target: str) -> list[tuple[Pat
     return found
 
 
+def adopt_review_pr_group(
+    workspace_root: Path, review_target: str, adapter: PlatformAdapter, heads: Mapping[str, tuple[str, str]]
+) -> tuple[Path, dict]:
+    """Record a group for PRs this review did not open (opened with gh, say), so merge can land them.
+
+    `heads` maps each member's repo slug to (remote, reviewed commit). A PR is adopted only when it is
+    the ONE open PR whose head is that commit; none or several is a refusal naming the repo, never a
+    guess. The merge still pins every member to the reviewed commit, so an adopted PR whose branch
+    moves after this lands nothing.
+    """
+    require_adapter_capability(adapter, "pr_for_head")
+    prs: list[dict] = []
+    for repo, (remote, commit) in heads.items():
+        found = adapter.pr_for_head(repo, commit)  # type: ignore[attr-defined]
+        if len(found) != 1:
+            raise AdapterError(
+                f"{repo}: {len(found)} open PRs have head {commit[:12]}; "
+                "open one with `gr2 pr create`, or close all but one"
+            )
+        prs.append({"repo": repo, "pr_number": found[0]["number"], "remote": remote, "adopted": True})
+    group = {
+        "pr_group_id": _generate_group_id(),
+        "owner_unit": "review",
+        "lane_name": review_target,
+        "platform": getattr(adapter, "name", "github"),
+        "prs": prs,
+        "review_target": review_target,
+    }
+    return _save_group(workspace_root, group), group
+
+
 def _generate_group_id() -> str:
     return "pg_" + os.urandom(4).hex()
 
@@ -305,6 +471,15 @@ def _save_group(workspace_root: Path, group: dict) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"{group['pr_group_id']}.json"
     path.write_text(json.dumps(group, indent=2))
+    return path
+
+
+def _replace_group_record(workspace_root: Path, group: dict) -> Path:
+    """Rewrite an existing record in one step (write beside it, then rename), so a reader never sees half of it."""
+    path = _pr_groups_dir(workspace_root) / f"{group['pr_group_id']}.json"
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(group, indent=2))
+    os.replace(tmp, path)
     return path
 
 
@@ -353,6 +528,96 @@ def member_routing(adapter: PlatformAdapter, repo: str, member: Mapping[str, obj
             )
         return {"target": target}
     return {"target": adapter.resolve_target(str(remote))}  # type: ignore[attr-defined]
+
+
+def closed_members(adapter: PlatformAdapter, group: Mapping[str, object]) -> list[tuple[str, int]]:
+    """Read each recorded PR's state on the host, once per member, and return the closed ones.
+    A recorded number is only a claim about the host; a PR closed since it was recorded must
+    not be merged by number, nor block a new group for the same review forever."""
+    closed = []
+    for member in group.get("prs", []):  # type: ignore[union-attr]
+        repo, number = str(member["repo"]), int(member["pr_number"])
+        status = adapter.pr_status(repo, number, **member_routing(adapter, repo, member))
+        if str(status.state).upper() == "CLOSED":
+            closed.append((repo, number))
+    return closed
+
+
+def find_replacements(
+    adapter: PlatformAdapter,
+    group: Mapping[str, object],
+    closed: list[tuple[str, int]],
+    reviewed_heads: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
+    """For each closed member, the ONE other open PR at its reviewed head and on its base (case 3(b) of the
+    closed-PR design note). Reads only; returns {repo: {"old", "number", "url"}} or refuses naming the case.
+
+    The base compared is the group's `base_branch`, or, for an adopted group that records none, the closed
+    PR's own base as the host reports it. A host ask that fails is UNREADABLE, never "none open".
+    """
+    found: dict[str, dict[str, Any]] = {}
+    recorded = {(str(m["repo"]), int(m["pr_number"])): m for m in group.get("prs", [])}  # type: ignore[union-attr]
+    for repo, number in closed:
+        sha = reviewed_heads.get(repo)
+        if not sha:
+            raise ReplacementRefusedError(repo, number, f"{repo}#{number} is closed and has no reviewed head to match a replacement by")
+        try:
+            listed = adapter.pr_for_head(repo, sha)  # type: ignore[attr-defined]
+        except AdapterError as exc:
+            raise ReplacementUnreadableError(
+                repo, number, f"the open PRs at {repo}'s reviewed head {sha[:12]} could not be read ({exc}); nothing merged"
+            ) from exc
+        others = [p for p in listed if str(p.get("state", "")).lower() == "open" and p.get("number") != number]
+        if not others:
+            raise ReplacementRefusedError(
+                repo, number,
+                f"{repo}#{number} is closed, and no other PR is open at its reviewed head {sha[:12]}; "
+                "--accept-replacement has nothing to take",
+            )
+        if len(others) > 1:
+            names = ", ".join(f"#{p.get('number')}" for p in others)
+            raise ReplacementRefusedError(
+                repo, number,
+                f"{repo}#{number} is closed, and {len(others)} PRs are open at its reviewed head ({names}); "
+                "--accept-replacement takes exactly one",
+            )
+        new = others[0].get("number")
+        if not isinstance(new, int) or isinstance(new, bool):
+            raise ReplacementUnreadableError(repo, number, f"the host named no usable number for the open PR at {repo}'s reviewed head (got {new!r}); nothing merged")
+        want = group.get("base_branch")
+        if not want:
+            try:
+                member = recorded[(repo, number)]
+                want = adapter.pr_status(repo, number, **member_routing(adapter, repo, member)).ref.base_branch
+            except AdapterError as exc:
+                raise ReplacementUnreadableError(repo, number, f"the base of {repo}#{number} could not be read ({exc}); nothing merged") from exc
+        base = others[0].get("base")
+        if not want or not base:
+            missing = f"{repo}#{number}" if not want else f"#{new}"
+            raise ReplacementUnreadableError(repo, number, f"the base of {missing} could not be read; nothing merged")
+        if base != want:
+            raise ReplacementRefusedError(
+                repo, number,
+                f"{repo}#{number} is closed, and #{new} is open at its reviewed head, but #{new} targets {base} "
+                f"where {repo}#{number} targets {want}; nothing merged",
+            )
+        old_url = str(recorded[(repo, number)].get("url") or "")
+        url = others[0].get("url") or (old_url[: -len(str(number))] + str(new) if old_url.endswith(f"/{number}") else None)
+        found[repo] = {"old": number, "number": new, "url": url}
+    return found
+
+
+def _with_replacements(group: Mapping[str, object], replacements: Mapping[str, Mapping[str, Any]]) -> dict:
+    """A copy of the group with each replaced member's number (and url, where the record keeps one) swapped.
+    The record's shape is unchanged: no field is added."""
+    copy = json.loads(json.dumps(group))
+    for member in copy["prs"]:
+        swap = replacements.get(str(member["repo"]))
+        if swap and int(member["pr_number"]) == swap["old"]:
+            member["pr_number"] = swap["number"]
+            if "url" in member:
+                member["url"] = swap["url"]
+    return copy
 
 
 def group_routing(adapter: PlatformAdapter, group: Mapping[str, object]) -> dict[str, dict[str, RemoteTarget]]:
@@ -569,13 +834,19 @@ def merge_pr_group(
     verification_targets: Mapping[str, MergeVerificationTarget],
     report: Callable[[str], Any],
     expected_heads: Mapping[str, str] | None = None,
+    accept_replacement: bool = False,
 ) -> dict:
     """Merge all PRs, consuming host evidence before recording completion.
+
+    `accept_replacement`: a closed member is replaced by the ONE other open PR at its pinned head and on its
+    base (`find_replacements`). The swap is made in memory, the pin pass reads the replacement's host head,
+    and the record is rewritten only when the merge goes ahead, so every refusal leaves it as it was.
 
     `expected_heads` pins a member's reviewed head COMMIT by repo. Every pinned
     member is checked before the first merge, so a group whose bytes moved under
     the reads lands nothing at all rather than every member whose head happened
-    to still match.
+    to still match. Every member must be pinned: `expected_heads=None` or `{}` refuses
+    the whole group with `PRUnpinnedError` (exit 4), since there is no unpinned mode.
     """
     group = _load_group(workspace_root, pr_group_id)
     merged: list[CompletedMerge] = []
@@ -604,7 +875,6 @@ def merge_pr_group(
             + ", ".join(member_repos)
             + ")"
         )
-
     # The numbers come from the validated pairs, so no site on this path converts one
     # again: `int()` accepts `True` and `7.9` in silence, and the three reads that used
     # to convert here, in the pin pass and in the merge loop were three chances to
@@ -621,26 +891,84 @@ def merge_pr_group(
             completed=[],
         )
 
+    # EVERY member is pinned, or nothing merges. Refused after the missing-target
+    # check (the more basic error) and before any host read, so a library caller
+    # cannot merge unpinned either.
+    # A repo the group lists twice is named once, with its first number.
+    first_number: dict[str, int] = {}
+    for repo, number in members:
+        first_number.setdefault(repo, number)
+    unpinned = [(repo, number) for repo, number in first_number.items() if repo not in pins]
+    if unpinned:
+        raise PRUnpinnedError(unpinned[0][0], unpinned[0][1], unpinned=unpinned)
+
     # THE PIN PASS. It runs over every member BEFORE the first merge, because a
     # per-call check refuses only the member the adapter has reached -- an
     # earlier member merges first, and half of a group that nobody read lands.
     require_adapter_capability(adapter, "merge_pr")
     routing = group_routing(adapter, group)
+    # A closed member is refused after the refusals above and before the pin reads.
+    closed = closed_members(adapter, group)
+    replacements: dict[str, dict[str, Any]] = {}
+    if closed:
+        if not accept_replacement:
+            raise ClosedMembersError(closed)
+        replacements = find_replacements(adapter, group, closed, pins)
+        group = _with_replacements(group, replacements)
+    # Read EVERY pinned member before refusing, so the refusal names the whole
+    # group, not just the first member that differs.
+    members: list[dict[str, Any]] = []
     for pr_info in group["prs"]:
         repo = str(pr_info["repo"])
         expected = pins.get(repo)
         if expected is None:
             continue
         number = int(pr_info["pr_number"])
-        actual = adapter.pr_status(repo, number, **routing[repo]).head_oid
-        if actual != expected:
-            raise PRHeadPinError(
-                repo,
-                number,
-                expected=expected,
-                actual=actual,
-                completed=[],
-            )
+        row: dict[str, Any] = {"repo": repo, "number": number, "pin": expected}
+        try:
+            # The host's CURRENT head, through ls-remote, so no local fetch can
+            # lie about it.
+            actual = host_pr_head_oid(targets[repo].repo_root, number, remote=targets[repo].remote)
+        except ReviewError as exc:
+            # Unreadable is UNKNOWN, never moved.
+            row.update(host_head=None, state="UNREADABLE", error=str(exc))
+        else:
+            if not _is_full_sha(actual):
+                # No usable head is UNKNOWN too, never moved.
+                row.update(
+                    host_head=None,
+                    state="UNREADABLE",
+                    error=f"the host returned no head for PR #{number} (got {actual!r})",
+                )
+            else:
+                row.update(host_head=actual, state="same" if actual == expected else "MOVED")
+        members.append(row)
+
+    # Unreadable wins over moved: an unknown head is the stronger refusal.
+    # Either way nothing is recorded, because nothing happened.
+    unreadable = [row for row in members if row["state"] == "UNREADABLE"]
+    if unreadable:
+        first = unreadable[0]
+        raise PRHeadUnreadableError(
+            first["repo"], first["number"], first["error"], members=members
+        )
+    moved = [row for row in members if row["state"] == "MOVED"]
+    if moved:
+        first = moved[0]
+        raise PRHeadPinError(
+            first["repo"],
+            first["number"],
+            expected=first["pin"],
+            actual=first["host_head"],
+            completed=[],
+            members=members,
+        )
+
+    if replacements:
+        # Every refusal is behind us: the merge goes ahead, so the record now names what it lands.
+        _replace_group_record(workspace_root, group)
+        for repo, swap in replacements.items():
+            report(f"replaced #{swap['old']} with #{swap['number']} ({repo})")
 
     for pr_info in group["prs"]:
         repo = str(pr_info["repo"])

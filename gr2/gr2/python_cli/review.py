@@ -113,7 +113,42 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
         if match:
             return f"https://github.com/{match.group('owner').lower()}/{match.group('repo').lower()}"
     if allow_local:
-        return f"local:{Path(url).resolve()}"
+        path = url
+        if url.lower().startswith("file://"):
+            # A file:// URL and the path it spells are one repository. A
+            # non-local host names another machine's path; refuse it rather
+            # than alias whatever sits at that path on this one.
+            # Slice the raw text, not urlsplit: git reads '#' and '?' in a
+            # file:// path literally, and urlsplit would cut them off.
+            host, _, rest = url[len("file://"):].partition("/")
+            if host.lower() not in ("", "localhost"):
+                raise ReviewError(
+                    f"origin {url!r} names host {host!r}; a local "
+                    "identity must be a path on this machine."
+                )
+            # url2pathname is the platform's own reading: /C:/p is C:\p on
+            # Windows and stays /p on POSIX, with %-escapes decoded on both.
+            # It splits off '#' and '?' itself (3.14), so they go in escaped.
+            # A second leading slash (file:////p, file://localhost//p; git
+            # takes both) is a UNC-style path, not a local one. url2pathname
+            # raises on it only on 3.14 and returns '//p' before that, so it
+            # is refused here, the same on every version.
+            if rest.startswith("/"):
+                raise ReviewError(
+                    f"origin {url!r} has an extra slash after file://; "
+                    "it does not read as a local path."
+                )
+            # Imported here, not at module top: urllib.request is one of the slow modules the CLI
+            # keeps out of its import (tests/test_cli_import_deferred.py).
+            from urllib.request import url2pathname
+
+            try:
+                path = url2pathname("/" + rest.replace("#", "%23").replace("?", "%3F"))
+            except OSError as exc:
+                raise ReviewError(
+                    f"origin {url!r} does not read as a local path: {exc}"
+                ) from exc
+        return f"local:{Path(path).resolve()}"
     raise ReviewError(
         f"origin {url!r} is not a canonical GitHub source; a review record's repo "
         "identity must be a portable https://github.com/<owner>/<repo> (no .git). "
@@ -204,6 +239,70 @@ def host_pr_head_oid(source_repo_root: Path, pr_number: int, *, remote: str = "o
     return oid
 
 
+def preflight_review_lane(
+    *,
+    source_repo_root: Path,
+    review_branch: str,
+    expected_head_sha: str,
+    base_sha: str,
+    lane_repo_root: Path,
+    workspace_root: Path,
+    owner_unit: str | None = None,
+    lane_name: str | None = None,
+    member: str | None = None,
+    ephemeral: bool = False,
+):
+    """Every refusal ``open_review_lane`` can make before it clones, as a pure read.
+
+    Nothing here writes. A caller that opens several members (a project review) runs this for each
+    member BEFORE it materializes any of them, so a later member's refusal leaves no earlier member on
+    disk. ``open_review_lane`` calls it first, so a single-repo open refuses exactly as it did.
+    Returns the review record paths, which the open then writes to."""
+    source_repo_root = Path(source_repo_root)
+    lane_repo_root = Path(lane_repo_root)
+    try:
+        record_paths = review_record_paths(
+            workspace_root, owner_unit, lane_name, member, lane_repo_root
+        )
+    except ReviewRecordLocationError as exc:
+        raise ReviewError(str(exc)) from exc
+    _require_sha("expected head", expected_head_sha)
+    _require_sha("base pin", base_sha)
+
+    # Verdict binding, BEFORE materializing: the fetched source ref must equal
+    # the host-observed head. A mismatch refuses; it never warps the lane into
+    # a different commit and calls it the PR, and it never reaches the seam.
+    actual = gitops.git(source_repo_root, "rev-parse", "--verify", f"{review_branch}^{{commit}}")
+    if actual.returncode != 0:
+        raise ReviewError(
+            f"review branch {review_branch!r} does not resolve in {source_repo_root}: "
+            f"{actual.stderr.strip() or actual.stdout.strip()}"
+        )
+    if actual.stdout.strip() != expected_head_sha:
+        raise ReviewError(
+            f"review head mismatch: {review_branch} fetched {actual.stdout.strip()} but the "
+            f"host advertises {expected_head_sha} for this PR; refusing to open a review on a "
+            "head that is not the one the host is serving"
+        )
+
+    # A lane dir that already exists at another head is preserved, never reused: the same refusal the
+    # clone seam makes later, read here without touching the dir. The ephemeral arm words it its own way.
+    if lane_repo_root.exists():
+        existing = gitops.current_head_sha(lane_repo_root)
+        if existing != expected_head_sha:
+            if ephemeral:
+                raise ReviewError(
+                    f"an existing review lane at {lane_repo_root} is at {existing!r}, not the "
+                    f"requested head {expected_head_sha}; run `review close` to drop it, then reopen."
+                )
+            raise ReviewError(
+                f"an existing review lane at {lane_repo_root} is not the requested head "
+                f"{expected_head_sha}. It is preserved unchanged (it may hold uncommitted "
+                "review notes); run `review close` to drop it, then reopen."
+            )
+    return record_paths
+
+
 def open_review_lane(
     *,
     source_repo_root: Path,
@@ -230,30 +329,18 @@ def open_review_lane(
     deleted: cleanup removes only a lane this call created."""
     source_repo_root = Path(source_repo_root)
     lane_repo_root = Path(lane_repo_root)
-    try:
-        record_paths = review_record_paths(
-            workspace_root, owner_unit, lane_name, member, lane_repo_root
-        )
-    except ReviewRecordLocationError as exc:
-        raise ReviewError(str(exc)) from exc
-    _require_sha("expected head", expected_head_sha)
-    _require_sha("base pin", base_sha)
-
-    # 1. Verdict binding, BEFORE materializing: the fetched source ref must equal
-    #    the host-observed head. A mismatch refuses; it never warps the lane into
-    #    a different commit and calls it the PR, and it never reaches the seam.
-    actual = gitops.git(source_repo_root, "rev-parse", "--verify", f"{review_branch}^{{commit}}")
-    if actual.returncode != 0:
-        raise ReviewError(
-            f"review branch {review_branch!r} does not resolve in {source_repo_root}: "
-            f"{actual.stderr.strip() or actual.stdout.strip()}"
-        )
-    if actual.stdout.strip() != expected_head_sha:
-        raise ReviewError(
-            f"review head mismatch: {review_branch} fetched {actual.stdout.strip()} but the "
-            f"host advertises {expected_head_sha} for this PR; refusing to open a review on a "
-            "head that is not the one the host is serving"
-        )
+    record_paths = preflight_review_lane(
+        source_repo_root=source_repo_root,
+        review_branch=review_branch,
+        expected_head_sha=expected_head_sha,
+        base_sha=base_sha,
+        lane_repo_root=lane_repo_root,
+        workspace_root=workspace_root,
+        owner_unit=owner_unit,
+        lane_name=lane_name,
+        member=member,
+        ephemeral=ephemeral,
+    )
 
     # 2. Canonical, transport-independent repo identity — never the clone URL or
     #    a local working path.
@@ -665,7 +752,7 @@ def adopt_review_lane(
             "or move it out, then adopt again (nothing was recorded):\n  " + "\n  ".join(work)
         )
     # The base an older build never recorded: where the review head meets the member's checkout.
-    base = gitops.git(source, "merge-base", head, "HEAD")
+    base = gitops.real_history_run(source, "merge-base", head, "HEAD", via_cwd=True)
     if base.returncode != 0 or not _SHA40.match(base.stdout.strip()):
         raise ReviewError(f"no merge-base between {head} and {source} HEAD; refusing to adopt {lane}.")
     # Close deletes the lane, so adopt only a review the member's checkout already holds. Any answer but
@@ -737,8 +824,21 @@ def _adopt_local_work(lane: Path, head: str, source: Path) -> list[str]:
     if stashes:
         found.append(f"a stash ({len(stashes)} entr{'y' if len(stashes) == 1 else 'ies'})")
     published = _member_publishes(source, ask("for-each-ref", "--format=%(objectname)", "refs/remotes").split())
-    # The stashes are reported above, so their commits are left out here.
-    unpublished = ask("rev-list", "--exclude=refs/stash", "--all", "--reflog", "--not", *published, head, *stashes).split()
+    # A clone carries its remote's tags as local tags and git keeps no remote-tag refs, so what a remote holds under
+    # a tag counts as published too, by the one reader lane remove uses; a remote that
+    # cannot be asked refuses. Through stdin, as ^sha lines. The stashes are reported above, so their commits are
+    # left out here.
+    from .app import _remote_tag_shas
+    try:
+        held = _remote_tag_shas(lane, removing=lane)
+    except SystemExit as exc:
+        raise ReviewError(f"could not read {lane} (its tag probe): {exc}; refusing to adopt it.") from None
+    listed = gitops.run_argv(["git", "rev-list", "--exclude=refs/stash", "--all", "--reflog", "--not", *published, head,
+                              *stashes, "--stdin"], cwd=lane, input="".join(f"^{sha}\n" for sha in held))
+    if listed.returncode != 0:
+        raise ReviewError(f"could not read {lane} (its rev-list probe): {(listed.stderr or listed.stdout).strip()}; "
+                          "refusing to adopt it.")
+    unpublished = listed.stdout.split()
     if unpublished:
         found.append(f"unpublished commits: {', '.join(c[:12] for c in unpublished)}")
     return found

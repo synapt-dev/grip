@@ -1145,7 +1145,29 @@ def _lane_branch_refusal(workspace_root: Path, spec: dict, repo: str, branch: st
     )
 
 
+def validate_lane(args: argparse.Namespace) -> None:
+    """Run every refusal create_lane would raise before it writes anything, and write nothing.
+
+    A caller that must materialize clones before the lane doc exists (a project review)
+    calls this first, so a lane create_lane would refuse never leaves clones behind. It is
+    the same code as create_lane's own checks (_prepare_lane), not a copy of them, so a
+    refusal added there is a refusal here. An existing, unchanged lane passes, as it does
+    in create_lane.
+    """
+    _prepare_lane(args)
+
+
 def create_lane(args: argparse.Namespace) -> int:
+    prepared = _prepare_lane(args)
+    workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, unchanged = prepared
+    if unchanged:
+        print(f"lane already exists unchanged: {metadata_path}")
+        return 0
+    return _write_lane(args, workspace_root, metadata, expected, lane_root, metadata_path, lane_kind)
+
+
+def _prepare_lane(args: argparse.Namespace):
+    """create_lane's checks, in order, ending before the first write. Returns what the write needs."""
     workspace_root = args.workspace_root.resolve()
     validate_lane_path_component(args.owner_unit, "owner_unit")
     validate_lane_path_component(args.lane_name, "lane_name")
@@ -1254,8 +1276,7 @@ def create_lane(args: argparse.Namespace) -> int:
     # scaffolding. The locked recheck below still protects a racing creator.
     if metadata_path.exists():
         if metadata_path.read_text() == expected:
-            print(f"lane already exists unchanged: {metadata_path}")
-            return 0
+            return workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, True
         raise SystemExit(f"refusing to replace existing lane: {metadata_path}")
     if lane_root.exists():
         raise SystemExit(f"refusing to create lane over existing path: {lane_root}")
@@ -1263,6 +1284,10 @@ def create_lane(args: argparse.Namespace) -> int:
         physical = workspace_root / metadata.checkout_root
         if physical.exists() or physical.is_symlink():
             raise SystemExit(f"refusing to create lane over existing checkout path: {physical}")
+    return workspace_root, metadata, expected, lane_root, metadata_path, lane_kind, False
+
+
+def _write_lane(args, workspace_root, metadata, expected, lane_root, metadata_path, lane_kind) -> int:
     with exclusive_lock(lane_creation_lock_file(workspace_root, args.owner_unit, args.lane_name)):
         if metadata_path.exists():
             if metadata_path.read_text() == expected:

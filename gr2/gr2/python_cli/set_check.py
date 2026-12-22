@@ -114,12 +114,21 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
     if not name.strip() or not argv:
         raise check_records.CheckRefused("check_name_and_command_required")
     try:
+        # a project review (what `review create-project` writes) is a well-formed id of another kind: refused by
+        # kind, as `review verify` does, never called corrupt (a stranger walk passed one here, 12-20)
+        project = grip.project_review_id(workspace, review_id)
+        if project is not None:
+            raise check_records.CheckRefused(
+                f"project_review_not_checked: gr:{project} is a project review (kind {grip._PROJECT_REVIEW_SCHEMA}); "
+                "check set runs over a pinned review: give it the gr:<sha> that `gr2 review pin` prints")
         verified = grip.verify_review_commit(workspace, review_id)
         if verified.get("tree_matches") is not True:
             raise check_records.CheckRefused("bind_verification_failed: stored tree does not match")
         # resolved once: every read below (per member too) reuses the bind's id, tree and layout
         facts = grip.bind_facts(workspace, review_id)
         view = grip.show_review_commit(workspace, review_id, facts=facts)
+    except check_records.CheckRefused:
+        raise  # a refusal raised above keeps its own words; CheckRefused is a ValueError, so the tuple below would rewrap it
     except (grip.GripInitError, grip.GripCorruptError, grip.GripReviewRefused, RuntimeError, OSError, ValueError,
             KeyError, subprocess.SubprocessError) as exc:
         raise check_records.CheckRefused(f"bind_unreadable: {type(exc).__name__}: {exc}") from exc
@@ -302,7 +311,16 @@ def run_set_check_at_remote_heads(workspace: Path, review_id: str, branch: str, 
     if branch.startswith("-") or gitops.run(root, "check-ref-format", f"refs/heads/{branch}").returncode:
         raise check_records.CheckRefused(f"branch_name_invalid: {branch!r}")
     try:
+        # a project review is a well-formed id of another kind: refused by kind with the same words `check set` uses,
+        # never called corrupt
+        project = grip.project_review_id(workspace, review_id)
+        if project is not None:
+            raise check_records.CheckRefused(
+                f"project_review_not_checked: gr:{project} is a project review (kind {grip._PROJECT_REVIEW_SCHEMA}); "
+                "check set runs over a pinned review: give it the gr:<sha> that `gr2 review pin` prints")
         view = grip.show_review_commit(workspace, review_id)
+    except check_records.CheckRefused:
+        raise  # CheckRefused is a ValueError: the tuple below would rewrap a refusal that keeps its own words
     except (grip.GripInitError, grip.GripCorruptError, grip.GripReviewRefused, RuntimeError, OSError, ValueError,
             KeyError, subprocess.SubprocessError) as exc:
         raise check_records.CheckRefused(f"bind_unreadable: {type(exc).__name__}: {exc}") from exc

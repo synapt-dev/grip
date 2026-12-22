@@ -54,16 +54,17 @@ for m in $MEMBERS; do echo "$m $(git -C "$WS/$m" rev-parse HEAD)"; done
 
 The record carries every member at its current commit, including commits no member remote has; nothing is pushed to any member remote. Run it from the workspace root after Recipe 1.
 
-It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make a new workspace with `gr2 store init --mode full`, which writes that line. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"); `--mode` does not switch an existing store, so for one made without it, add the line by hand before the next `store commit`. The script stops and says so when it is missing.
+It needs a FULL-mode workspace: `mode = "full"` as a top-level key of the root's `grip.toml`, above its first `[table]`. Make the workspace with a plain `gr2 store init`, then add `mode = "full"` as the first line of its `grip.toml`. A plain `gr2 store init` writes no top-level mode, which means compat, and in compat `store commit` refuses a member commit that is on no remote ("push it first"). `gr2 store init --mode full` does something else today: it makes a griplink root, a git repository on branch `main` with no `grip.toml` (its `--help` says so), so it is not the route for this recipe. The script stops and says so when it is missing.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 WS=/path/to/workspace                              # EDIT
 ROOT=/path/to/root.git                             # EDIT: the one address (an empty bare repository)
+[ -e "$ROOT" ] || git init -q --bare -b main "$ROOT"   # -b main: store push writes main, and a clone checks out HEAD
 cd "$WS"
 awk '/^\[/{exit} {print}' grip.toml | grep -q '^mode *= *"full"' \
-  || { echo 'grip.toml has no top-level mode = "full"; init a new workspace with --mode full, or add it as the first line (see above), then run again' >&2; exit 1; }
+  || { echo 'grip.toml has no top-level mode = "full"; add it as the first line (see above), then run again' >&2; exit 1; }
 gr2 store commit -m "workspace at its current commits"
 gr2 store check                                    # every member's pin is carried by the record
 gr2 store push --to "$ROOT"                        # pushes the record, and nothing to any member remote
@@ -140,7 +141,7 @@ What these recipes do not need: `--help` on any of the verbs above, `git log` or
 The order matters, because each step refuses until the one before it is done:
 
 1. `gr2 store init` once per workspace.
-2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused.
+2. Branch, then commit the change in each member, then `gr2 review pin` it BEFORE you push: a head that is already on the remote is refused. At the pin, declare what is true of each member's repository: `--visibility <member>=public|private`, once per member (or each row's `visibility` field in `--rows-json`). A member with no declaration reads public, so declare `private` for every private repository, including in a review of one member, where nothing refuses an undeclared member. A review of more than one member with any member undeclared is refused at step 4 with `visibility_mismatch`. A private member publishes only to a private or host-local remote (an absolute path, or a `file://` URL with no host); a target that is no member's remote and is not host-local reads public. If a private member is refused because the target is public, the fix is a different target, not a different declaration.
 3. `git push` each member's branch, inside that member.
 4. `gr2 review publish` the review to each member remote.
 5. Each reviewer runs `gr2 review receive` in their own workspace, then `gr2 review stamp`. The author cannot approve their own review.

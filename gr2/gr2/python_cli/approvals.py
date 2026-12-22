@@ -465,6 +465,16 @@ def _walk(workspace: Path, root: dict, authors: set[str], tip: str | None) -> li
     return list(reversed(links))
 
 
+def _refuse_visibility(workspace: Path, root: dict) -> None:
+    """The check `review publish` makes, for every member remote."""
+    states = grip._read_repo_state(workspace, root["review_id"].removeprefix("gr:"), bind=True)
+    for remote in _remote_keys(root):
+        try:
+            grip._refuse_visibility_mismatch(states, remote)
+        except grip.GripReviewRefused as exc:
+            raise ApprovalRefused(f"{exc.refusal}: {exc.observed}") from None
+
+
 def _reconcile(workspace: Path, root: dict, authors: set[str], tips: dict[str, str | None]) -> str | None:
     """Republish a linear descendant to lagging remotes; never pick a side of a fork."""
     candidates = set(tips.values()) - {None}
@@ -478,6 +488,8 @@ def _reconcile(workspace: Path, root: dict, authors: set[str], tips: dict[str, s
     tip = longest[0]
     ref = PREFIX + root["review_id"].removeprefix("gr:")
     keys = _remote_keys(root)
+    if any(old != tip for old in tips.values()):
+        _refuse_visibility(workspace, root)
     for remote, old in tips.items():
         if old != tip:
             _remote_git(workspace, keys[remote], "approval_remote_push_refused",
@@ -559,6 +571,7 @@ def approve(workspace: Path, review_id: str | None = None, member_dirs: dict[str
     commit = _git(workspace, "commit-tree", tree, "-p", tip or rid, "-m", "Approve " + root["review_id"])
     ref = PREFIX + rid
     keys = _remote_keys(root)
+    _refuse_visibility(workspace, root)
     for remote in tips:
         old = tip
         _remote_git(workspace, keys[remote], "approval_remote_push_refused",

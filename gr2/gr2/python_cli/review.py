@@ -239,6 +239,70 @@ def host_pr_head_oid(source_repo_root: Path, pr_number: int, *, remote: str = "o
     return oid
 
 
+def preflight_review_lane(
+    *,
+    source_repo_root: Path,
+    review_branch: str,
+    expected_head_sha: str,
+    base_sha: str,
+    lane_repo_root: Path,
+    workspace_root: Path,
+    owner_unit: str | None = None,
+    lane_name: str | None = None,
+    member: str | None = None,
+    ephemeral: bool = False,
+):
+    """Every refusal ``open_review_lane`` can make before it clones, as a pure read.
+
+    Nothing here writes. A caller that opens several members (a project review) runs this for each
+    member BEFORE it materializes any of them, so a later member's refusal leaves no earlier member on
+    disk. ``open_review_lane`` calls it first, so a single-repo open refuses exactly as it did.
+    Returns the review record paths, which the open then writes to."""
+    source_repo_root = Path(source_repo_root)
+    lane_repo_root = Path(lane_repo_root)
+    try:
+        record_paths = review_record_paths(
+            workspace_root, owner_unit, lane_name, member, lane_repo_root
+        )
+    except ReviewRecordLocationError as exc:
+        raise ReviewError(str(exc)) from exc
+    _require_sha("expected head", expected_head_sha)
+    _require_sha("base pin", base_sha)
+
+    # Verdict binding, BEFORE materializing: the fetched source ref must equal
+    # the host-observed head. A mismatch refuses; it never warps the lane into
+    # a different commit and calls it the PR, and it never reaches the seam.
+    actual = gitops.git(source_repo_root, "rev-parse", "--verify", f"{review_branch}^{{commit}}")
+    if actual.returncode != 0:
+        raise ReviewError(
+            f"review branch {review_branch!r} does not resolve in {source_repo_root}: "
+            f"{actual.stderr.strip() or actual.stdout.strip()}"
+        )
+    if actual.stdout.strip() != expected_head_sha:
+        raise ReviewError(
+            f"review head mismatch: {review_branch} fetched {actual.stdout.strip()} but the "
+            f"host advertises {expected_head_sha} for this PR; refusing to open a review on a "
+            "head that is not the one the host is serving"
+        )
+
+    # A lane dir that already exists at another head is preserved, never reused: the same refusal the
+    # clone seam makes later, read here without touching the dir. The ephemeral arm words it its own way.
+    if lane_repo_root.exists():
+        existing = gitops.current_head_sha(lane_repo_root)
+        if existing != expected_head_sha:
+            if ephemeral:
+                raise ReviewError(
+                    f"an existing review lane at {lane_repo_root} is at {existing!r}, not the "
+                    f"requested head {expected_head_sha}; run `review close` to drop it, then reopen."
+                )
+            raise ReviewError(
+                f"an existing review lane at {lane_repo_root} is not the requested head "
+                f"{expected_head_sha}. It is preserved unchanged (it may hold uncommitted "
+                "review notes); run `review close` to drop it, then reopen."
+            )
+    return record_paths
+
+
 def open_review_lane(
     *,
     source_repo_root: Path,
@@ -265,30 +329,18 @@ def open_review_lane(
     deleted: cleanup removes only a lane this call created."""
     source_repo_root = Path(source_repo_root)
     lane_repo_root = Path(lane_repo_root)
-    try:
-        record_paths = review_record_paths(
-            workspace_root, owner_unit, lane_name, member, lane_repo_root
-        )
-    except ReviewRecordLocationError as exc:
-        raise ReviewError(str(exc)) from exc
-    _require_sha("expected head", expected_head_sha)
-    _require_sha("base pin", base_sha)
-
-    # 1. Verdict binding, BEFORE materializing: the fetched source ref must equal
-    #    the host-observed head. A mismatch refuses; it never warps the lane into
-    #    a different commit and calls it the PR, and it never reaches the seam.
-    actual = gitops.git(source_repo_root, "rev-parse", "--verify", f"{review_branch}^{{commit}}")
-    if actual.returncode != 0:
-        raise ReviewError(
-            f"review branch {review_branch!r} does not resolve in {source_repo_root}: "
-            f"{actual.stderr.strip() or actual.stdout.strip()}"
-        )
-    if actual.stdout.strip() != expected_head_sha:
-        raise ReviewError(
-            f"review head mismatch: {review_branch} fetched {actual.stdout.strip()} but the "
-            f"host advertises {expected_head_sha} for this PR; refusing to open a review on a "
-            "head that is not the one the host is serving"
-        )
+    record_paths = preflight_review_lane(
+        source_repo_root=source_repo_root,
+        review_branch=review_branch,
+        expected_head_sha=expected_head_sha,
+        base_sha=base_sha,
+        lane_repo_root=lane_repo_root,
+        workspace_root=workspace_root,
+        owner_unit=owner_unit,
+        lane_name=lane_name,
+        member=member,
+        ephemeral=ephemeral,
+    )
 
     # 2. Canonical, transport-independent repo identity — never the clone URL or
     #    a local working path.

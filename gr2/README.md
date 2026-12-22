@@ -11,7 +11,13 @@ gr2 --version
 
 `--compile-bytecode` writes the `.pyc` files at install time; without it uv leaves them to the first `gr2` call, which then takes about a third of a second longer. pip compiles at install on its own.
 
-Without uv, a venv and pip do the same:
+Without uv, a venv and pip do the same. On Debian or Ubuntu, `python3 -m venv` fails until the venv module is installed, so install it first:
+
+```bash
+sudo apt install python3-venv    # Debian/Ubuntu only; if it still fails, install the versioned one it names, e.g. python3.12-venv
+```
+
+Then:
 
 ```bash
 python3 -m venv ~/gr2-venv && source ~/gr2-venv/bin/activate
@@ -35,28 +41,46 @@ mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review
 
 ## First five minutes
 
-Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. Put two clones side by side in one folder, say `~/ws/repo-a` and `~/ws/repo-b`.
+Every command below was run, in this order, in a clean virtualenv against a throwaway workspace of two repositories. You need two git repositories of your own, each with a remote you can push to. Clone both into one new folder, `~/ws` here; gr2 calls each one a **member** of the workspace, and the folder that holds them the **workspace**:
 
-```bash
-cd ~/ws
-gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
-gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
-gr2 workspace status ~/ws               # what kind of workspace this is
-gr2 store init ~/ws                     # the workspace snapshot store (needed before review)
-gr2 store commit -m "first snapshot"    # record the workspace once; lanes start from a recorded snapshot
-gr2 footprint ~/ws                      # part of what gr2 wrote here (partial); writes nothing
+```text
+mkdir ~/ws
+git clone <your-repo-a-url> ~/ws/repo-a
+git clone <your-repo-b-url> ~/ws/repo-b
 ```
 
-`store commit` reads the workspace from the current directory, which is why the walk starts with `cd ~/ws`; from anywhere else, name it: `gr2 store commit -C ~/ws -m "..."`. It prints nothing on success; each repo it records for the first time gets one note on stderr.
+gr2 makes commits in your name, so git needs an identity. On a machine where `git config user.name` prints nothing, set one for this shell (no global setting changes):
 
-A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
+```text
+export GIT_AUTHOR_NAME="Your Name" GIT_AUTHOR_EMAIL="you@example.com"
+export GIT_COMMITTER_NAME="Your Name" GIT_COMMITTER_EMAIL="you@example.com"
+```
 
-A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other:
+**Before `gr2 workspace init`, push each repository's current commit to its remote.** gr2 records each member at the commit it is on, and later steps (lanes, the store, review) fetch that commit from the remote. A commit that exists only in your local clone makes them fail, one after another. `git status` in each repo should not say "Your branch is ahead", and a branch with no upstream needs `git push -u origin <branch>` first.
+
+The **store** is gr2's record of the workspace: which commit each member is at. Lanes and reviews start from a recorded snapshot, so the walk records one. Each command names the workspace folder, so you can run them from anywhere:
+
+```bash
+gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
+gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit (a worker; see below)
+gr2 workspace status ~/ws               # what kind of workspace this is
+gr2 store init ~/ws                     # the workspace snapshot store (needed before review)
+gr2 store commit -C ~/ws -m "first snapshot"   # record the workspace once; lanes start from a recorded snapshot
+gr2 footprint ~/ws                      # optional: lists part of what gr2 wrote here; writes nothing
+```
+
+`store commit` prints nothing on success; each repo it records for the first time gets one note on stderr. `store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
+
+You can skip this paragraph for now. A full-mode workspace starts in a new directory and clones its members itself, so it does not follow the steps above: see [Full mode: one root, two desks](#full-mode-one-root-two-desks) below. A store keeps the mode it was made with: `--mode` on an existing store that declares another mode is refused (exit 4).
+
+A **unit** is one worker — you, or one agent — and `default` is created for you. A **lane** is one piece of work spanning repos, with its own clones, so two lanes never step on each other. A lane always holds every member of the recorded workspace: `--repos` can be left out, and if you give it, it must name them all (here `repo-a,repo-b`); a subset is refused.
 
 ```bash
 gr2 lane create ~/ws default feat-x --repos repo-a,repo-b --branch feat/x
 gr2 lane enter  ~/ws default feat-x --actor human:you
 ```
+
+`--actor` is a label of the form `<kind>:<name>`, such as `human:alice` or `agent:builder`; replace `you` with your own name. Without it, `lane enter` uses `GR2_ACTOR`, then `human:<your git user.name>` at a terminal.
 
 `lane create` prints the lane's record, then, per repo, the absolute directory you work in (`lane enter` prints the same directories as `repo_paths`):
 
@@ -70,10 +94,11 @@ Edit there — not in your original clones. Stage and commit across the lane's r
 
 ```bash
 gr2 add . --repo-path ~/ws/agents/default/lanes/feat-x/repo-a
+gr2 add . --repo-path ~/ws/agents/default/lanes/feat-x/repo-b
 gr2 commit -m "my change" --workspace-root ~/ws --owner-unit default
 ```
 
-`commit` with the lane flags commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object:
+`commit` with the lane flags acts on the unit's current lane, the one `lane enter` entered (`--lane <name>` names another), and commits every lane repo that has staged changes and names the repos it skipped. If every repo was skipped it exits non-zero with one sentence naming where it looked — and, when it can see them, where your staged changes actually are. Run one command across every lane repo, then turn the lane into one reviewable object. The `gr:<sha>` it prints names the whole change, across both repos, as one review; after `lane push` below, a reviewer opens it with `gr2 review open-project ~/ws gr:<sha> <owner_unit> <lane_name> --enter`, where `<owner_unit>` is the reviewer's own unit (`default` here) and `<lane_name>` is a new lane for the review, one not yet in use, such as `review-feat-x`. Add `--allow-local` when the remotes are local paths rather than `https://github.com/<owner>/<repo>`. `gr2 review --help` lists the steps that land a reviewed change:
 
 ```bash
 gr2 exec run ~/ws default --actor human:you -- git status --short   # one command, every lane repo
@@ -85,7 +110,16 @@ gr2 lane list ~/ws                                         # each lane: removabl
 gr2 lane remove ~/ws default feat-x                        # end it: its clones and record go
 ```
 
-`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` and `lane exit` require `--actor`. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
+`lane remove` refuses while the lane is entered or leased, or was made by `lane bind`, while any of its repos holds uncommitted work, a stash, or a commit no remote has (on any branch or tag), or while its checkout holds anything that is not one of its repos; it names each one and removes nothing. `exec run` runs whatever follows `--` in each lane repo, with your own `PATH`: a test runner works there only if it is installed where your shell finds it. `review create-project` refuses a lane repo holding any uncommitted or untracked file, so whatever a command leaves behind (`__pycache__/` after a pytest run, say) has to be in the repo's `.gitignore`. `exec run` requires `--actor`; `lane enter` and `lane exit` fall back to `GR2_ACTOR`, then `human:<your git user.name>` at a terminal. Every group and verb takes `--help` or `-h`, and a bare group prints its help. `gr2 --help` lists the everyday commands; `gr2 help -a` adds the plumbing that scripts, CI and other gr2 verbs call, each of which still runs by its full name.
+
+gr2 has no verb that throws away ONE lane's uncommitted work. `gr2 sync run ~/ws --dirty discard` discards the uncommitted work in every lane and shared repo of the workspace at once (and refreshes the repo caches), so use it only when that is what you want. To discard one lane, reset each of its repos with git, then run `lane exit` and `lane remove` as above (which still refuses a stash or a commit no remote has). This deletes the changes and any new untracked files for good:
+
+```text
+git -C ~/ws/agents/default/lanes/feat-x/repo-a reset --hard
+git -C ~/ws/agents/default/lanes/feat-x/repo-a clean -fd
+git -C ~/ws/agents/default/lanes/feat-x/repo-b reset --hard
+git -C ~/ws/agents/default/lanes/feat-x/repo-b clean -fd
+```
 
 ## Full mode: one root, two desks
 
@@ -152,6 +186,7 @@ Alpha 2 is a working local workspace layer. Verified by running the walk above:
 
 Not there yet:
 
+- No gr2 verb discards one lane's uncommitted work yet; `sync run --dirty discard` discards all of them at once, and the git lines under the lane walk do one by hand. A lane commit that was never pushed still blocks `lane remove`.
 - The full walk with **remote** PRs (`gr2 push`, `gr2 pr create`) is documented in `--help` but was not exercised in a clean environment for this README; treat those two as alpha.
 - `gr2 --help` and some verb output still say "prototype" in places; the wording is being cleaned up as verbs land.
 - The Rust `gr` (gr1) still owns `spawn`, `fleet`, and `manifest` until their gr2 ports land. Everything else — workspace sync, lanes, the multi-repo slice, its review — is gr2's job; if a verb is missing or wrong there, that is a bug worth reporting, not a reason to reach for gr1.
@@ -193,6 +228,8 @@ The everyday commands, what `gr2 --help` shows. `gr2 help <command>` prints any 
 
 | Group | Verbs |
 |---|---|
+| `workspace` | init, materialize, status |
+| `exec` | run |
 | (top level) | branch, add, commit, push, status, update, footprint |
 | `lane` | create, enter, exit, list, push, remove |
 | `store` | init, add, commit, check, push, status, materialize |
@@ -208,14 +245,14 @@ What scripts, CI and other gr2 verbs call. These are hidden from `gr2 --help`, l
 | Group | Verbs |
 |---|---|
 | (top level) | change, plan, apply, prune, checkout, pull, follow, pin, promote, record |
-| `workspace` | init, init-from-topology, materialize, status, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
+| `workspace` | init-from-topology, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
 | `spec` | show, validate |
 | `lane` | show, resolve, bind, lease |
 | `sync` | wait |
 | `pr` | checks |
 | `review` | check, checkout-pr, read-pr, verify, repin, create-project, stamps, merged, blockers, list |
 | `store` | log, diff, checkout, migrate, migrate-reviews |
-| `exec` | status, run |
+| `exec` | status |
 | `repo` | status, projection-run |
 | `hooks` | trust, revoke, status, show, run |
 | `proto` | json |
@@ -322,6 +359,32 @@ gr2 review verify gr:<full-review-id>
 gr2 review open gr:<full-review-id> --lane-dir /absolute/fresh-review
 ```
 
+Declare what is true of each member's repository when the review is pinned:
+`gr2 review pin <workspace> --visibility <member>=public|private`, once per member (or each
+row's `visibility` field in `--rows-json`). A member with no declaration reads public, so
+declare `private` for every private repository, including in a review of one member, where
+nothing refuses an undeclared member. Publish refuses `visibility_mismatch` for a review of
+several members with any member undeclared, because the review names every member and goes
+only where every member may be seen. A private member publishes only to a private or
+host-local remote (an absolute path, or a `file://` URL with no host); a target that is no
+member's remote and is not host-local reads public. If a private member is refused because
+the target is public, the fix is a different target, not a different declaration.
+
+A pinned review is also committed into the workspace's own tree, so pushing the workspace
+carries it. `gr2 store push` and the workspace's pre-push hook (a plain `git push` of the
+branch) apply the same target rule to every review record in the history being pushed: a
+record that names a private member is refused (`visibility_mismatch`, exit 2) when the target
+reads public, and a record that cannot be read is refused too. A full-mode store also commits
+each member's unpushed commits into the same tree (`.grip/fields/<member>/layers/<pin>`), so the
+same push carries them: a layer of a member that no review record in the pushed history names
+is refused when the target is not host-local, and a member a record does name is judged by that
+record. A first push to a host-local
+target (`gr2 store push --to <path>`) goes. To push to an address you know is private, declare
+it in the workspace's `grip.toml`: `[store]` with `visibility = "private"` and `origin = "<the
+address>"`. The line is honoured only for that exact address, and gr2 does not check the
+host; the declaration is your claim. `git push --no-verify`, a clone where the hook is not
+installed, and `git push --mirror` from a workspace without the hook are outside this check.
+
 The root defaults to the current workspace. Use `-C /absolute/workspace` to override
 it. Transport requires an independently supplied full 40-character lowercase
 review ID and an explicit HTTPS URL or absolute local remote path. It does not
@@ -396,8 +459,9 @@ The read JSON contains `status`, `record_id` (the head's record-set blob id or
 null), `snapshot_oid`, `head`, `member_key`, `records`, and `reason`. Each
 observation retains its fields and adds a SHA-256 `observation_id`.
 
-A review over several members is checked as one set. `gr2 check set <workspace> <review> -- <command>`
-reconstructs every member at its pinned head side by side (`GR2_SET_ROOT`, `GR2_REVIEW_ID` and `GR2_SET_MEMBERS`
+A review over several members is checked as one set. `gr2 check set <workspace> <review> -- <command>` takes the
+`gr:<sha>` that `gr2 review pin` prints, not the project id from `review create-project` (that one is refused as
+`project_review_not_checked`). It reconstructs every member at its pinned head side by side (`GR2_SET_ROOT`, `GR2_REVIEW_ID` and `GR2_SET_MEMBERS`
 name them), runs the command once, and publishes one `set` observation per member remote, carrying the review and the
 identity of the set. With no `--check`, `gr2 review merge` on a multi-member review requires that record AND each
 member's `test` at its head: a member whose recorded `test` is red is refused and nothing lands, and a member with no

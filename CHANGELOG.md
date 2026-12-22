@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a13]` below.
+Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a14]` below.
 
 ### Added
 
@@ -49,6 +49,49 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   regardless of branch, and `--repo manifest` now selects the manifest. A
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
+
+## [gr2 2.0.0a14] - 2026-12-22
+
+### Added
+
+- **`store push` and the pre-push hook refuse a private member's review record to a target that reads public.**
+  Every review record in the pushed history is read, and the push is refused (`visibility_mismatch`, exit 2) when a
+  record names a private member and the target reads public. A workspace can declare one private address in `[store]`.
+- **`store push` and the pre-push hook refuse the layers of a member no review record names, to a target that reads public.** A full-mode store keeps a member's unpushed commits in the workspace tree as `.grip/fields/<member>/layers/<pin>`. After the review-record check, a layer whose member no record in the pushed history names is refused (`visibility_mismatch`, exit 2) when the target is not host-local, unless the workspace's `[store]` declaration names that address; a member a record does name is judged by that record. A host-local target and a store with no layers push as before.
+
+### Changed
+
+- **`review stamp` makes the same visibility check as `review publish`**, for every member remote, before it writes
+  the approval ref, and refuses with `visibility_mismatch` naming the member. A review whose members mix public and
+  private cannot be stamped, nor can a review of several members where one declares no visibility.
+
+- `check set`, with or without `--at-remote-heads`, refuses a project review id as `project_review_not_checked`
+  and names `gr2 review pin`.
+
+- `gr2 --help` lists `workspace` and `exec` first. Several setup and migration verbs under `workspace`, and
+  `exec status`, are hidden from help and still run.
+
+- The workspace repo cache fetches branches, tags and gr2's own refs, no longer every ref the host keeps (for
+  example `refs/pull/*`). Review caches still fetch every ref.
+
+- `review` commands refuse an empty review id as `invalid_id`.
+
+### Fixed
+
+- **A lane keeps its commits when the workspace cache drops them.** A lane or member clone made from
+  the workspace cache used to borrow the cache's objects through an alternates file, so when a refresh pruned a
+  branch and a gc removed its commit, the lane lost that commit and failed `git fsck` (grip#1731). Clones are now
+  seeded by a local clone of the cache: git hardlinks the object files, so the clone owns every object it holds and
+  shares disk with the cache, and each seeded pack is marked `.keep` so a gc in the clone leaves it shared. A clone
+  made before this change that still borrows from its declared cache is reused as it is.
+- **`store materialize` no longer prints "No url found for submodule path" on a root with no `.gitmodules`.** A root whose members are committed as gitlinks with no `.gitmodules` (a cloned tutorial root) reached `git submodule init`, and git printed one failure line per member on a materialize that succeeded. Registration now runs only where the root carries a `.gitmodules` to register from; the next `store commit` writes the file and registers.
+- **`store push` into an empty root sets the branch a clone checks out** when the root is a bare repository on this
+  machine; for any other address it names the mismatch and how to fix it.
+- **`review open-project` opens on a workspace whose members are checked out on `main`.** The review lane gets its
+  own branch, `review/<lane_name>`, at the reviewed head.
+- **A refused `review open-project` cleans up after itself.** Every member is checked before any is cloned, and a
+  failure after the lane is created removes what that call wrote. A failure while cloning, or while naming a
+  clone's branch, still returns `partial` and can leave clones behind.
 
 ## [gr2 2.0.0a13] - 2026-12-15
 

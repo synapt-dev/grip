@@ -29,6 +29,7 @@ from . import names as name_rules
 from . import next_steps
 from . import root_compose
 from . import store_hooks
+from . import store_visibility
 from . import workspace_mode
 from .gitops import git, repo_dirty
 from .layout import FIELDS_DIR, MOVED_MARKER, grip_dir
@@ -3141,6 +3142,72 @@ def _rewound_record(root: Path, tip: str, rewound: list[dict[str, str]]) -> tupl
     return record, f"refs/dev.synapt.grip/rewound/{tip}"
 
 
+def _local_bare_path(root: Path, url: str) -> Path | None:
+    """The bare repository ``url`` names when git reaches it on this machine: a plain path (relative to the root, as
+    git reads it) or a file:// URL with no host or host localhost. None for any other URL, an scp-style address
+    (git reads "host:path" as ssh when the colon comes before the first slash), and a path that is not a bare
+    repository (a non-bare HEAD is its checked-out branch, which is not ours to move)."""
+    from urllib.parse import unquote
+    if url.startswith("file://"):
+        host, slash, rest = url[len("file://"):].partition("/")
+        if not slash or host not in ("", "localhost"):
+            return None
+        path = Path("/" + unquote(rest))
+    elif "://" in url:
+        return None
+    else:
+        colon, first_slash = url.find(":"), url.find("/")
+        if colon != -1 and (first_slash == -1 or colon < first_slash):
+            return None
+        path = Path(url).expanduser()
+        if not path.is_absolute():
+            path = root / path
+    bare = gitops.run_argv(["git", f"--git-dir={path}", "rev-parse", "--is-bare-repository"])
+    return path if bare.returncode == 0 and bare.stdout.strip() == "true" else None
+
+
+def _remote_had_no_refs(root: Path, leases: dict[str, str]) -> bool:
+    """True when origin held no ref at all before this push. The leases already read the branch and the shadow, so
+    the full listing runs only when both were absent, and a listing that fails counts as not empty (never acted on)."""
+    if any(leases.values()):
+        return False
+    listed = _store_git(root, "ls-remote", "origin", check=False)
+    return listed.returncode == 0 and not listed.stdout.strip()
+
+
+def _empty_root_head(root: Path, branch: str, notes: list[str]) -> str | None:
+    """After a first push into an EMPTY root: make a clone of it check out ``branch``.
+
+    git's push protocol never moves a remote's HEAD, and `git init --bare` points HEAD at its own default branch
+    (master unless init.defaultBranch says otherwise), so a store that pushed main left a root whose clone checks out
+    nothing and whose `store materialize` finds no grip.toml. A bare on this machine
+    (a path or file://) is set here, since it held no ref and nothing could depend on its HEAD. Any other URL is only
+    read, and a mismatch is named with the line that fixes it. Returns "set", "mismatch" or None; says what it did."""
+    url = _store_git(root, "remote", "get-url", "origin").stdout.strip()
+    want = f"refs/heads/{branch}"
+    local = _local_bare_path(root, url)
+    if local is not None:
+        current = gitops.run_argv(["git", f"--git-dir={local}", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+        if current == want:
+            return None
+        moved = gitops.run_argv(["git", f"--git-dir={local}", "symbolic-ref", "HEAD", want])
+        if moved.returncode:
+            notes.append(f"origin was empty and its HEAD names {current or 'nothing'}, not {want}; setting it failed "
+                         f"({moved.stderr.strip()[:200]}), so a clone checks out nothing until "
+                         f"`git --git-dir={shlex.quote(str(local))} symbolic-ref HEAD {shlex.quote(want)}` is run")
+            return "mismatch"
+        notes.append(f"origin was empty, so its HEAD now names {want} (it named {current or 'nothing'}); "
+                     f"a clone of it checks out {branch}")
+        return "set"
+    named = gitops.remote_head_branch(root, url)
+    if named == branch:
+        return None
+    notes.append(f"origin's HEAD names {('refs/heads/' + named) if named else 'no branch'}, not {want}, so a clone "
+                 f"of it checks out nothing; gr2 cannot set another host's HEAD. Set the default branch to {branch} "
+                 f"on the host (a bare repository you own: `git --git-dir=<its path> symbolic-ref HEAD {shlex.quote(want)}`)")
+    return "mismatch"
+
+
 def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, recurse: str = "check",
                        snapshot: bool = False, allow_rewind: list[str] | None = None,
                        notes: list[str] | None = None) -> dict[str, object]:
@@ -3184,6 +3251,11 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
     recorded = _root_origin_for_push(root, to)
     tip = _store_git(root, "rev-parse", "HEAD").stdout.strip()
     try:
+        # THE PRIVATE-RECORD CHECK, first, and inside this try so a refused first push takes the recorded origin back.
+        # It does not depend on the pre-push hook (`--recurse none` skips the hook). The rewound record this push may
+        # add shares the tip's tree and has the tip as its parent, so walking the tip's history covers it.
+        store_visibility.refuse_private_records(
+            root, [tip], _store_git(root, "remote", "get-url", "origin").stdout.strip(), first_push=recorded is not None)
         # A same-repo member under on-demand rides the root's ONE atomic push, as --atomic's members do.
         same_repo = _same_repo_member_refs(root, branch) if atomic or recurse == "on-demand" else []
         added = _ensure_shadow_fetch_line(root)
@@ -3194,6 +3266,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         # member clones, which hold both pins.
         leases = _leases(root, tip, [f"refs/heads/{branch}", _shadow_ref(root)])
         rewound = _member_rewinds(root, tip, leases[_shadow_ref(root)], list(allow_rewind or []))
+        was_empty = _remote_had_no_refs(root, leases)
         rewound_ref = _rewound_record(root, tip, rewound)
         if recurse == "on-demand":
             origin = _store_git(root, "remote", "get-url", "origin", check=False).stdout.strip()
@@ -3204,6 +3277,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
                                                 *([rewound_ref] if rewound_ref else [])],
                                          verify=recurse != "none", leases=leases,
                                          members=[(name, pin) for name, pin, _ in same_repo])
+        origin_head = _empty_root_head(root, branch, notes) if was_empty else None
         for ref in leases:
             _store_git(root, "update-ref", "-m", "store push: tracking", _tracking_ref(ref), tip)
         if shadow != tip:
@@ -3227,6 +3301,7 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         "member_refs": [{"name": name, "pin": pin, "ref": ref} for name, pin, ref in same_repo],
         "origin_recorded": recorded is not None,
         "landed_by_another": landed_by_another,
+        "origin_head": origin_head,
         "members": members,
         "recurse": recurse,
         "recursed": recursed,
@@ -3413,6 +3488,21 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
             raise NativeStoreRefusal("selected .gitinclude must be a regular blob", 4)
         if _store_git(root, "ls-tree", sha, "--", ".gitignore").stdout:
             raise NativeStoreRefusal("selected commit tracks generated .gitignore; resolve the declaration conflict before checkout", 4)
+    # Every member to clone has its cache and its pin BEFORE the root moves. A workspace cache narrows to branches,
+    # tags and gr2's own refs, so a pin held only by a host pull ref is fetched by sha here; a pin the cache still
+    # lacks refuses now, with nothing moved, instead of failing inside the member loop and leaving the workspace
+    # part-applied.
+    for member, path, exists in planned:
+        if exists:
+            continue
+        cache = grip_dir(root) / "cache" / "repos" / f"{member['name']}.git"
+        gitops.ensure_repo_cache(member["remote"], cache)
+        if not gitops.ensure_commit_in_cache(member["remote"], cache, member["pin"]):
+            raise NativeStoreRefusal(
+                f"{member['name']}: pin {member['pin'][:12]} is not in the repo cache {cache}, and its remote did not"
+                f" serve it by sha; nothing was moved. Push that commit to the member's remote, or remove {cache}"
+                f" so the next run seeds a fresh cache", 5,
+            )
     # Member planning precedes root movement. Later materialization failures may
     # leave a partially applied selected C, so preserve every existing directory.
     _store_git(root, "checkout", "--detach", sha)
@@ -3435,9 +3525,7 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
             if not exists:
                 from .clone_exec import materialize_lane_clone
 
-                cache = grip_dir(root) / "cache" / "repos" / f"{name}.git"
-                stage = "cache seeding"
-                gitops.ensure_repo_cache(member["remote"], cache)
+                cache = grip_dir(root) / "cache" / "repos" / f"{name}.git"  # seeded, with the pin, in planning
                 # Keep the existing cache and ordinary reference-clone owners.
                 stage = "clone materialization"
                 if path.exists():
@@ -3765,8 +3853,10 @@ def _native_store_materialize(root: Path) -> list[dict[str, str]]:
     _restore_root_files(root)
     # Registered only where the root's index holds the member's gitlink: init and every plain `git submodule` verb
     # match paths against the index, and registering a path the index lacks would only fail the verb after its work
-    # was done.
-    if not full and not has_foreign_gitmodules(root):
+    # was done. And only where the root carries a `.gitmodules` at all: init registers each member from that file, so a
+    # root whose members are bare gitlinks (none committed) has nothing to register from and git would print "No url
+    # found" once per member on a materialize that succeeded. The next `store commit` writes the file and registers.
+    if not full and not has_foreign_gitmodules(root) and (root / ".gitmodules").is_file():
         _register_submodules(root, [m["path"] for m in members
                                     if _store_git(root, "ls-files", "-s", "--", m["path"]).stdout.startswith("160000 ")])
     return materialized
@@ -3937,6 +4027,7 @@ _STORE_JSON_SHAPES: dict[str, tuple[str, ...]] = {
         ".member_refs[].ref",
         ".origin_recorded  bool",
         ".landed_by_another  bool",
+        ".origin_head",
         ".members[].name",
         ".members[].pin",
         ".members[].upstream",

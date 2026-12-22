@@ -1,5 +1,7 @@
 """Two crashes become named refusals, in text and under --json: `review repin` on a frozen dir that is
-missing or incomplete, and a review id that carries a NUL byte (refused before it reaches the filesystem)."""
+missing or incomplete, and a review id that carries a NUL byte (refused before it reaches the filesystem).
+An EMPTY id ('', spaces, or a bare 'gr:') is refused the same way: a codelab that captured a refused bind's
+output into ID=$(...) passed '' on, and verify answered "No review  is pinned", pointing away from the cause."""
 
 from __future__ import annotations
 
@@ -51,3 +53,25 @@ def test_a_nul_in_the_id_is_a_json_invalid_id_for_every_id_reader(two_member_ws:
         code, out, err = _run("review", verb, str(two_member_ws), NUL_ID, "--json")
         assert code == 2, (verb, out + err)
         assert "NUL" in _one_refusal(code, out, "invalid_id")["message"], verb
+
+
+EMPTY_IDS = ("", "   ", "gr:")
+
+
+def test_an_empty_id_is_a_json_invalid_id_for_every_id_reader(two_member_ws: Path) -> None:
+    assert _run("store", "init", str(two_member_ws))[0] == 0
+    for empty in EMPTY_IDS:
+        for verb in ("show", "verify", "open"):
+            code, out, err = _run("review", verb, str(two_member_ws), empty, "--json")
+            assert code == 2, (verb, repr(empty), out + err)
+            message = _one_refusal(code, out, "invalid_id")["message"]
+            assert "empty" in message, (verb, repr(empty), message)
+            assert "No review  is pinned" not in out + err, (verb, repr(empty), out + err)
+
+
+def test_an_empty_id_is_a_named_text_refusal(two_member_ws: Path) -> None:
+    assert _run("store", "init", str(two_member_ws))[0] == 0
+    code, out, err = _run("review", "verify", str(two_member_ws), "")
+    assert (code, out) == (2, ""), out + err
+    assert err.startswith("refused: invalid_id: "), err
+    assert "empty" in err and "gr:<sha>" in err, err

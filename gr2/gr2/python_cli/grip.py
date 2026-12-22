@@ -1784,7 +1784,7 @@ def _reader_clone(remote: str, base: str, range_text: str, lane_dir: Path) -> di
     from . import review_ephemeral
     mirror = review_ephemeral.review_cache_root() / f"{review_ephemeral.mirror_basename(remote)}.git"
     try:
-        gitops.ensure_repo_cache(remote, mirror)
+        gitops.ensure_repo_cache(remote, mirror, full_mirror=True)
     except (SystemExit, OSError):  # a refresh that failed, or a cache root that cannot be written (or a full disk)
         return None
     # Objects are named by their content, so a mirror that carries the base serves the right bytes
@@ -2415,13 +2415,6 @@ def _refuse_visibility_mismatch(states: dict[str, dict[str, str]], destination: 
     when it is host-local (an absolute path, or a file:// URL with no host); any other form may be seen by others,
     so reads public. A public target with any private member refuses, before anything is pushed; public content in a
     private target is no leak."""
-    from .review import ReviewError, canonical_source_identity
-
-    def identity(remote: str) -> str:
-        try:
-            return canonical_source_identity(remote, allow_local=True)
-        except ReviewError:
-            return remote
     undeclared = sorted(key for key, f in states.items() if not f.get("visibility"))
     if undeclared and len(states) > 1:
         raise GripReviewRefused("visibility_mismatch", undeclared[0],
@@ -2429,6 +2422,22 @@ def _refuse_visibility_mismatch(states: dict[str, dict[str, str]], destination: 
                                 f"{', '.join(map(repr, undeclared))}, pin again with "
                                 + " ".join(f"--visibility {k}=public|private" for k in undeclared)
                                 + " (gr2 review pin), or give the row's 'visibility' field in --rows-json")
+    refusal = visibility_target_refusal(states, destination)
+    if refusal:
+        raise GripReviewRefused("visibility_mismatch", refusal[0], refusal[1])
+
+
+def visibility_target_refusal(states: dict[str, dict[str, str]], destination: str) -> tuple[str, str] | None:
+    """The target half of the rule, alone: (member, why) for the first private member the target may not see, else
+    None. An undeclared member never refuses here (it reads public, and public content in any target is no leak), so a
+    caller that checks records already written, which can no longer be declared, uses this half and not the whole."""
+    from .review import ReviewError, canonical_source_identity
+
+    def identity(remote: str) -> str:
+        try:
+            return canonical_source_identity(remote, allow_local=True)
+        except ReviewError:
+            return remote
     target = identity(destination)
     owners = [f for f in states.values() if identity(f["remote"]) == target]
     if owners:
@@ -2441,10 +2450,11 @@ def _refuse_visibility_mismatch(states: dict[str, dict[str, str]], destination: 
         why = (f"the target {destination!r} matches no member; "
                + ("host-local; read as private" if host_local else "not host-local; read as public"))
     if shown == "private":
-        return
+        return None
     for key, fields in sorted(states.items()):
         if fields.get("visibility") == "private":
-            raise GripReviewRefused("visibility_mismatch", key, f"{key!r} is private but {why}")
+            return key, f"{key!r} is private but {why}"
+    return None
 
 
 _LS_REMOTE_ROW = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\t.+")

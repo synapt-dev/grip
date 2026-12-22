@@ -95,25 +95,25 @@ flag  config show --overlay-dir <str> (hidden:config)                 stable
 flag  config show --strict (hidden:config)                            stable
 verb  config show (hidden:config)                                     stable
 # exec run
-arg   exec run command <str> (hidden:exec)                            stable
-arg   exec run owner_unit <str> (hidden:exec)                         stable
-arg   exec run workspace_root <str> (hidden:exec)                     stable
-flag  exec run --actor <str> (hidden:exec)                            stable
-flag  exec run --json (hidden:exec)                                   stable
-flag  exec run --lane <str> (hidden:exec)                             stable
-flag  exec run --repos <str> (hidden:exec)                            stable
-flag  exec run --root/-C <str> (hidden:exec)                          stable
-flag  exec run --ttl-seconds <str> (hidden:exec)                      stable
-verb  exec run (hidden:exec)                                          stable
+arg   exec run command <str>                                          stable
+arg   exec run owner_unit <str>                                       stable
+arg   exec run workspace_root <str>                                   stable
+flag  exec run --actor <str>                                          stable
+flag  exec run --json                                                 stable
+flag  exec run --lane <str>                                           stable
+flag  exec run --repos <str>                                          stable
+flag  exec run --root/-C <str>                                        stable
+flag  exec run --ttl-seconds <str>                                    stable
+verb  exec run                                                        stable
 # exec status
-arg   exec status lane_name <str> (hidden:exec)                       stable
-arg   exec status owner_unit <str> (hidden:exec)                      stable
-arg   exec status workspace_root <str> (hidden:exec)                  stable
-flag  exec status --actor <str> (hidden:exec)                         stable
-flag  exec status --json (hidden:exec)                                stable
-flag  exec status --repos <str> (hidden:exec)                         stable
-flag  exec status --root/-C <str> (hidden:exec)                       stable
-verb  exec status (hidden:exec)                                       stable
+arg   exec status lane_name <str> (hidden)                            stable
+arg   exec status owner_unit <str> (hidden)                           stable
+arg   exec status workspace_root <str> (hidden)                       stable
+flag  exec status --actor <str> (hidden)                              stable
+flag  exec status --json (hidden)                                     stable
+flag  exec status --repos <str> (hidden)                              stable
+flag  exec status --root/-C <str> (hidden)                            stable
+verb  exec status (hidden)                                            stable
 # follow
 arg   follow member <str> (hidden)                                    stable
 flag  follow --record <str> (hidden)                                  stable
@@ -234,6 +234,7 @@ json  grip push .members[].pin                                        stable
 json  grip push .members[].state  enum(upstream,layer,unchecked)      stable
 json  grip push .members[].upstream                                   stable
 json  grip push .notes[]                                              stable
+json  grip push .origin_head                                          stable
 json  grip push .origin_recorded  bool                                stable
 json  grip push .recurse  enum(check,on-demand,none)                  stable
 json  grip push .recursed[].action  enum(same-repo,covered,pushed)    stable
@@ -936,6 +937,7 @@ json  store push .members[].pin                                       stable
 json  store push .members[].state  enum(upstream,layer,unchecked)     stable
 json  store push .members[].upstream                                  stable
 json  store push .notes[]                                             stable
+json  store push .origin_head                                         stable
 json  store push .origin_recorded  bool                               stable
 json  store push .recurse  enum(check,on-demand,none)                 stable
 json  store push .recursed[].action  enum(same-repo,covered,pushed)   stable
@@ -1014,63 +1016,63 @@ flag  update --remote <str>                                           stable
 flag  update --repo-path <str>                                        stable
 verb  update                                                          stable
 # workspace bootstrap-gr1
-arg   workspace bootstrap-gr1 workspace_root <str> (hidden:workspace) stable
-flag  workspace bootstrap-gr1 --expected-current-spec-sha256 <str> (hidden:workspace) stable
-flag  workspace bootstrap-gr1 --expected-spec-sha256 <str> (hidden:workspace) stable
-flag  workspace bootstrap-gr1 --json (hidden:workspace)               stable
-flag  workspace bootstrap-gr1 --receipt <str> (hidden:workspace)      stable
-flag  workspace bootstrap-gr1 --regenerate (hidden:workspace)         stable
-flag  workspace bootstrap-gr1 --rollback-receipt <str> (hidden:workspace) stable
-flag  workspace bootstrap-gr1 --unit <str> (hidden:workspace)         stable
-verb  workspace bootstrap-gr1 (hidden:workspace)                      stable
+arg   workspace bootstrap-gr1 workspace_root <str> (hidden)           stable
+flag  workspace bootstrap-gr1 --expected-current-spec-sha256 <str> (hidden) stable
+flag  workspace bootstrap-gr1 --expected-spec-sha256 <str> (hidden)   stable
+flag  workspace bootstrap-gr1 --json (hidden)                         stable
+flag  workspace bootstrap-gr1 --receipt <str> (hidden)                stable
+flag  workspace bootstrap-gr1 --regenerate (hidden)                   stable
+flag  workspace bootstrap-gr1 --rollback-receipt <str> (hidden)       stable
+flag  workspace bootstrap-gr1 --unit <str> (hidden)                   stable
+verb  workspace bootstrap-gr1 (hidden)                                stable
 # workspace convert-clone
-arg   workspace convert-clone path <str> (hidden:workspace)           stable
-flag  workspace convert-clone --json (hidden:workspace)               stable
-verb  workspace convert-clone (hidden:workspace)                      stable
+arg   workspace convert-clone path <str> (hidden)                     stable
+flag  workspace convert-clone --json (hidden)                         stable
+verb  workspace convert-clone (hidden)                                stable
 # workspace detect-gr1
-arg   workspace detect-gr1 workspace_root <str> (hidden:workspace)    stable
-flag  workspace detect-gr1 --json (hidden:workspace)                  stable
-verb  workspace detect-gr1 (hidden:workspace)                         stable
+arg   workspace detect-gr1 workspace_root <str> (hidden)              stable
+flag  workspace detect-gr1 --json (hidden)                            stable
+verb  workspace detect-gr1 (hidden)                                   stable
 # workspace gitinclude
-arg   workspace gitinclude workspace_root <str> (hidden:workspace)    stable
-flag  workspace gitinclude --check (hidden:workspace)                 stable
-flag  workspace gitinclude --json (hidden:workspace)                  stable
-verb  workspace gitinclude (hidden:workspace)                         stable
+arg   workspace gitinclude workspace_root <str> (hidden)              stable
+flag  workspace gitinclude --check (hidden)                           stable
+flag  workspace gitinclude --json (hidden)                            stable
+verb  workspace gitinclude (hidden)                                   stable
 # workspace init
-arg   workspace init workspace_root <str> (hidden:workspace)          stable
-flag  workspace init --default-unit <str> (hidden:workspace)          stable
-flag  workspace init --from-superproject (hidden:workspace)           stable
-flag  workspace init --json (hidden:workspace)                        stable
-verb  workspace init (hidden:workspace)                               stable
+arg   workspace init workspace_root <str>                             stable
+flag  workspace init --default-unit <str>                             stable
+flag  workspace init --from-superproject                              stable
+flag  workspace init --json                                           stable
+verb  workspace init                                                  stable
 # workspace init-from-topology
-arg   workspace init-from-topology workspace_root <str> (hidden:workspace) stable
-flag  workspace init-from-topology --default-unit <str> (hidden:workspace) stable
-flag  workspace init-from-topology --json (hidden:workspace)          stable
-verb  workspace init-from-topology (hidden:workspace)                 stable
+arg   workspace init-from-topology workspace_root <str> (hidden)      stable
+flag  workspace init-from-topology --default-unit <str> (hidden)      stable
+flag  workspace init-from-topology --json (hidden)                    stable
+verb  workspace init-from-topology (hidden)                           stable
 # workspace materialize
-arg   workspace materialize workspace_root <str> (hidden:workspace)   stable
-flag  workspace materialize --json (hidden:workspace)                 stable
-flag  workspace materialize --manual-hooks (hidden:workspace)         stable
-flag  workspace materialize --yes (hidden:workspace)                  stable
-verb  workspace materialize (hidden:workspace)                        stable
+arg   workspace materialize workspace_root <str>                      stable
+flag  workspace materialize --json                                    stable
+flag  workspace materialize --manual-hooks                            stable
+flag  workspace materialize --yes                                     stable
+verb  workspace materialize                                           stable
 # workspace migrate-gr1
-arg   workspace migrate-gr1 workspace_root <str> (hidden:workspace)   stable
-flag  workspace migrate-gr1 --apply (hidden:workspace)                stable
-flag  workspace migrate-gr1 --force (hidden:workspace)                stable
-flag  workspace migrate-gr1 --json (hidden:workspace)                 stable
-flag  workspace migrate-gr1 --unit <str> (hidden:workspace)           stable
-verb  workspace migrate-gr1 (hidden:workspace)                        stable
+arg   workspace migrate-gr1 workspace_root <str> (hidden)             stable
+flag  workspace migrate-gr1 --apply (hidden)                          stable
+flag  workspace migrate-gr1 --force (hidden)                          stable
+flag  workspace migrate-gr1 --json (hidden)                           stable
+flag  workspace migrate-gr1 --unit <str> (hidden)                     stable
+verb  workspace migrate-gr1 (hidden)                                  stable
 # workspace migrate-lane-state
-arg   workspace migrate-lane-state workspace_root <str> (hidden:workspace) stable
-flag  workspace migrate-lane-state --json (hidden:workspace)          stable
-flag  workspace migrate-lane-state --receipt <str> (hidden:workspace) stable
-verb  workspace migrate-lane-state (hidden:workspace)                 stable
+arg   workspace migrate-lane-state workspace_root <str> (hidden)      stable
+flag  workspace migrate-lane-state --json (hidden)                    stable
+flag  workspace migrate-lane-state --receipt <str> (hidden)           stable
+verb  workspace migrate-lane-state (hidden)                           stable
 # workspace retire-gr1
-arg   workspace retire-gr1 workspace_root <str> (hidden:workspace)    stable
-flag  workspace retire-gr1 --break-gr1-spawn (hidden:workspace)       stable
-flag  workspace retire-gr1 --json (hidden:workspace)                  stable
-verb  workspace retire-gr1 (hidden:workspace)                         stable
+arg   workspace retire-gr1 workspace_root <str> (hidden)              stable
+flag  workspace retire-gr1 --break-gr1-spawn (hidden)                 stable
+flag  workspace retire-gr1 --json (hidden)                            stable
+verb  workspace retire-gr1 (hidden)                                   stable
 # workspace status
-arg   workspace status workspace_root <str> (hidden:workspace)        stable
-flag  workspace status --json (hidden:workspace)                      stable
-verb  workspace status (hidden:workspace)                             stable
+arg   workspace status workspace_root <str>                           stable
+flag  workspace status --json                                         stable
+verb  workspace status                                                stable

@@ -424,7 +424,10 @@ def test_deleting_malformed_spec_translation_recreates_parser_exception(tmp_path
         )
 
 
-def test_deleting_workspace_boundary_recreates_unknown_key_clone_side_effect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deleting_workspace_boundary_still_refuses_unknown_key_before_any_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the workspace boundary deleted, an unknown key used to clone and then die in the lane create
+    (SystemExit "unknown repos for lane", clone left on disk). The lane checks now run before any clone, so
+    the same input refuses as an outcome and leaves no clone: the lane validate pass is a second wall."""
     workspace, sources, _home, current = _world(tmp_path)
     from gr2.python_cli import grip, project_review
 
@@ -434,13 +437,15 @@ def test_deleting_workspace_boundary_recreates_unknown_key_clone_side_effect(tmp
     spec = project_review.make_spec(workspace, [pin])
     monkeypatch.setattr(project_review, "_validate_workspace_repository_boundary", lambda **_kwargs: None)
 
-    with pytest.raises(SystemExit, match="unknown repos for lane: grip"):
-        project_review.open_project_review(
-            workspace=workspace, owner_unit="atlas", lane_name="boundary-deleted", spec=spec,
-            sources={"grip": (alpha[0], alpha[2])}, allow_local=True,
-        )
+    outcome = project_review.open_project_review(
+        workspace=workspace, owner_unit="atlas", lane_name="boundary-deleted", spec=spec,
+        sources={"grip": (alpha[0], alpha[2])}, allow_local=True,
+    )
 
-    assert (workspace / "reviews" / "atlas" / "boundary-deleted" / "repos" / "grip" / ".git").is_dir()
+    assert outcome.status == "refused"
+    assert any("unknown repos for lane: grip" in failure.reason for failure in outcome.failures), outcome.failures
+    assert not any("not yet in use" in failure.reason for failure in outcome.failures), "the new-name hint is for a taken name only"
+    assert not (workspace / "reviews" / "atlas" / "boundary-deleted").exists()
     assert lanes.current_lane_file(workspace, "atlas").read_bytes() == current
 
 

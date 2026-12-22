@@ -39,7 +39,9 @@ def test_two_units_same_branch_use_cached_independent_visible_checkouts(tmp_path
         assert enter(ws, unit, 'feature') == str(repo)
         assert (repo/'.git').is_dir()
         assert _git(repo, 'branch', '--show-current') == 'same/branch'
-        assert (repo/'.git/objects/info/alternates').read_text().strip() == str(ws/'.grip/cache/repos/app.git/objects')
+        assert not (repo/'.git/objects/info/alternates').exists()  # seeded by hardlink, never borrowing (grip#1731)
+        cache_inodes = {p.stat().st_ino for p in (ws/'.grip/cache/repos/app.git/objects').rglob('*') if p.is_file()}
+        assert any(p.is_file() and p.stat().st_ino in cache_inodes for p in (repo/'.git/objects').rglob('*'))
         paths.append(repo)
     a, b = paths
     b_head = _git(b, 'rev-parse', 'HEAD')

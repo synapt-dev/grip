@@ -21,6 +21,7 @@ from test_open_project_review_lane_branch import (  # noqa: F401  (world is a fi
     _tree_digest,
     world,
 )
+from gr2.python_cli import grip, project_review  # noqa: E402
 
 
 def _sources(world: dict, tmp_path: Path, branches: dict[str, str]) -> Path:
@@ -128,3 +129,41 @@ def test_r3b_an_existing_member_dir_at_another_head_refuses_untouched_and_clones
     assert "status=refused" in refused.output and "status=partial" not in refused.output, refused.output
     assert _tree_digest(stale) == before, "the existing dir was touched"
     assert not _review_repo(world, "full-r3b", "repo-a").exists(), "member 1 was cloned before member 2 was checked"
+
+
+def test_a_member_clone_that_existed_before_survives_a_late_failure(world, tmp_path, monkeypatch):
+    """The undo removes only what this call wrote: a clone already there, and the files in it, stay."""
+    kept = _review_repo(world, "kept", "repo-a")
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    origin = world["lane_repos"]["repo-a"]
+    _git(kept.parent, "clone", "-q", "--no-local", str(origin), str(kept))
+    _git(kept, "checkout", "-q", "-B", "grip-review/open", world["heads"]["repo-a"])
+    _git(kept, "remote", "set-url", "origin", _git(origin, "remote", "get-url", "origin"))
+    (kept / "notes.txt").write_text("reviewer notes")
+    _enter_lane_fails(monkeypatch)
+    failed = _open(world, "kept", "--sources-json",
+                   _sources(world, tmp_path, {"repo-a": "feat/x", "repo-b": "feat/x"}))
+    assert "injected: enter_lane failed" in failed.output, failed.output
+    assert (kept / "notes.txt").read_text() == "reviewer notes"
+    assert not _review_repo(world, "kept", "repo-b").exists()
+
+
+def test_a_member_opened_at_an_override_head_passes_the_preflight(world, tmp_path):
+    """`materialize_heads` names another commit for one member (a carried range rebuilt with a new committer: same tree,
+    new sha). The preflight must compare the branch with that commit, not with the pin the review records."""
+    src = world["lane_repos"]["repo-b"]
+    pinned = world["heads"]["repo-b"]
+    rebuilt = _git(src, "commit-tree", f"{pinned}^{{tree}}", "-p", f"{pinned}^", "-m", "rebuilt")
+    assert rebuilt != pinned, "fixture check: the override is another commit"
+    _git(src, "branch", "rebuilt", rebuilt)
+    commit = world["id"].removeprefix("gr:")
+    pins = tuple(project_review.ProjectReviewPin(**row) for row in grip.read_project_review_commit(world["ws"], commit))
+    outcome = project_review.open_project_review(
+        workspace=world["ws"], owner_unit="default", lane_name="override",
+        spec=project_review.ProjectReviewSpec("gr2-project-review/v1", commit, pins),
+        sources={"repo-a": (world["lane_repos"]["repo-a"], "feat/x"), "repo-b": (src, "rebuilt")},
+        allow_local=True, materialize_heads={"repo-b": rebuilt},
+    )
+    assert outcome.status == "opened", outcome.failures
+    assert _git(_review_repo(world, "override", "repo-b"), "rev-parse", "HEAD") == rebuilt
+    assert _git(_review_repo(world, "override", "repo-a"), "rev-parse", "HEAD") == world["heads"]["repo-a"]

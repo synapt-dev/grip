@@ -87,15 +87,30 @@ def ws(tmp_path: Path, monkeypatch) -> Path:
     return root
 
 
+def _fill(line: str, out: dict[str, str]) -> str:
+    """The README's three placeholders, each taken from the output the README says it comes from. The walk's
+    remotes are local paths, so open-project also takes --allow-local, as the README says."""
+    if "gr:<sha>" in line:
+        line = line.replace("gr:<sha>", re.search(r"gr:[0-9a-f]{40}", out["review create-project"]).group(0))
+    if "gr:<id>" in line and "review pin" in out:
+        line = line.replace("gr:<id>", re.search(r"gr:[0-9a-f]{40}", out["review pin"]).group(0))
+    if "<review_root>" in line:
+        line = line.replace("<review_root>", re.search(r"review_root=(\S+)", out["review open-project"]).group(1))
+    if line.startswith("gr2 review open-project "):
+        line += " --allow-local"
+    return line
+
+
 def _run_block(block: str, root: Path, monkeypatch, out: dict[str, str]) -> int:
     """Each `gr2 ...` line of a README bash block, with ~/ws as the fixture root; stdout per verb goes into ``out``.
     Returns how many gr2 lines ran."""
     ran = 0
     for line in block.splitlines():
-        line = line.split("  #", 1)[0].strip()
+        line = line.strip()
         if not line:
             continue
         line = line.replace("~/ws", str(root))
+        line = _fill(line, out)
         if line.startswith("cd "):
             monkeypatch.chdir(line[3:].strip())
             continue
@@ -126,6 +141,7 @@ def _walk(ws: Path, tmp_path: Path, monkeypatch) -> dict[str, str]:
     git_bin = tmp_path / "path-git-only"
     git_bin.mkdir()
     (git_bin / "git").symlink_to(shutil.which("git"))
+    (git_bin / "true").symlink_to(shutil.which("true"))  # the README's stand-in for the reader's test command
     monkeypatch.setenv("PATH", str(git_bin))
     blocks = _blocks(_section())
     bash = [body for lang, body in blocks if lang == "bash"]
@@ -138,8 +154,8 @@ def _walk(ws: Path, tmp_path: Path, monkeypatch) -> dict[str, str]:
         if index == 2:
             # The README's "Edit there" step, between the lane block and the commit block: a commit that commits
             # nothing anywhere refuses, so the walk needs a change in a lane repo to stage.
-            lane_repo = Path(lane["lane create"].splitlines()[1].split(": ", 1)[1])
-            (lane_repo / "CHANGE").write_text("my change\n")
+            for row in lane["lane create"].splitlines()[1:]:
+                (Path(row.split(": ", 1)[1]) / "CHANGE").write_text("my change\n")
         ran += _run_block(body, ws, monkeypatch, lane)
         if index == 1:
             shown = [line.replace("~/ws", str(ws)) for line in printed[0].strip().splitlines()]
@@ -160,26 +176,45 @@ def _walk(ws: Path, tmp_path: Path, monkeypatch) -> dict[str, str]:
     return lane
 
 
-def test_the_readme_open_project_line_opens_the_walks_review(ws: Path, tmp_path: Path, monkeypatch) -> None:
-    """r1: after the walk, the README's inline open-project line, filled as the README says, opens the review.
+@pytest.mark.parametrize("readme", [README, README.parents[1] / "README.md"], ids=["gr2", "front page"])
+def test_command_blocks_paste_into_zsh(readme: Path) -> None:
+    """An interactive zsh, the default shell on a Mac, does not read ``#`` as a comment. A note after a command
+    hands the command its words (``gr2 workspace init ~/ws  # scans the folder; writes ...`` also runs ``writes``).
+    A note on its own line only prints an error, unless it holds shell syntax: the quote in ``# each repo's`` opens
+    a string that swallows the commands below it."""
+    blocks = [body for lang, body in _blocks(readme.read_text(encoding="utf-8")) if lang in ("bash", "sh")]
+    assert len(blocks) >= 10, "fixture check: the command blocks were found"
+    lines = [line.strip() for body in blocks for line in body.splitlines()]
+    assert [line for line in lines if re.search(r"\S\s+#", line)] == []
+    assert [line for line in lines if line.startswith("#") and re.search(r"[\"'`;&|<>$]", line)] == []
 
-    The walk's remotes are local paths, so the line takes --allow-local, as the README says it should. The lane name
-    is the README's own example. On grip dev 61768541 this refused: the review lane's branch label was "main", the
-    branch each member's clone has checked out."""
-    lane = _walk(ws, tmp_path, monkeypatch)
-    review_id = re.search(r"gr:[0-9a-f]{40}", lane["review create-project"]).group(0)
-    section = _section()
-    (line,) = re.findall(r"`(gr2 review open-project [^`]+)`", section)
-    example = re.search(r"`<lane_name>` is a new lane for the review, one not yet in use, such as `([^`]+)`", section)
-    assert example, "the README names an example review lane name"
-    assert "Add `--allow-local` when the remotes are local paths" in section
-    filled = (
-        line.replace("~/ws", str(ws)).replace("gr:<sha>", review_id)
-        .replace("<owner_unit>", "default").replace("<lane_name>", example.group(1))
-    ) + " --allow-local"
-    result = runner.invoke(app, shlex.split(filled)[1:], catch_exceptions=False)
-    assert result.exit_code == 0, result.output
-    assert f"status=opened lane={example.group(1)}" in result.output, result.output
+
+def test_the_readme_walk_lands_the_change_on_every_remote(ws: Path, tmp_path: Path, monkeypatch) -> None:
+    """A stranger who types the walk ends with their change on both remotes' main, not just in a lane."""
+    for name in ("repo-a", "repo-b"):
+        assert "CHANGE" not in _git(tmp_path / f"{name}.git", "ls-tree", "--name-only", "main").split()
+    _walk(ws, tmp_path, monkeypatch)
+    for name in ("repo-a", "repo-b"):
+        assert "CHANGE" in _git(tmp_path / f"{name}.git", "ls-tree", "--name-only", "main").split(), name
+
+
+def test_what_the_walk_says_about_its_interim_verbs_is_true() -> None:
+    listed = runner.invoke(app, ["help", "-a"], env={"COLUMNS": "200"})
+    assert listed.exit_code == 0, listed.output
+    assert "gr2 review create-project" in listed.output
+    for verb in ("gr2 review open-project", "gr2 review exit-gr"):
+        assert verb not in listed.output, f"{verb} is listed now: drop the README's note"
+    short = runner.invoke(app, ["review", "--help"], env={"COLUMNS": "200"})
+    for verb in ("create-project", "open-project", "exit-gr"):
+        assert verb not in short.output, f"review --help lists {verb} now: drop the README's note"
+    assert "are interim names" in _section()
+
+
+def test_the_walk_says_a_github_merge_needs_gh() -> None:
+    """The walk's remotes are local folders, which merge by push, so only the text can tell a reader with GitHub
+    remotes that `review merge` refuses without a signed-in gh."""
+    [para] = [p for p in _section().split("\n\n") if "**`review merge` merges into" in p]
+    assert "With GitHub remotes it needs the GitHub CLI, `gh`, installed and signed in (`gh auth login`)" in para
 
 
 def test_workspace_status_names_each_declared_repo_once_after_materialize(ws: Path, monkeypatch) -> None:
@@ -270,7 +305,7 @@ def test_the_readme_full_mode_walk_runs_across_two_desks(tmp_path: Path, monkeyp
     ran, edited = 0, []
     for body in blocks:
         for line in body.splitlines():
-            line = line.split("  #", 1)[0].strip()
+            line = line.strip()
             if not line:
                 continue
             for word, value in words.items():
@@ -303,21 +338,3 @@ def test_the_readme_full_mode_walk_runs_across_two_desks(tmp_path: Path, monkeyp
         web = (desk / "web" / "README").read_text()
         assert "api: first change\n" in api and "api: a change from desk B\n" in api, (desk, api)
         assert "web: a change\n" in web, (desk, web)
-
-
-def test_the_readme_open_project_line_runs_as_printed(tmp_path: Path) -> None:
-    # The lane walk names `gr2 review open-project` inline, not in a fenced block, so the walk above never runs it.
-    # A stranger walk found the printed line refused "--enter is required" (12-20). That check runs before the id is
-    # read, so the line is called as printed, placeholders filled, against an empty directory.
-    section = _section()
-    found = re.findall(r"`(gr2 review open-project [^`]+)`", section)
-    assert found, "fixture check: the section names gr2 review open-project in inline code"
-    for line in found:
-        filled = (
-            line.replace("~/ws", str(tmp_path))
-            .replace("gr:<sha>", "gr:" + "0" * 40)
-            .replace("<owner_unit>", "default")
-            .replace("<lane_name>", "feat-x")
-        )
-        result = runner.invoke(app, shlex.split(filled)[1:])
-        assert "--enter is required" not in result.output, f"the README's line {line!r} refuses as printed"

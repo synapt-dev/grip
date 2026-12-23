@@ -52,8 +52,10 @@ isolated lanes to work in, and one grouped review per slice. Install the alpha
 from PyPI (the package is `gitgrip`; the command is `gr2`):
 
 ```bash
-uv tool install --compile-bytecode --pre gitgrip     # or: pip install --pre gitgrip
+uv tool install --compile-bytecode --pre gitgrip
 ```
+
+Without uv: `pip install --pre gitgrip`.
 
 Start with [gr2/README.md](gr2/README.md) for the five-minute walk. Everything
 below installs the Rust gr1 `gr`.
@@ -104,12 +106,18 @@ git clone <your-repo-b-url> ~/ws/repo-b
 Each command below names the workspace folder, so you can run them from anywhere:
 
 ```bash
-gr2 workspace init ~/ws                 # scans the folder; writes .grip/workspace_spec.toml
-gr2 workspace materialize ~/ws --yes    # builds the .grip layout and a default unit
-gr2 workspace status ~/ws               # what kind of workspace this is
-gr2 store init ~/ws                     # the workspace snapshot store
-gr2 store commit -C ~/ws -m "first snapshot"   # record the workspace once; lanes start from a recorded snapshot
+gr2 workspace init ~/ws
+gr2 workspace materialize ~/ws --yes
+gr2 workspace status ~/ws
+gr2 store init ~/ws
+gr2 store commit -C ~/ws -m "first snapshot"
 ```
+
+- `workspace init` scans the folder and writes `.grip/workspace_spec.toml`.
+- `workspace materialize` builds the `.grip` layout and a default unit.
+- `workspace status` says what kind of workspace this is.
+- `store init` makes the workspace snapshot store.
+- `store commit` records the workspace once; lanes start from a recorded snapshot.
 
 `store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
 
@@ -643,14 +651,14 @@ gr tree remove feat/new-feature
 Each griptree records per-repo upstream defaults so repos can track different branches:
 
 ```bash
-# tree add sets branch tracking to each repo's configured upstream
+# tree add sets branch tracking to the upstream configured for each repo
 gr tree add feat/new-feature
 
 # Sync uses per-repo upstream when on the griptree base branch
 # and repairs missing upstream tracking automatically
 gr sync
 
-# Rebase onto each repo's configured upstream
+# Rebase onto the upstream configured for each repo
 gr rebase --upstream
 
 # Return to the griptree base branch
@@ -718,12 +726,12 @@ Additional documentation is available in the `docs/` folder:
 - **[SKILL.md](docs/SKILL.md)** - Exportable skill file for AI assistants
 - **[TELEMETRY.md](docs/TELEMETRY.md)** - Telemetry, tracing, and benchmarks
 
-View the manifest schema from the CLI:
+View the manifest schema from the CLI, as YAML, as JSON, or as a Markdown table:
 
 ```bash
-gr manifest schema              # YAML format
-gr manifest schema --format json     # JSON format
-gr manifest schema --format markdown # Markdown table
+gr manifest schema
+gr manifest schema --format json
+gr manifest schema --format markdown
 ```
 
 ## AI Assistant Integration

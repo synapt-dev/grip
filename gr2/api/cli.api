@@ -67,6 +67,10 @@ json  check show .status  enum(pass,fail,absent)                      stable
 verb  check show                                                      stable
 # checkout
 verb  checkout (hidden)                                               stable
+# clone
+arg   clone address <str>                                             stable
+arg   clone folder <str>                                              stable
+verb  clone                                                           stable
 # commit
 flag  commit --amend                                                  stable
 flag  commit --lane <str>                                             stable

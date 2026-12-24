@@ -34,6 +34,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   refuses and names the single-agent form. Unix tmux behaviour is unchanged: the
   launch command is now built by one shared path used by both the pane and the
   foreground launch.
+- **`gr2 clone ADDRESS [FOLDER]` brings a whole workspace.** It clones the root repository and puts each member at the
+  commit the root records, in one command. Before, that was `git clone` and then `gr2 checkout` in the new folder.
 
 ### Changed
 

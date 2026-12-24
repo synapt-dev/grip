@@ -2065,6 +2065,46 @@ def footprint_cmd(
     typer.echo(json.dumps(inventory.as_json(root, rows)) if json_output else inventory.table(rows))
 
 
+@app.command("clone")
+def clone_cmd(
+    address: Annotated[str, typer.Argument(help="Address of the workspace's root repository, as git clone takes it.")],
+    folder: Annotated[Optional[Path], typer.Argument(help="Where to put it; defaults to the repository's name.")] = None,
+) -> None:
+    """Clone a workspace: its root repository, then each member at the commit the root records."""
+    from . import grip, root_verbs
+
+    def refuse(text: str, code: int) -> None:
+        typer.echo(f"gr2 clone: {text}", err=True)
+        raise typer.Exit(code=code)
+
+    if not address or address.startswith("-"):
+        refuse("the address must not be empty or start with '-', which git reads as an option", 2)
+    if grip.url_has_credentials(address):
+        refuse("the address contains credentials or cannot be parsed; take them out and use a credential helper", 4)
+    name = _member_name_from_url(address)
+    if folder is None and (not name or name.startswith((".", "-"))):
+        refuse("the address gives no name for a folder; name one: gr2 clone ADDRESS FOLDER", 2)
+    path = (folder or Path(name)).expanduser().resolve()
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        refuse(f"{path} is already there and is not an empty folder; name another one", 4)
+    cloned = gitops.clone("-q", "--", address, str(path))
+    if cloned.returncode:
+        from .grip_cli import _git_detail
+
+        refuse(f"the root could not be cloned ({_git_detail(cloned)}); nothing else was done", 5)
+    root = root_verbs.find(path)
+    if root is None or root.path != path:
+        refuse(f"{path} is cloned, but it is no gr2 workspace: it has no grip.toml and records no member", 4)
+    try:
+        _checkout_root(root)
+    except typer.Exit as exc:
+        if exc.exit_code:
+            typer.echo(f"gr2 clone: the root is at {path}, but its members are not all in place; next: "
+                       f"cd {shlex.quote(str(path))}, then gr2 checkout", err=True)
+        raise
+    typer.echo(f"workspace at {path}")
+
+
 @app.command("status")
 def status_cmd() -> None:
     """Show branch, upstream, and working-tree status for this workspace.
@@ -2739,6 +2779,12 @@ def root_checkout_cmd() -> None:
     if root is None:
         typer.echo(f"gr2 checkout: no workspace root at or above {Path.cwd()}", err=True)
         raise typer.Exit(code=2)
+    _checkout_root(root)
+
+
+def _checkout_root(root) -> None:
+    from . import root_verbs
+
     if root.shape == root_verbs.STORE:
         from .grip_cli import grip_materialize_cmd
 

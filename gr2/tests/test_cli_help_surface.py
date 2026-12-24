@@ -32,6 +32,7 @@ PORCELAIN = frozenset({
     "check run",
     "check set",
     "check show",
+    "clone",
     "commit",
     "exec run",
     "footprint",

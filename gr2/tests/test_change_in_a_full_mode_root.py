@@ -116,3 +116,24 @@ def test_promote_keeps_a_member_on_the_branch_it_stood_on(root, where):
         assert git(api, "rev-parse", "topic") == head
     assert git(api, "rev-parse", "other") == pin
     assert git(api, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("line", ["main", "dev"])
+def test_a_member_whose_main_line_has_another_name_is_pinned_against_it(here, line, monkeypatch):  # noqa: F811
+    src, bare, made = here / "src", here / "api.git", here / "one"
+    git(here, "init", "-q", "-b", line, str(src))
+    (src / "f").write_text("v1\n")
+    git(src, "add", "f")
+    git(src, "commit", "-q", "-m", "base")
+    git(here, "clone", "-q", "--bare", str(src), str(bare))
+    assert gr2("store", "init", "--mode", "full", str(made), "--clone", f"api={bare}").exit_code == 0
+    said = (made / ".gitmodules").read_text()
+    assert ("branch = dev" in said) is (line == "dev"), said
+    assert ("branch =" in said) is (line == "dev"), said
+    assert git(made, "status", "--porcelain") == ""
+    monkeypatch.chdir(made)
+    _edit(made, "api")
+    assert _change("api").exit_code == 0
+    out = gr2("review", "pin")
+    assert out.exit_code == 0, out.output + out.stderr
+    assert git(made / "api", "rev-parse", f"origin/{line}")[:12] in out.output + out.stderr

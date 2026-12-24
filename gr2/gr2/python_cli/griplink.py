@@ -374,8 +374,8 @@ def init(root: Path) -> str:
 
 
 def add(root: Path, m: str, url: str) -> str:
-    """Add a member at its remote's HEAD: the gitlink pin, the symlink, .gitmodules (ignore = dirty), and a head that
-    follows the member's own STOOK. Returns the new shadow."""
+    """Add a member at its remote's HEAD: the gitlink pin, the symlink, .gitmodules (ignore = dirty, and the remote's
+    HEAD branch when it is not main), and a head that follows the member's own STOOK. Returns the new shadow."""
     _one_branch(root, "add")
     _check_name(m)
     _check_url(m, url)
@@ -399,6 +399,9 @@ def add(root: Path, m: str, url: str) -> str:
     _git(root, "config", "-f", gm, f"submodule.{m}.path", f"{m}.griplink/{PIN}")
     _git(root, "config", "-f", gm, f"submodule.{m}.url", url)
     _git(root, "config", "-f", gm, f"submodule.{m}.ignore", "dirty")
+    own_line = _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD")  # the branch the remote names as its HEAD
+    if own_line and own_line != "main":  # main is what an absent line means (member_branch)
+        _git(root, "config", "-f", gm, f"submodule.{m}.branch", own_line)
     link = root / m
     if not link.is_symlink() and not link.exists():
         link.symlink_to(f"{m}.griplink/{PIN}")

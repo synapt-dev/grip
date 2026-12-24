@@ -631,8 +631,10 @@ def status(root: Path) -> dict:
     than the shadow holds ("api", or "api/r1" for a record), "unstaged": {member: tracked paths not staged},
     "staged": [members with a staged change no GripCommit holds], "pinless": {member: pin it lacks, 12 chars},
     "unreadable": [members git could not be read for], "branch": the root branch, "upstream": its upstream
-    ("origin/main"), or "none" when it has none}. A checkout that did not finish or is not its own refuses
-    (_refuse_unfinished): its staged deletions are no change of the person's."""
+    ("origin/main"), or "none" when it has none, "own": {member: (branch, commit)} for a member whose own commits are
+    past its pin with nothing else staged, "free": [members `gr2 change` can take: edits, nothing staged, on a branch]}.
+    A checkout that did not finish or is not its own refuses (_refuse_unfinished): its staged deletions are no change
+    of the person's."""
     for m in _links(root, _git(root, "write-tree")):
         if (member_dir(root, m) / ".git").exists():
             _refuse_unfinished(m, member_dir(root, m), None, "status")
@@ -643,8 +645,25 @@ def status(root: Path) -> dict:
     up = _try(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     upstream = up if up else "none"
     held, pinless, unreadable = staged(root)
-    return {"moved": moved, "unstaged": unstaged(root), "staged": held, "pinless": pinless,
-            "unreadable": unreadable, "branch": branch, "upstream": upstream}
+    edits = unstaged(root)
+    own = {m: at for m in held if (at := _own_commits(root, m))}
+    free = [m for m in edits if (m not in held or m in own)
+            and _try(member_dir(root, m), "symbolic-ref", "--short", "-q", "HEAD")
+            and gitops.run(member_dir(root, m), "diff", "--cached", "--quiet").returncode == 0]
+    return {"moved": moved, "unstaged": edits, "staged": [m for m in held if m not in own], "pinless": pinless,
+            "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free}
+
+
+def _own_commits(root: Path, m: str) -> tuple[str, str] | None:
+    """(branch, commit) when all that member m holds past its pin is its own commits: HEAD is past the pin and the index
+    is HEAD's. The staged check reads the index against the PIN, so such a member would else read as staged work."""
+    mrepo = member_dir(root, m)
+    pin = _ls_tree(root, _links(root, _git(root, "write-tree"))[m])[PIN][2]
+    head = _try(mrepo, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    if (not head or head == pin or gitops.is_ancestor(mrepo, pin, head) is not True
+            or gitops.run(mrepo, "diff", "--cached", "--quiet").returncode):
+        return None
+    return _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD") or "a detached HEAD", head
 
 
 def status_lines(found: dict) -> list[str]:
@@ -652,11 +671,17 @@ def status_lines(found: dict) -> list[str]:
     commit: <entries>", then each member's unstaged tracked changes, as git status names them, then each member whose
     staged change `gr2 commit` would take (no paths; a member with both kinds gets both lines), then each member whose
     checkout lacks its pin, then each member git could not be read for."""
+    own, free = found.get("own", {}), found.get("free", [])
     lines = [f"status: on {found['branch']}, upstream {found['upstream']}; " + (
         "changes to commit: " + ", ".join(found["moved"]) if found["moved"] else "nothing to commit")]
     lines += [f'{m}: changes not staged for commit: {" ".join(ps)} (use "git add" inside {m}, or "gr2 commit -a")'
               for m, ps in found["unstaged"].items()]
+    if free:
+        lines.append("for a branch in each member, which gr2 review pin takes: gr2 change <branch> -m <message> "
+                     + " ".join(f"--repo-path {shlex.quote(m)}" for m in free) + ", at the root")
     lines += [f'{m}: changes staged for gr2 commit (use "gr2 commit")' for m in found.get("staged", [])]
+    lines += [f"{m}: its own commit {sha[:12]} on {branch} is past the pin (gr2 review pin takes it into a review)"
+              for m, (branch, sha) in own.items()]
     lines += [f"{m}: its checkout does not hold its recorded pin {pin}" for m, pin in found.get("pinless", {}).items()]
     lines += [f"{m}: git could not be read for its staged change (unreadable, not clean)" for m in found.get("unreadable", [])]
     return lines

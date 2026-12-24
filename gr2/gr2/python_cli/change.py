@@ -100,11 +100,19 @@ def _status_entries(path: Path) -> tuple[str, list[str]]:
     return branch, entries
 
 
+def member_name(path: Path) -> str:
+    """The name a user gave the member: at a full-mode root its checkout is <member>.griplink/001.2_pin."""
+    from .griplink import PIN
+
+    inside = path.name == PIN and path.parent.name.endswith(".griplink")
+    return path.parent.name.removesuffix(".griplink") if inside else path.name
+
+
 def preflight(paths: list[Path], branch: str) -> list[Member]:
     """Read every member and refuse before anything is written."""
     members: list[Member] = []
     for path in paths:
-        member = Member(name=path.name, path=path)
+        member = Member(name=member_name(path), path=path)
         if path.name != _shown(path.name):
             # A path that is not UTF-8 refuses before any git call; carried on, it would commit and then fail to print.
             raise ChangeRefused("not_utf8", _shown(path.name), "the member path is not UTF-8")
@@ -142,7 +150,8 @@ def preflight(paths: list[Path], branch: str) -> list[Member]:
                 raise ChangeRefused("unresolved", member.name, "unmerged paths")
             # An intent-to-add entry (`git add -N`) reads ".A": the undo's reset would drop the mark.
             if rec[0] in "12" and (rec[2] != "." or rec[3] == "A"):
-                raise ChangeRefused("staged_index", member.name, "the index already differs from HEAD")
+                raise ChangeRefused("staged_index", member.name, "the index already differs from HEAD; "
+                                    "next: git reset inside it unstages and keeps the edits, then gr2 change again")
         # A merge, cherry-pick, revert, am or rebase in progress: `git switch` refuses, and checkout -b would drop it.
         if any((path / p).exists() for p in paths_pending if p):
             raise ChangeRefused(

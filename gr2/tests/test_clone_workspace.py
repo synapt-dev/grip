@@ -60,7 +60,7 @@ def pushed(here, monkeypatch, request) -> dict:
     if request.param == "compat":
         assert gr2("commit", "-m", "pins").exit_code == 0
     git(root, "remote", "add", "origin", str(bare))
-    out = gr2("push")
+    out = gr2("push") if request.param == "full" else gr2("store", "push")
     assert out.exit_code == 0, out.output
     pins = {m: git(root / m, "rev-parse", "HEAD") for m in MEMBERS}
     (here / "seed-api" / "f").write_text("api v2\n")
@@ -164,6 +164,9 @@ def test_status_of_a_full_mode_root_names_a_member_that_is_not_here(here, pushed
         pytest.skip("a store root lists its members already")
     git(here, "clone", "-q", str(pushed["bare"]), str(here / "desk" / "bare-root"))
     monkeypatch.chdir(here / "desk" / "bare-root")
+    out = gr2("status")
+    assert out.exit_code == 4 and "gr2 checkout (or gr2 pull)" in out.stderr, out.stderr  # a plain clone has main only
+    git(Path.cwd(), "fetch", "-q", "origin", "refs/dev.synapt.grip/*:refs/dev.synapt.grip/*")
     assert _member_lines() == {
         m: f"{m} cannot-measure branch=- head=- pin={pushed['pins'][m][:7]} ahead=? behind=? dirty=?"
            "  (not checked out here; gr2 checkout brings it)" for m in MEMBERS}

@@ -1,0 +1,92 @@
+"""`gr2 change` and `gr2 status` at a full-mode root: a change on a branch of its own in each member, one review of all.
+
+Written by the author of the change (not by an independent reader).
+"""
+from __future__ import annotations
+
+import pytest
+
+from gr2.python_cli import griplink
+
+from tests.test_clone_workspace import MEMBERS, git, gr2, here, pushed  # noqa: F401
+
+
+@pytest.fixture
+def root(here, pushed, monkeypatch):  # noqa: F811
+    if pushed["shape"] != "full":
+        pytest.skip("a full-mode root's rows")
+    monkeypatch.chdir(here / "made")
+    return here / "made"
+
+
+def _edit(root, *members) -> None:
+    for m in members:
+        (root / m / "f").write_text(f"{m} edited\n")
+
+
+def _change(*members):
+    return gr2("change", "topic", "-m", "one line in each", *[a for m in members for a in ("--repo-path", m)])
+
+
+def _heads(root) -> dict:
+    return {m: git(root / m, "rev-parse", "HEAD") for m in MEMBERS}
+
+
+def test_the_road_status_names_ends_in_one_review_of_every_member(root):
+    _edit(root, *MEMBERS)
+    said = gr2("status").stdout.splitlines()
+    assert "gr2 change <branch> -m <message> --repo-path api --repo-path web, at the root" in "\n".join(said)
+    out = _change(*MEMBERS)
+    assert out.exit_code == 0, out.stderr
+    heads = _heads(root)
+    assert out.stdout.splitlines() == [f"{m}: topic {heads[m][:7]} (1 paths)" for m in MEMBERS]
+    out = gr2("review", "pin")
+    assert out.exit_code == 0, out.output + out.stderr
+    assert all(heads[m][:12] in out.output + out.stderr for m in MEMBERS), out.stderr
+
+
+def test_status_reads_a_members_own_commit_as_a_commit_never_as_staged_work(root):
+    _edit(root, *MEMBERS)
+    assert _change(*MEMBERS).exit_code == 0
+    said, heads = gr2("status").stdout.splitlines(), _heads(root)
+    assert said[0] == "status: on main, upstream none; nothing to commit", said
+    for m in MEMBERS:
+        assert f"{m}: its own commit {heads[m][:12]} on topic is past the pin (gr2 review pin takes it into a review)" in said
+    assert "gr2 commit" not in "\n".join(said), said
+
+
+def test_a_member_with_its_own_commit_and_more_staged_is_still_named_as_staged(root):
+    _edit(root, "api")
+    assert _change("api").exit_code == 0
+    (root / "api" / "f").write_text("more\n")
+    git(root / "api", "add", "f")
+    said = gr2("status").stdout
+    assert 'api: changes staged for gr2 commit (use "gr2 commit")' in said and "its own commit" not in said, said
+
+
+def test_a_member_behind_its_pin_is_not_said_to_be_past_it(root):
+    _edit(root, "api")
+    assert _change("api").exit_code == 0
+    git(root / "api", "checkout", "-q", "--orphan", "other")
+    git(root / "api", "commit", "-q", "-m", "no shared history")
+    assert "its own commit" not in gr2("status").stdout
+
+
+def test_a_staged_or_detached_member_is_not_sent_to_a_verb_that_refuses_it(root):
+    _edit(root, *MEMBERS)
+    git(root / "api", "checkout", "-q", "--detach")
+    assert "--repo-path web, at the root" in gr2("status").stdout and "--repo-path api" not in gr2("status").stdout
+    git(root / "web", "add", "f")
+    (root / "web" / "f").write_text("and more\n")
+    assert "gr2 change" not in gr2("status").stdout
+
+
+def test_a_refusal_of_change_names_the_member_and_the_way_on(root):
+    _edit(root, "api")
+    git(root / "api", "add", "f")
+    out = _change("api")
+    assert out.exit_code == 2 and griplink.PIN not in out.stderr, out.stderr
+    assert "staged_index: api: the index already differs from HEAD; next: git reset inside it" in out.stderr
+    git(root / "api", "reset", "-q")
+    assert (root / "api" / "f").read_text() == "api edited\n"
+    assert _change("api").exit_code == 0

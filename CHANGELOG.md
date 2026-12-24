@@ -38,6 +38,12 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2` review lanes close after a restart of the machine.** gr2 remembers a lane's folders by disk number and inode
+  and compares both before it closes a lane, finishes a stopped close or recovers a stopped publication. macOS gives its
+  disks new numbers at a restart, so every lane from before one was refused with "allocated target physical identity
+  changed" and its disk space stayed in use. Now the inode is compared, and lanes made before a restart can be closed
+  again. Records written before this change work, and another folder at the same path is still refused.
+
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old

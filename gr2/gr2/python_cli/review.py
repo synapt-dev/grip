@@ -44,6 +44,7 @@ from .gitops import ensure_lane_checkout
 from .review_records import (
     ReviewRecordLocationError,
     ReviewRecordPaths,
+    is_recorded_folder,
     legacy_review_record_path,
     _refuse_pending_publication,
     read_review_record,
@@ -625,13 +626,11 @@ def close_review_lane(
         except ReviewRecordLocationError as exc:
             raise ReviewError(str(exc)) from exc
         if recovery is not None:
-            stat = lane.stat()
-            if [stat.st_dev, stat.st_ino] != recovery["target_identity"]:
+            if not is_recorded_folder(recovery["target_identity"], lane):
                 raise ReviewError("close target physical identity changed; retaining recovery")
             if not git_dir.is_dir() or git_dir.is_symlink():
                 raise ReviewError("close target Git identity unavailable; retaining recovery for operator action")
-            stat = git_dir.stat()
-            if [stat.st_dev, stat.st_ino] != recovery["git_identity"]:
+            if not is_recorded_folder(recovery["git_identity"], git_dir):
                 raise ReviewError("close target Git identity changed; retaining recovery")
             for name, retained in recovery["receipts"].items():
                 path = Path(name)

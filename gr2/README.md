@@ -390,7 +390,7 @@ install = {venv} -m pip install -e {lane} pytest
 
 ## Transfer a native review
 
-Publish an existing pinned review and receive it in another native workspace:
+Publish an existing pinned review and receive it in another native workspace, a full-mode one included:
 
 ```bash
 gr2 review publish gr:<full-review-id> --remote https://example.org/workspace.git

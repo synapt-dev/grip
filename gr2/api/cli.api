@@ -6,6 +6,7 @@ ref   refs/dev.synapt/__overlays__/<member>/...                       reserved
 arg   add paths <str>                                                 stable
 flag  add --include-bytecode                                          stable
 flag  add --lane                                                      stable
+flag  add --ref <str>                                                 stable
 flag  add --repo-path <str>                                           stable
 verb  add                                                             stable
 # apply
@@ -178,6 +179,7 @@ flag  grip init --clone <str> (hidden:grip)                           stable
 flag  grip init --json (hidden:grip)                                  stable
 flag  grip init --member <str> (hidden:grip)                          stable
 flag  grip init --mode <str> (hidden:grip)                            stable
+flag  grip init --ref <str> (hidden:grip)                             stable
 flag  grip init --root/-C <str> (hidden:grip)                         stable
 json  grip init .path                                                 stable
 json  grip init .status  enum(initialized)                            stable
@@ -883,6 +885,7 @@ flag  store init --clone <str>                                        stable
 flag  store init --json                                               may-change
 flag  store init --member <str>                                       may-change
 flag  store init --mode <str>                                         stable
+flag  store init --ref <str>                                          stable
 flag  store init --root/-C <str>                                      stable
 json  store init .path                                                stable
 json  store init .status  enum(initialized)                           stable

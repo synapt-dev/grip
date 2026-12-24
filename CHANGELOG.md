@@ -29,6 +29,15 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   gr1 binary runs gr1 and prints one line naming the gr2 install; a gr2 workspace with gr2 missing still
   refuses with exit 69. `gr --which` reports what a plain run would run.
 
+- **`gr2 check set` follows the declared visibility** (`gr2`), by the rule of `gr2 review publish`: it runs on a review
+  whose members are all public or all private, with and without `--at-remote-heads`, and refuses any other with
+  `visibility_mismatch` before the command runs. Declare each member with `gr2 review pin --visibility`.
+
+- **`gr2 check set --root-commit` asks for `--visibility`** (`gr2`). A check over a declared set that ran before with
+  nothing declared now stops until you say `--visibility NAME=public|private` for every member. When a member is
+  public, the workspace must be declared public too, as `--visibility .=public`. A set whose members are all private
+  runs whatever the workspace is.
+
 - **gr1 pane capture is bounded.** `gr spawn up` now pipes each pane's output to a capture worker that rotates
   `output.log` at 10 MiB and keeps one previous segment as `output.log.1`, so a busy pane no longer grows its
   log without limit. Current output keeps flowing through a rotation. A capture setup error warns and the

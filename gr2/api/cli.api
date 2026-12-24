@@ -40,6 +40,7 @@ flag  check set --name <str>                                          stable
 flag  check set --root-commit <str>                                   stable
 flag  check set --root/-C <str>                                       stable
 flag  check set --set <str>                                           stable
+flag  check set --visibility <str>                                    stable
 verb  check set                                                       stable
 # check show
 arg   check show repo <str>                                           stable

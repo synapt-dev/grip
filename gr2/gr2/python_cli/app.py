@@ -7741,6 +7741,10 @@ def check_set(
         None, "--root-commit",
         help="Check a DECLARED set (a [[sets]] table in grip.toml) at this root commit instead of a review"),
     set_name: Optional[str] = typer.Option(None, "--set", help="With --root-commit: the declared set to check"),
+    visibility: Optional[List[str]] = typer.Option(
+        None, "--visibility",
+        help="With --root-commit, NAME=public|private, repeatable: every member of the set must be declared, and the "
+             "workspace itself as .=public when a member is public (a review carries its members' visibility from review pin)"),
     at_remote_heads: Optional[str] = typer.Option(
         None, "--at-remote-heads",
         help="Check the review's members at the head this branch names on each member's remote NOW (after a move); "
@@ -7754,15 +7758,19 @@ def check_set(
     every member's remote as a check named `set` that carries this review and this set of heads. Exit 0 pass,
     1 fail, 2 refused or not published to every member.
     """
+    declared = _parse_visibility_flags(visibility or [])
     try:
+        if declared and root_commit is None:
+            raise check_records.CheckRefused("visibility_applies_to_root_commit: a review carries each member's visibility; "
+                                             "declare it when you pin (gr2 review pin --visibility NAME=public|private)")
         if at_remote_heads is not None:
             if root_commit is not None or set_name is not None:
                 raise check_records.CheckRefused("at_remote_heads_takes_a_review: gr2 check set <workspace> gr:<id> --at-remote-heads <branch> -- <command>")
             result = set_check.run_set_check_at_remote_heads(workspace_root, review_id, at_remote_heads, command or [])
         elif root_commit is not None:
             if review_id != ROOT_COMMIT_SUBJECT or not set_name:
-                raise check_records.CheckRefused("declared_set_check_needs_a_set: gr2 check set <workspace> --root-commit <sha> --set <name> -- <command>")
-            result = set_check.run_declared_set_check(workspace_root, set_name, root_commit, command or [])
+                raise check_records.CheckRefused("declared_set_check_needs_a_set: gr2 check set <workspace> --root-commit <sha> --set <name> --visibility <member>=public|private --visibility .=public|private -- <command>")
+            result = set_check.run_declared_set_check(workspace_root, set_name, root_commit, command or [], declared)
         elif set_name is not None:
             raise check_records.CheckRefused("set_applies_to_root_commit: pass --root-commit with --set")
         else:

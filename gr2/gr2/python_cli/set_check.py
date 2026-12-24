@@ -103,6 +103,18 @@ def _tail(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")[-_TAIL:]
 
 
+def _refuse_private_names(states: dict[str, dict[str, str]]) -> None:
+    """The look `review publish` takes, before the command runs and before anything is fetched or sent: a set is checked
+    when it is all public or all private. ``states`` holds each member's remote and declared visibility."""
+    try:
+        for remote in dict.fromkeys(f["remote"] for f in states.values()):
+            grip._refuse_visibility_mismatch(states, remote)
+    except grip.GripReviewRefused as exc:
+        raise check_records.CheckRefused(
+            f"{exc.refusal}: {exc.observed}; gr2 check set runs on members that are all public or all "
+            "private, so nothing was run and nothing was sent") from None
+
+
 def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str]) -> dict:
     """Reconstruct every member of the review into one lane, run argv once there, publish one observation per member.
 
@@ -160,6 +172,7 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
         check_records._oid(repo, m["head"])  # a full commit id that this member's repo holds
         check_records._remote(m["remote"])
         repos[m["key"]] = repo
+    _refuse_private_names(grip._read_repo_state(workspace, review_id, bind=True))
     sid = set_id(members)
     try:
         grip.require_reconstructable(workspace, review_id, keys, facts=facts)
@@ -208,13 +221,18 @@ def run_set_check(workspace: Path, review_id: str, name: str, argv: Sequence[str
             "members": published, "output_tail": _tail(execution.stdout + execution.stderr)}
 
 
-def run_declared_set_check(workspace: Path, set_name: str, root_commit: str, argv: Sequence[str]) -> dict:
+def run_declared_set_check(workspace: Path, set_name: str, root_commit: str, argv: Sequence[str],
+                           visibility: Mapping[str, str] | None = None) -> dict:
     """The check for a DECLARED set (`[[sets]]` in the store's grip.toml): one command over every member of the set
     at the heads a root commit pins, then one record per member remote naming that root commit.
 
     The subject is the root commit, not a review: its gitlinks name the heads, so the record is one statement for
     the whole set and no per-review record can stand in for it. It lists the set's members as declared AT that
-    commit, and refuses before running anything when the commit does not pin every one of them."""
+    commit, and refuses before running anything when the commit does not pin every one of them.
+
+    Neither grip.toml nor .gitmodules says who is private, so ``visibility`` ({member: public|private}) says it here:
+    the check refuses until every member is declared. The root commit is the workspace's own, so a set with a public
+    member needs the workspace declared too, as ``.``, and public."""
     from . import declared_sets
 
     root = Path(workspace).resolve()
@@ -246,6 +264,23 @@ def run_declared_set_check(workspace: Path, set_name: str, root_commit: str, arg
         check_records._oid(repo, head)  # a full commit id that this member's repo holds
         check_records._remote(declaration.members[member]["remote"])
         repos[member] = repo
+    declared = dict(visibility or {})
+    if unknown := sorted(declared.keys() - pins.keys() - {"."}):
+        raise check_records.CheckRefused(
+            f"visibility_unknown_member: {', '.join(unknown)} is no member of set {set_name!r}; it holds {', '.join(sorted(pins))}")
+    if silent := sorted(pins.keys() - declared.keys()):
+        raise check_records.CheckRefused(
+            f"visibility_mismatch: {', '.join(silent)} declares no visibility and reads public, so nothing was run and nothing "
+            "was sent. Say which is which: "
+            + " ".join(f"--visibility {next_steps._shown(m)}=public|private" for m in silent))
+    _refuse_private_names({m: {"remote": declaration.members[m]["remote"], "visibility": declared[m]} for m in pins})
+    if "public" in {declared[m] for m in pins} and declared.get(".") != "public":
+        raise check_records.CheckRefused(
+            "visibility_mismatch: a declared set with a public member is checked in a public workspace, and the workspace is "
+            f"{'private' if '.' in declared else 'not declared'}, so nothing was run and nothing was sent. If it is public "
+            "too, say so: --visibility .=public. While it is private, gr2 review merge will not land this set's members; "
+            "open each one's pull request by itself, gr2 pr create <workspace> --repo-path <checkout> --base <branch>, "
+            "and merge it at its host")
     with tempfile.TemporaryDirectory(prefix="gr2-declared-set-") as directory:
         lane = Path(directory)
         for member, head in pins.items():
@@ -339,6 +374,7 @@ def run_set_check_at_remote_heads(workspace: Path, review_id: str, branch: str, 
             raise check_records.CheckRefused(f"member_path_outside_workspace: {m['path']}")
         check_records._remote(m["remote"])
         repos[m["key"]] = repo
+    _refuse_private_names(grip._read_repo_state(workspace, review_id, bind=True))
     heads = {m["key"]: _fetch_remote_head(repos[m["key"]], m["remote"], branch) for m in members}
     with tempfile.TemporaryDirectory(prefix="gr2-remote-set-") as directory:
         lane = Path(directory)

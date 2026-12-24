@@ -373,9 +373,10 @@ def init(root: Path) -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
-def add(root: Path, m: str, url: str) -> str:
-    """Add a member at its remote's HEAD: the gitlink pin, the symlink, .gitmodules (ignore = dirty, and the remote's
-    HEAD branch when it is not main), and a head that follows the member's own STOOK. Returns the new shadow."""
+def add(root: Path, m: str, url: str, ref: str | None = None) -> str:
+    """Add a member at its remote's HEAD, or at the branch `ref` names: the gitlink pin, the symlink, .gitmodules
+    (ignore = dirty, and that branch when it is not main), and a head that follows the member's own STOOK. Returns the
+    new shadow."""
     _one_branch(root, "add")
     _check_name(m)
     _check_url(m, url)
@@ -388,18 +389,23 @@ def add(root: Path, m: str, url: str) -> str:
                               "Nothing was changed", 3)
     mrepo.parent.mkdir(parents=True)
     try:
-        gitops.out(root, "clone", "-q", "--", url, str(mrepo))
+        gitops.out(root, "clone", "-q", *(["--branch", ref] if ref else []), "--", url, str(mrepo))
     except gitops.GitError:
         import shutil
 
         shutil.rmtree(mrepo.parent)  # this call made it, and the clone left it unusable
         raise
+    own_line = _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD")  # the branch asked for, or the remote's HEAD
+    if ref and own_line != ref:  # git clone --branch takes a tag too, and leaves the checkout on no branch
+        import shutil
+
+        shutil.rmtree(mrepo.parent)
+        raise GriplinkRefusal(f"{m}: {ref} is not a branch of its remote; nothing was added", 3)
     pin = _git(mrepo, "rev-parse", "HEAD")
     gm = str(root / ".gitmodules")
     _git(root, "config", "-f", gm, f"submodule.{m}.path", f"{m}.griplink/{PIN}")
     _git(root, "config", "-f", gm, f"submodule.{m}.url", url)
     _git(root, "config", "-f", gm, f"submodule.{m}.ignore", "dirty")
-    own_line = _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD")  # the branch the remote names as its HEAD
     if own_line and own_line != "main":  # main is what an absent line means (member_branch)
         _git(root, "config", "-f", gm, f"submodule.{m}.branch", own_line)
     link = root / m

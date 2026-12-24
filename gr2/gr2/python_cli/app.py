@@ -2887,7 +2887,7 @@ def _refuse_add_of_a_path_inside(root, arg: str) -> None:
     raise typer.Exit(code=2)
 
 
-def _root_add(root, args: list[str]) -> None:
+def _root_add(root, args: list[str], ref: str | None = None) -> None:
     """At a root, `gr2 add <url> [<name>]` clones a new member and records it."""
     from . import root_verbs
 
@@ -2901,9 +2901,15 @@ def _root_add(root, args: list[str]) -> None:
     if root.shape == root_verbs.STORE:
         from .grip_cli import grip_add_cmd
 
-        grip_add_cmd(value=f"{name}={url}", ref=None, root=root.path)
+        grip_add_cmd(value=f"{name}={url}", ref=ref, root=root.path)
         return
-    shadow = _griplink_call(root, "add", griplink_mod().add, name, url)
+    if ref is not None:
+        try:
+            name_rules.git_ref(ref, "--ref")
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+    shadow = _griplink_call(root, "add", griplink_mod().add, name, url, ref)
     from .read_review import _redact
     typer.echo(f"added {name} at {_redact(url)}; shadow {shadow}")
 
@@ -2973,6 +2979,11 @@ def add_cmd(
         "--include-bytecode",
         help="Also stage untracked Python bytecode (__pycache__/, *.pyc, *.pyo), which add skips by default",
     ),
+    ref: str | None = typer.Option(
+        None,
+        "--ref",
+        help="At a workspace root, with gr2 add <url> [<name>]: the branch to bring the member in on",
+    ),
 ) -> None:
     """Stage paths in one repository, including tracked deletions.
 
@@ -2986,13 +2997,18 @@ def add_cmd(
     if lane and repo_path is not None:
         typer.echo("Error: --lane stages every repo of the lane; do not combine it with --repo-path", err=True)
         raise typer.Exit(code=2)
+    root = _root_for("add", "git add") if ref is not None and not lane and repo_path is None else None
+    if ref is not None and root is None:
+        typer.echo("Error: --ref names the branch of a new member; it goes with gr2 add <url> [<name>] at a workspace "
+                   "root", err=True)
+        raise typer.Exit(code=2)
     if lane:
         _add_in_lane(paths, include_bytecode)
         return
     if repo_path is None:
-        root = _root_for("add", "git add")
+        root = root or _root_for("add", "git add")
         if root is not None:
-            _root_add(root, paths)
+            _root_add(root, paths, ref)
             return
         _refuse_add_at_a_workspace_root_with_a_lane()
     target = (repo_path or Path.cwd()).resolve()

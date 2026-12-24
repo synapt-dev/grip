@@ -1469,7 +1469,7 @@ def _write_gitignore(root: Path, members: list[dict[str, str]]) -> None:
     _regenerate_workspace_gitignore(root)
 
 
-def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool) -> None:
+def _griplink_init(root: Path, *, member_paths, clone_values, ref_values, json_output: bool) -> None:
     """Full mode makes a griplink root (section 13): main and an empty STOOK, then each --clone added as a member.
     A repository that is there already, clean and on main, becomes the root with its history as it is. --member (adopt
     an existing checkout) is refused at 4; full mode has no adopt step."""
@@ -1484,11 +1484,16 @@ def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool)
         typer.echo(f"{root} already holds git checkouts ({', '.join(checkouts)}); full mode adds members by url, so "
                    "make the root in a new directory with --clone NAME=URL for each", err=True)
         raise typer.Exit(code=4)
-    clones = _parse_clone_values(clone_values) if clone_values else []
+    try:
+        clones = _parse_clone_values(clone_values) if clone_values else []
+        refs = _parse_ref_values(ref_values or [], [name for name, _ in clones])
+    except NativeStoreRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code)
     try:
         griplink.init(root)
         for name, url in clones:
-            griplink.add(root, name, url)
+            griplink.add(root, name, url, refs.get(name))
         author = griplink.writes_as(root)
     except griplink.GriplinkRefusal as exc:
         typer.echo(str(exc), err=True)
@@ -1538,6 +1543,28 @@ def _parse_clone_values(values: list[str], label: str = "--clone values") -> lis
     if problems:
         raise NativeStoreRefusal(f"cannot use these {label}: " + "; ".join(problems), 2)
     return parsed
+
+
+def _parse_ref_values(values: list[str], members: list[str]) -> dict[str, str]:
+    """{member: branch} for each `--ref NAME=BRANCH`, or a usage error naming every bad value, before any write."""
+    refs: dict[str, str] = {}
+    problems: list[str] = []
+    for value in values:
+        name, sep, branch = value.partition("=")
+        if not sep or not name or not branch:
+            problems.append(f"{value!r} is not NAME=BRANCH")
+        elif name not in members:
+            problems.append(f"{name!r} is not a member given with --clone")
+        elif name in refs:
+            problems.append(f"{name!r} is given twice")
+        else:
+            try:
+                refs[name] = name_rules.git_ref(branch, "--ref")
+            except ValueError as exc:
+                problems.append(str(exc))
+    if problems:
+        raise NativeStoreRefusal("cannot use these --ref values: " + "; ".join(problems), 2)
+    return refs
 
 
 def _clone_url(url: str) -> str:
@@ -4416,6 +4443,14 @@ def grip_init_cmd(
             "(repeatable). The root is created when it does not exist."
         ),
     ),
+    ref_values: list[str] | None = typer.Option(
+        None,
+        "--ref",
+        help=(
+            "With --mode full, the branch a --clone member is brought in on: NAME=BRANCH (repeatable). "
+            "Without it, the remote's HEAD branch."
+        ),
+    ),
     mode: Optional[str] = typer.Option(
         None,
         "--mode",
@@ -4436,11 +4471,15 @@ def grip_init_cmd(
     if mode is not None and mode not in workspace_mode.MODES:
         typer.echo(f'--mode must be "compat" or "full", got {mode!r}', err=True)
         raise typer.Exit(code=2)
+    if ref_values and mode != "full":
+        typer.echo("--ref NAME=BRANCH goes with --mode full; for another store, gr2 store add NAME=URL --ref BRANCH",
+                   err=True)
+        raise typer.Exit(code=2)
     from . import root_verbs
 
     if root_verbs._is_git_root(root) and (root_verbs._has_stook(root) or root_verbs._has_griplink_gitlink(root)):
         # An existing full-mode root: init does not switch a workspace's mode, and a second full init changes nothing.
-        if mode != "full" or member_paths or clone_values:
+        if mode != "full" or member_paths or clone_values or ref_values:
             typer.echo(f"{root} is a full-mode workspace root; init does not switch a workspace's mode, and members "
                        "are added with gr2 add <url>", err=True)
             raise typer.Exit(code=4)
@@ -4451,7 +4490,8 @@ def grip_init_cmd(
     if mode == "full" and not _is_native_workspace(root):
         # A new full-mode root is a griplink root (section 13); an existing store keeps its own engine below, which
         # refuses a mode switch by name.
-        _griplink_init(root, member_paths=member_paths, clone_values=clone_values, json_output=json_output)
+        _griplink_init(root, member_paths=member_paths, clone_values=clone_values, ref_values=ref_values,
+                       json_output=json_output)
         return
     try:
         clones = _parse_clone_values(clone_values) if clone_values else None

@@ -164,6 +164,7 @@ class TestPRCreated:
             base_branch="sprint-21",
             head_branch="test/event-system-runtime",
             repos=["app", "api"],
+            visibility=dict.fromkeys(["app", "api"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -184,6 +185,7 @@ class TestPRCreated:
             base_branch="sprint-21",
             head_branch="test/event-system-runtime",
             repos=["app", "api"],
+            visibility=dict.fromkeys(["app", "api"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -201,6 +203,7 @@ class TestPRCreated:
             base_branch="sprint-21",
             head_branch="test/event-system-runtime",
             repos=["app", "api"],
+            visibility=dict.fromkeys(["app", "api"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -265,6 +268,7 @@ class TestPRCreated:
             base_branch="sprint-21",
             head_branch="test/event-system-runtime",
             repos=["app", "api", "billing"],
+            visibility=dict.fromkeys(["app", "api", "billing"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -320,6 +324,7 @@ class TestPRMerged:
             base_branch="sprint-21",
             head_branch="feat/test",
             repos=repos or ["app", "api"],
+            visibility=dict.fromkeys(repos or ["app", "api"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -384,6 +389,7 @@ class TestPRMergeFailed:
             base_branch="sprint-21",
             head_branch="feat/test",
             repos=["app", "api"],
+            visibility=dict.fromkeys(["app", "api"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )
@@ -438,6 +444,7 @@ class TestPRMergeFailed:
             base_branch="sprint-21",
             head_branch="feat/test",
             repos=["app", "api", "billing"],
+            visibility=dict.fromkeys(["app", "api", "billing"], "public"),
             adapter=adapter,
             actor="agent:apollo",
         )

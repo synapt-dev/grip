@@ -454,6 +454,7 @@ flag  pr create --repo-path <str>                                     stable
 flag  pr create --review <str>                                        stable
 flag  pr create --root/-C <str>                                       stable
 flag  pr create --title <str>                                         stable
+flag  pr create --visibility <str>                                    stable
 verb  pr create                                                       stable
 # pr merge
 arg   pr merge lane_name <str>                                        stable

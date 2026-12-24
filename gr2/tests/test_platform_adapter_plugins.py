@@ -79,6 +79,8 @@ def factory(): return Adapter()
 
 def _create_cli(plugin, *flags):
     workspace, _, env, _ = plugin
+    if '"second"' in (workspace / ".grip/state/lanes/default/proof/lane.toml").read_text():
+        flags = (*flags, "--visibility", "sample=public", "--visibility", "second=public")
     return subprocess.run(
         [sys.executable, "-m", "gr2.python_cli", "pr", "create", str(workspace),
          "default", "proof", "--platform", "fixture", *flags],

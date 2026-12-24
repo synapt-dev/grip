@@ -113,8 +113,13 @@ gr2 pr create <workspace_root> <owner_unit> <lane_name>
     [--base sprint-20]
     [--draft]
     [--push]
+    [--visibility NAME=public|private ...]
     [--json]
 ```
+
+A set of several repos is opened only when every repo is declared and all are
+public or all are private. A lane declares them with `--visibility`; a review carries what `gr2 review pin
+--visibility` declared. Anything else is refused before the first PR is opened.
 
 Flow:
 

@@ -959,8 +959,6 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
     existing = pr_ops.review_pr_groups(workspace_root, target)
     if any(len(pr_ops.closed_members(adapter, group)) < len(group.get("prs", [])) for _, group in existing):
         _refuse(f"a PR group for review {target} already exists; read it with `gr2 pr status`")
-    for path, _ in existing:  # every recorded PR is closed: the new group replaces the record
-        path.unlink()
     v2 = adapter if platform_ops.adapter_api_version(adapter) >= 2 else None
     on_host = _review_members_on_host(workspace_root, members, v2)
     from . import review_members
@@ -1001,6 +999,11 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
         raise typer.Exit(code=2)
     group_body = body_file.read_text(encoding="utf-8") if body_file is not None else body
     head, repos = next(iter(heads.values())), list(on_host)
+    states = _review_call(grip._read_repo_state, workspace_root, _strip_gr_prefix(target), bind=True)
+    seen_as = {slug: states[m["key"]].get("visibility", "") for slug, (m, _) in on_host.items()}
+    pr_ops.refuse_mixed_set(repos, seen_as, {slug: m["key"] for slug, (m, _) in on_host.items()})
+    for path, _ in existing:  # every recorded PR is closed: the new group replaces the record, once the set may open
+        path.unlink()
     try:
         payload = pr_ops.create_pr_group(
             workspace_root=workspace_root, owner_unit="review", lane_name=target, title=title or head,
@@ -1008,6 +1011,7 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
             adapter=adapter, actor="agent:review",
             body=group_body or _default_pr_group_body("review", target, repos), draft=draft, review_target=target,
             remotes={slug: m["remote"] for slug, (m, _) in on_host.items()},
+            visibility=seen_as,
         )
     except pr_ops.SiblingLinkError as exc:
         typer.echo(json.dumps(exc.group, indent=2))
@@ -5270,12 +5274,16 @@ def pr_create(
     title: Optional[str] = typer.Option(None, "--title", help="Title for every PR in the group. Defaults to the lane name, which makes every PR in a set read identically; pass one when a reviewer must be able to tell the PRs apart."),
     body: Optional[str] = typer.Option(None, "--body", help="Body for every PR in the group. Defaults to a line naming the group and listing its repos."),
     body_file: Optional[Path] = typer.Option(None, "--body-file", help="Read the group body from a file. Use this for anything long or shell-sensitive: the body is passed to gh through a file, so quoting is not the caller's problem."),
+    visibility: Optional[List[str]] = typer.Option(None, "--visibility", help="For a lane, NAME=public|private, repeatable: a lane of several repos must declare each one; a set that is not all public or all private is refused. A review carries its own, from review pin."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
     root: Optional[Path] = ROOT_OPTION,
 ) -> None:
     """Create a grouped set of per-repo PRs for a lane, or for the current review."""
     workspace_root = workspace_root.resolve()
     _refuse_review_beside_unit(owner_unit, review)
+    declared = _parse_visibility_flags(visibility or [])
+    if declared and owner_unit is None:
+        _refuse("--visibility is for a lane; a review carries each member's visibility: declare it with gr2 review pin --visibility NAME=public|private")
     if repo_path is not None:
         if owner_unit is not None:
             _refuse("--repo-path opens the PR of one branch for the review form; do not combine it with OWNER_UNIT")
@@ -5317,6 +5325,10 @@ def pr_create(
     branch_map = dict(lane_doc.get("branch_map", {}))
     repos: list[str] = []
     remotes: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    names: dict[str, str] = {}
+    if unknown := sorted(declared.keys() - set(lane_doc.get("repos", []))):
+        _refuse(f"--visibility names {', '.join(unknown)}, which is no repo of lane {resolved_lane}")
     for repo_name in lane_doc.get("repos", []):
         repo_spec = next(repo for repo in spec.get("repos", []) if repo.get("name") == repo_name)
         remote = str(repo_spec.get("url", "")).strip()
@@ -5324,6 +5336,7 @@ def pr_create(
             _refuse(f"{repo_name}: its url carries credentials or cannot be parsed; use a url without them")
         repo = _repo_slug_from_url(remote, repo_name)
         repos.append(repo)
+        seen[repo], names[repo] = declared.get(repo_name, ""), repo_name
         if remote:
             remotes[repo] = remote
     if body is not None and body_file is not None:
@@ -5350,6 +5363,8 @@ def pr_create(
             body=group_body or _default_pr_group_body(owner_unit, resolved_lane, repos),
             draft=draft,
             remotes=remotes,
+            visibility=seen,
+            names=names,
         )
     except pr_ops.SiblingLinkError as exc:
         # The group is already persisted, so print it and fail: a half-linked set that

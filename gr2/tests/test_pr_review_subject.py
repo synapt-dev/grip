@@ -75,7 +75,7 @@ def reviewed(tmp_path, monkeypatch):
         (author / k / "p.txt").write_text(k + " reviewed\n")
         git(author / k, "commit", "-am", "change")
         heads[k] = git(author / k, "rev-parse", "HEAD")
-    bound = gr2(author, monkeypatch, "review", "bind")
+    bound = gr2(author, monkeypatch, "review", "bind", *(a for k in KEYS for a in ("--visibility", f"{k}=public")))
     assert bound.exit_code == 0, bound.output
     for k in KEYS:  # the reviewed branch is pushed after the bind, as an author does before opening PRs
         git(author / k, "push", tmp_path / (k + ".git"), "feat/two-member")

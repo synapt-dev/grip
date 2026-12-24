@@ -41,6 +41,15 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - **A check sends its own record and no other** (`gr2`). It sends each remote the records it holds already and the new
   one. Records the clone keeps besides stay in the clone. A check whose push failed is run again to be sent.
 
+- **`gr2 pr create` opens a set only when it is all public or all private** (`gr2`). Any other set of several repos is
+  refused with `visibility_mismatch` before a pull request is opened. A review carries what `gr2 review pin
+  --visibility` declared; a lane of several repos now needs `--visibility NAME=public|private` for each one. To open one
+  repo's pull request by itself, use `gr2 pr create --repo-path <checkout> --base <branch>` with a member checkout of
+  the workspace; for a lane, push its branches with `gr2 lane push` and open each one at its host.
+
+- **`gr2 pr create` keeps the record of a review's closed pull requests when it refuses the set** or a member of
+  it (`gr2`). It replaces that record after those checks.
+
 - **gr1 pane capture is bounded.** `gr spawn up` now pipes each pane's output to a capture worker that rotates
   `output.log` at 10 MiB and keeps one previous segment as `output.log.1`, so a busy pane no longer grows its
   log without limit. Current output keeps flowing through a rotation. A capture setup error warns and the

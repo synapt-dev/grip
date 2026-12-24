@@ -86,6 +86,89 @@ def test_the_workspace_is_ready_for_the_next_command(here, pushed, monkeypatch):
     assert out.exit_code == 0, out.output
 
 
+def _member_lines() -> dict[str, str]:
+    out = gr2("status")
+    assert out.exit_code == 0, out.output
+    return {ln.split()[0]: ln for ln in out.stdout.splitlines() if ln.split()[0] in MEMBERS}
+
+
+def test_status_has_a_line_for_every_member_in_either_kind_of_root(here, pushed, monkeypatch):
+    root, pins = here / "desk" / "mine", pushed["pins"]
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    monkeypatch.chdir(root)
+    branch = {m: git(root / m, "branch", "--show-current") or "-" for m in MEMBERS}
+    line = "{0} {1} branch={2} head={3} pin={3} ahead=0 behind={4} dirty=0{5}"
+    assert _member_lines() == {
+        "api": line.format("api", "stale", branch["api"], pins["api"][:7], 1, "  (the upstream has moved past the pin)"),
+        "web": line.format("web", "upstream", branch["web"], pins["web"][:7], 0, "")}
+
+
+def test_status_names_a_checkout_that_has_moved_off_its_pin(here, pushed, monkeypatch):
+    root, pins = here / "desk" / "mine", pushed["pins"]
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    monkeypatch.chdir(root)
+    api = _member_lines()["api"]
+    git(root / "web", "commit", "-q", "--allow-empty", "-m", "own")
+    (root / "web" / "new.txt").write_text("new\n")
+    lines = _member_lines()
+    assert lines["api"] == api
+    assert lines["web"].startswith("web unpinned ") and f"pin={pins['web'][:7]} ahead=1 behind=0 dirty=1" in lines["web"]
+    assert lines["web"].endswith("(the checkout has moved off the pin)")
+
+
+def test_status_says_when_the_upstream_has_moved_past_the_pin(here, pushed, monkeypatch):
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    other = here / "other-desk"
+    git(here, "clone", "-q", str(pushed["urls"]["web"]), str(other))
+    git(other, "commit", "-q", "--allow-empty", "-m", "moved on")
+    git(other, "push", "-q", "origin", "HEAD")
+    monkeypatch.chdir(root)
+    web = _member_lines()["web"]
+    assert web.startswith("web stale ") and "ahead=0 behind=1 dirty=0" in web
+    assert web.endswith("(the upstream has moved past the pin)")
+
+
+def test_status_of_a_full_mode_root_says_when_no_upstream_has_the_pin(here, pushed, monkeypatch):
+    if pushed["shape"] != "full":
+        pytest.skip("a store root says it in its own words")
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    empty = here / "empty.git"
+    git(here, "init", "-q", "--bare", "-b", "main", str(empty))
+    seed = here / "seed-other"
+    git(here, "init", "-q", "-b", "main", str(seed))
+    git(seed, "commit", "-q", "--allow-empty", "-m", "another history")
+    git(seed, "push", "-q", str(empty), "main")
+    git(root / "web", "remote", "set-url", "origin", str(empty))
+    monkeypatch.chdir(root)
+    web = _member_lines()["web"]
+    assert web.startswith("web missing ") and web.endswith("(the upstream branch does not contain the pin)")
+
+
+def test_status_of_a_full_mode_root_says_when_a_remote_cannot_be_read(here, pushed, monkeypatch):
+    if pushed["shape"] != "full":
+        pytest.skip("a store root says it in its own words")
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    shutil.move(pushed["urls"]["web"], here / "gone.git")
+    monkeypatch.chdir(root)
+    lines = _member_lines()
+    assert lines["api"].startswith("api stale ")
+    assert lines["web"].startswith("web cannot-measure ") and "ahead=? behind=? dirty=0" in lines["web"]
+    assert lines["web"].endswith("(its remote could not be read)")
+
+
+def test_status_of_a_full_mode_root_names_a_member_that_is_not_here(here, pushed, monkeypatch):
+    if pushed["shape"] != "full":
+        pytest.skip("a store root lists its members already")
+    git(here, "clone", "-q", str(pushed["bare"]), str(here / "desk" / "bare-root"))
+    monkeypatch.chdir(here / "desk" / "bare-root")
+    assert _member_lines() == {
+        m: f"{m} cannot-measure branch=- head=- pin={pushed['pins'][m][:7]} ahead=? behind=? dirty=?"
+           "  (not checked out here; gr2 checkout brings it)" for m in MEMBERS}
+
+
 def test_a_member_that_cannot_be_fetched_names_the_folder_and_the_next_step(here, pushed, monkeypatch):
     shutil.move(pushed["urls"]["web"], here / "gone.git")
     out = gr2("clone", str(pushed["bare"]), "mine")

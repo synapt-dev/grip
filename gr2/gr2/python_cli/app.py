@@ -2124,7 +2124,7 @@ def status_cmd() -> None:
             grip_status_cmd(root=root.path, json_output=False)
             return
         found = _griplink_call(root, "status", griplink_mod().status)
-        for line in griplink_mod().status_lines(found):
+        for line in griplink_mod().status_lines(found) + _griplink_call(root, "status", griplink_mod().member_lines):
             typer.echo(line)
         return
     # This is intentionally a route, not a second status implementation: the

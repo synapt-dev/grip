@@ -636,6 +636,41 @@ def status_lines(found: dict) -> list[str]:
     return lines
 
 
+def member_lines(root: Path) -> list[str]:
+    """One line per member, clean or not, in the words and the order `gr2 status` gives at a store root: its state,
+    branch, head, pin, how far it is ahead of and behind its upstream, and how many entries are not committed."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .grip_cli import _store_status_line
+
+    pins = {m: _ls_tree(root, s)[PIN][2] for m, s in sorted(_links(root, _git(root, "write-tree")).items())}
+    with ThreadPoolExecutor(max_workers=8) as pool:  # each row asks its remote, as the store's status does
+        rows = list(pool.map(lambda m: _member_row(member_dir(root, m), m, pins[m]), pins))
+    return [_store_status_line(row) + row["note"] for row in rows]
+
+
+def _member_row(mrepo: Path, m: str, pin: str) -> dict:
+    """A member against its pin and its upstream: the upstream of the branch it is on, or the remote's own HEAD."""
+    from .grip_cli import _NOT_INSPECTED, STORE_STATUS_NOTES, _member_inspection
+
+    head = _try(mrepo, "rev-parse", "-q", "--verify", "HEAD^{commit}") if (mrepo / ".git").exists() else None
+    row = {"name": m, "pin": pin, "head": head}
+    if head is None:
+        return {**row, **_NOT_INSPECTED, "state": "cannot-measure", "note": "  (not checked out here; gr2 checkout brings it)"}
+    up = (_try(mrepo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+          or _try(mrepo, "rev-parse", "--abbrev-ref", "origin/HEAD") or "")
+    remote, _, branch = up.partition("/")
+    if not branch or gitops.run(mrepo, "fetch", "-q", "--", remote).returncode:
+        return {**row, **_member_inspection(mrepo, None), "state": "cannot-measure",
+                "note": "  (its remote could not be read)" if branch else "  (it has no upstream branch)"}
+    if gitops.is_ancestor(mrepo, pin, up) is not True:
+        state, note = "missing", "  (the upstream branch does not contain the pin)"
+    else:
+        state = "unpinned" if head != pin else "stale" if _try(mrepo, "rev-parse", up) != pin else "upstream"
+        note = STORE_STATUS_NOTES.get(state, "")
+    return {**row, **_member_inspection(mrepo, up), "state": state, "note": note}
+
+
 def record(root: Path, m: str, rid: str, text: str = "", kind: str = "review") -> str:
     """Append to record <rid>'s chain under member <m>, like a commit: the record names the member's pin. A new entry
     follows the record's branch; a pinned one stays pinned (moving a branch never re-attaches a detached head).

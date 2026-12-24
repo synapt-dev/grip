@@ -115,6 +115,31 @@ def test_a_workspace_above_is_not_taken_for_the_clone(here, pushed, monkeypatch)
     assert "it is no gr2 workspace" in out.stderr
 
 
+def test_a_clone_inside_a_lane_workspace_says_why_it_is_not_filled(here, pushed):
+    if pushed["shape"] == "full":
+        pytest.skip("a full-mode root is filled wherever it is")
+    (here / "desk" / ".grip").mkdir()
+    (here / "desk" / ".grip" / "workspace_spec.toml").write_text('workspace_name = "desk"\n')
+    out = gr2("clone", str(pushed["bare"]))
+    assert out.exit_code == 4
+    assert "inside the workspace of another root" in out.stderr
+
+
+def test_workspace_status_sees_the_workspace_that_clone_brought(here, pushed):
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    out = gr2("workspace", "status", str(root))
+    assert out.exit_code == 0, out.output
+    assert "No workspace detected" not in out.stdout
+    assert "`gr2 status` shows its members" in out.stdout
+
+
+def test_workspace_status_still_says_when_there_is_none(here):
+    assert "No workspace detected" in gr2("workspace", "status", str(here / "desk")).stdout
+    _bare(here, "plain")
+    assert "No workspace detected" in gr2("workspace", "status", str(here / "seed-plain")).stdout
+
+
 def test_a_folder_that_holds_something_is_left_as_it_is(here):
     (here / "desk" / "team").mkdir()
     (here / "desk" / "team" / "mine.txt").write_text("keep\n")

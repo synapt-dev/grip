@@ -2093,6 +2093,9 @@ def clone_cmd(
 
         refuse(f"the root could not be cloned ({_git_detail(cloned)}); nothing else was done", 5)
     root = root_verbs.find(path)
+    if root is None and root_verbs._is_store_root(path):
+        refuse(f"{path} is cloned, but it is inside the workspace of another root, where its members are not filled; "
+               "clone it somewhere outside", 4)
     if root is None or root.path != path:
         refuse(f"{path} is cloned, but it is no gr2 workspace: it has no grip.toml and records no member", 4)
     try:

@@ -36,6 +36,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   foreground launch.
 - **`gr2 clone ADDRESS [FOLDER]` brings a whole workspace.** It clones the root repository and puts each member at the
   commit the root records, in one command. Before, that was `git clone` and then `gr2 checkout` in the new folder.
+- **`gr2 workspace status` no longer says "No workspace detected" in a workspace whose root is its own git
+  repository.** It says what it looks for, and names `gr2 status`, which shows the members.
 
 ### Changed
 

@@ -102,11 +102,55 @@ def test_the_printed_full_mode_step_records_without_pushing(tmp_path: Path) -> N
     _commit(alpha, "f2")
     _refused(root)
     toml = root / "grip.toml"
+    assert (root / ".gitmodules").is_file()
     toml.write_text('mode = "full"\n' + toml.read_text())
     result = gr2(root, "commit", "-m", "carried", check=False)
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert result.stderr.count(".gitmodules is taken out") == 1, result.stderr
+    assert ".gitmodules" not in git(root, "ls-tree", "--name-only", "HEAD").stdout.split()
+    _commit(alpha, "again")
+    result = gr2(root, "commit", "-m", "carried again", check=False)
+    assert result.returncode == 0 and ".gitmodules" not in result.stderr, result.stderr  # said once, when it goes
     heads = git(remote, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.split()
     assert heads == ["refs/heads/main"], heads
+
+
+def test_the_hint_says_what_full_mode_takes_away(tmp_path: Path) -> None:
+    root, alpha, _ = _workspace(tmp_path)
+    _commit(alpha, "on-main")
+    assert "the root's .gitmodules is then taken out" in _line(_refused(root), "or keep it unpushed: ")
+
+
+def test_a_gitmodules_already_deleted_by_hand_leaves_the_record_too(tmp_path: Path) -> None:
+    root, alpha, _ = _workspace(tmp_path)
+    _commit(alpha, "on-main")
+    toml = root / "grip.toml"
+    toml.write_text('mode = "full"\n' + toml.read_text())
+    (root / ".gitmodules").unlink()
+    result = gr2(root, "commit", "-m", "carried", check=False)
+    assert result.returncode == 0 and ".gitmodules is taken out" in result.stderr, result.stderr
+    assert ".gitmodules" not in git(root, "ls-tree", "--name-only", "HEAD").stdout.split()
+
+
+def test_a_refused_full_mode_commit_leaves_gitmodules_alone(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from gr2.python_cli import grip_cli
+
+    root, alpha, _ = _workspace(tmp_path)
+    _commit(alpha, "on-main")
+    toml = root / "grip.toml"
+    toml.write_text('mode = "full"\n' + toml.read_text())
+    before = (root / ".gitmodules").read_bytes()
+
+    def refuse(*_args, **_kwargs):
+        raise grip_cli.NativeStoreRefusal("the record is not here", 4)
+
+    monkeypatch.setattr(grip_cli, "_stage_field_sidecar", refuse)
+    with pytest.raises(grip_cli.NativeStoreRefusal):
+        grip_cli._native_store_commit(root, "refused")
+    assert (root / ".gitmodules").read_bytes() == before
+    assert ".gitmodules" not in git(root, "diff", "--cached", "--name-only").stdout.split()
 
 
 def test_a_pin_on_another_remote_branch_gets_no_push_line(tmp_path: Path) -> None:

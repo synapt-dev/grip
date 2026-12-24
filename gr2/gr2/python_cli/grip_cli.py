@@ -2752,11 +2752,6 @@ def _native_store_commit(
         # grip.toml entry does, or the record would say feat/x in one file and dev in the other
         (root / ".gitmodules").write_text(render_gitmodules(changed), encoding="utf-8")
         _store_git(root, "add", "-f", ".gitmodules")   # -f: the generated .gitignore ignores everything not declared
-    elif full and not has_foreign_gitmodules(root):
-        # A compat store that flips to full carries the .gitmodules gr2 wrote; a recursive clone would try to init
-        # submodules at field-commit ids. gr2's own file is dropped; an adopted superproject's is left alone.
-        _store_git(root, "rm", "-q", "-f", "--cached", "--ignore-unmatch", ".gitmodules")
-        (root / ".gitmodules").unlink(missing_ok=True)
     if has_declaration:
         _store_git(root, "add", ".gitinclude")
     sidecar: list[str] = []   # the field sidecar paths staged (full mode)
@@ -2764,6 +2759,14 @@ def _native_store_commit(
         if full:
             sidecar += _stage_field_sidecar(root, member, layers_by_member.get(member["name"], []))
         _store_git(root, "update-index", "--add", "--cacheinfo", f"160000,{member['pin']},{member['path']}")
+    if full and not has_foreign_gitmodules(root) and (
+            (root / ".gitmodules").exists() or _store_git(root, "ls-files", "--", ".gitmodules").stdout):
+        # A compat store that flips to full carries the .gitmodules gr2 wrote; a recursive clone would try to init
+        # submodules at field-commit ids. gr2's own file is dropped; an adopted superproject's is left alone. After
+        # the loop above, which can still refuse: a commit that is not made takes nothing away.
+        _store_git(root, "rm", "-q", "-f", "--cached", "--ignore-unmatch", ".gitmodules")
+        (root / ".gitmodules").unlink(missing_ok=True)
+        typer.echo(FULL_DROPS_GITMODULES, err=True)
     if full:
         _keep_fields_sparse(root, sidecar)
     if full and changed:
@@ -3791,6 +3794,9 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
 
 # What each state means, said once beside the word in the human table (two operators
 # met `missing` beside pin == head and neither could tell what it referred to). JSON is unchanged.
+FULL_DROPS_GITMODULES = (
+    '.gitmodules is taken out: grip.toml says mode = "full", so a plain git clone --recurse-submodules of this root no '
+    "longer fills its members; after a git clone, gr2 store materialize does")
 STORE_STATUS_NOTES = {
     "layer": "  (the record's layers carry the pin; no remote has it, by design in full mode)",
     "missing": "  (the upstream branch does not contain the pin, and no layer carries it)",

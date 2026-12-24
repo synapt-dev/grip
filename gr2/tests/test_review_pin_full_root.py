@@ -166,7 +166,7 @@ def test_full_root_checkout_not_descended_from_its_pin(full, monkeypatch):
     out = _out(r)
     _bound(r, out, root)
     assert ("api (its remote-tracking tip refs/remotes/origin/main is not an ancestor of its checkout: if the member "
-            "remote moved after a promote, gr2 promote api again onto the moved tip, then pin)") in out, out
+            "remote moved after a promote, gr2 promote api again onto the moved tip, then pin;") in out, out
     assert "pin api " not in out, out
 
 

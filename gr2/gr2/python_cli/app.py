@@ -5984,7 +5984,8 @@ def review_bind(
                 "workspace pin, cannot take the live head as its base), and binding the other members "
                 "alone could review part of the change set; "
                 "no review id was minted. Make the pin readable in that checkout (gr2 store materialize, or fetch "
-                "the pin) and pin again, or name the rows with --repo/--remote/--base/--head or --rows-json"
+                "the pin) and pin again, or name the rows with --repo/--remote/--base/--head or --rows-json. To leave a "
+                "member out on purpose, name the others with --members"
             )
         if not choice.rows:
             if not choice.skipped:

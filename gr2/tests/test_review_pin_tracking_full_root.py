@@ -211,7 +211,7 @@ def test_a_tip_fetched_after_the_remote_moved_names_promote_again(full, monkeypa
     out = _out(r)
     assert r.exit_code != 0, out
     assert (f"api (its remote-tracking tip {TRACK} is not an ancestor of its checkout: if the member remote moved after "
-            "a promote, gr2 promote api again onto the moved tip, then pin)") in out, out
+            "a promote, gr2 promote api again onto the moved tip, then pin;") in out, out
     assert _reviews(root) == []
 
 

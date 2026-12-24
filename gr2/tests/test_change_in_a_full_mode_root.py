@@ -33,6 +33,7 @@ def _heads(root) -> dict:
 
 
 def test_the_road_status_names_ends_in_one_review_of_every_member(root):
+    """The remote of api has moved on since the pin, as it does when somebody else lands work meanwhile."""
     _edit(root, *MEMBERS)
     said = gr2("status").stdout.splitlines()
     assert "gr2 change <branch> -m <message> --repo-path api --repo-path web, at the root" in "\n".join(said)
@@ -40,9 +41,47 @@ def test_the_road_status_names_ends_in_one_review_of_every_member(root):
     assert out.exit_code == 0, out.stderr
     heads = _heads(root)
     assert out.stdout.splitlines() == [f"{m}: topic {heads[m][:7]} (1 paths)" for m in MEMBERS]
+    before = git(root, "for-each-ref")
+    out = gr2("review", "pin")
+    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    assert out.exit_code == 2 and "no review id was minted" in said, said
+    assert "cannot pin: api (" in said and "git -C api rebase origin/main, then pin" in said, said
+    assert git(root, "for-each-ref") == before, "half of a change is never pinned"
+    git(root, "-C", "api", "rebase", "-q", "-X", "theirs", "origin/main")  # the step it names, from the root
     out = gr2("review", "pin")
     assert out.exit_code == 0, out.output + out.stderr
-    assert all(heads[m][:12] in out.output + out.stderr for m in MEMBERS), out.stderr
+    assert all(sha[:12] in out.output + out.stderr for sha in _heads(root).values()), out.output + out.stderr
+
+
+def test_a_member_left_out_on_purpose_does_not_stop_the_pin_of_the_other(root):
+    _edit(root, *MEMBERS)
+    assert _change(*MEMBERS).exit_code == 0
+    out = gr2("review", "pin", "--members", "web")
+    said = out.output + out.stderr
+    assert out.exit_code == 0 and _heads(root)["web"][:12] in said and "api (excluded by --members)" in said, said
+
+
+def test_a_member_with_nothing_of_its_own_is_left_alone_and_said(root):
+    """api is only behind its remote: nothing of this change is in it, so web is pinned and the exit stays 0."""
+    _edit(root, "web")
+    assert _change("web").exit_code == 0
+    out = gr2("review", "pin")
+    said = out.output + out.stderr
+    assert out.exit_code == 0 and _heads(root)["web"][:12] in said and "not pinned: api (" in said, said
+
+
+def test_a_member_whose_change_is_still_on_the_root_stops_the_pin_of_the_other(root):
+    _edit(root, "web")
+    assert _change("web").exit_code == 0
+    _edit(root, "api")
+    git(root / "api", "add", "f")
+    out = gr2("commit", "-m", "api's part, on the root")
+    assert out.exit_code == 0, out.output + out.stderr
+    before = git(root, "for-each-ref")
+    out = gr2("review", "pin")
+    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    assert out.exit_code == 2 and "cannot pin: api (carries a change on the root" in said and "gr2 promote api" in said, said
+    assert git(root, "for-each-ref") == before
 
 
 def test_status_reads_a_members_own_commit_as_a_commit_never_as_staged_work(root):

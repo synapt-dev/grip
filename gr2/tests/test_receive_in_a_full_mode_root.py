@@ -26,8 +26,8 @@ def shared(here, monkeypatch):  # noqa: F811
     for m in MEMBERS:
         (here / "first" / m / "f").write_text(f"{m} edited\n")
     _ok("change", "topic", "-m", "one line in each", *[a for m in MEMBERS for a in ("--repo-path", m)])
-    _ok("review", "pin", *[a for m in MEMBERS for a in ("--visibility", f"{m}=private")])
-    rid = [w for w in _ok("review", "list").split() if w.startswith("gr:")][0]
+    pinned = _ok("review", "pin", *[a for m in MEMBERS for a in ("--visibility", f"{m}=private")])
+    rid = [w for w in pinned.split() if w.startswith("gr:")][-1]
     _ok("review", "publish", rid)
     return here, rid
 
@@ -49,6 +49,9 @@ def test_a_second_workspace_receives_the_review_and_opens_it(shared, shape, monk
     here, rid = shared  # noqa: F811
     second = _workspace(here, "second", shape)
     assert is_full_mode_root(second) is (shape == "full")
+    if shape == "plain":  # a plain workspace holds no clones of its members until the reader makes them
+        for m in MEMBERS:
+            git(here, "clone", "-q", str(here / f"{m}.git"), str(second / m))
     monkeypatch.chdir(second)
     before = git(second, "status", "--porcelain")
     out = gr2("review", "receive", rid, "--remote", str(here / "api.git"), "--all")

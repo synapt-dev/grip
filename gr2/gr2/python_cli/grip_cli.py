@@ -1471,16 +1471,13 @@ def _write_gitignore(root: Path, members: list[dict[str, str]]) -> None:
 
 def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool) -> None:
     """Full mode makes a griplink root (section 13): main and an empty STOOK, then each --clone added as a member.
-    It makes a NEW root: a directory that already holds a git repository, and --member (adopt an existing
-    checkout), are refused at 4; full mode has no adopt step."""
+    A repository that is there already, clean and on main, becomes the root with its history as it is. --member (adopt
+    an existing checkout) is refused at 4; full mode has no adopt step."""
     from . import griplink
 
     if member_paths:
         typer.echo("--member: full mode adds members by url (--clone NAME=URL, or gr2 add <url>); adopting an existing "
                    "checkout is not a full-mode step", err=True)
-        raise typer.Exit(code=4)
-    if (root / ".git").exists():
-        typer.echo(f"{root} already holds a git repository; full mode makes a new workspace root", err=True)
         raise typer.Exit(code=4)
     checkouts = sorted(p.name for p in root.iterdir() if (p / ".git").exists()) if root.is_dir() else []
     if checkouts:
@@ -1492,6 +1489,7 @@ def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool)
         griplink.init(root)
         for name, url in clones:
             griplink.add(root, name, url)
+        author = griplink.writes_as(root)
     except griplink.GriplinkRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=exc.code)
@@ -1499,9 +1497,10 @@ def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool)
         typer.echo(f"{STORE_INCOMPLETE_PREFIX}{exc}", err=True)
         raise typer.Exit(code=5)
     if json_output:
-        typer.echo(json.dumps({"status": "initialized", "path": str(root), "store": "griplink"}))
+        typer.echo(json.dumps({"status": "initialized", "path": str(root), "store": "griplink", "author": author}))
     else:
         typer.echo(f"Initialized full-mode workspace root at {root}")
+        typer.echo(f"Its commits are written as {author}")
 
 
 def _parse_clone_values(values: list[str], label: str = "--clone values") -> list[tuple[str, str]]:

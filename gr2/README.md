@@ -167,6 +167,8 @@ gr2 store init --mode full ~/full --clone api=$API --clone web=$WEB
 cd ~/full
 ```
 
+It says under which name and address its commits are written. For another name, or for a root in a repository you have already (one made at a host with a README, say), go into that repository first, set `git config user.name` and `git config user.email` there, and run `gr2 store init --mode full` in it. It must be on `main` with nothing uncommitted, and it keeps its history.
+
 Edit a file in `api` (say `api/README`), then commit it from the root, give the root its remote, and push:
 
 ```bash

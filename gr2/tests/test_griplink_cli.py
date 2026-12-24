@@ -208,14 +208,9 @@ def test_outside_any_root_commit_is_the_one_repo_commit(tmp_path, monkeypatch):
     assert git(repo, "log", "-1", "--format=%s") == "one repo"
 
 
-def test_full_mode_init_refuses_an_existing_repo_and_member_paths(tmp_path, monkeypatch):
+def test_full_mode_init_refuses_member_paths(tmp_path, monkeypatch):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
-    existing = tmp_path / "E"
-    existing.mkdir()
-    git(existing, "init", "-q")
-    r = gr2(tmp_path, monkeypatch, "store", "init", "--mode", "full", "E")
-    assert r.exit_code == 4 and "already holds a git repository" in r.stderr
     r = gr2(tmp_path, monkeypatch, "store", "init", "--mode", "full", "--member", "x", "N")
     assert r.exit_code == 4 and not (tmp_path / "N").exists()
 

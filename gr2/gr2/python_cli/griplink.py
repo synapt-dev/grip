@@ -293,7 +293,7 @@ def _set_field(root: Path, path: str, value: str) -> None:
     _pending_file(root).write_text(json.dumps(p, indent=1, sort_keys=True))
 
 
-def _one_branch(root: Path, verb: str) -> None:
+def _one_branch(root: Path, *verb: str) -> None:
     """Full mode carries one root branch for now: any root branch but main is refused by name, with the next step."""
     branch = _try(root, "symbolic-ref", "--short", "-q", "HEAD")
     if branch != "main":
@@ -302,7 +302,7 @@ def _one_branch(root: Path, verb: str) -> None:
         else:
             step = "git switch main"
         raise GriplinkRefusal(f"{branch or 'a detached HEAD'}: {ONE_BRANCH}; next: {step}, then gr2 "
-                              f"{shlex.quote(verb)} again", 3)
+                              f"{shlex.join(verb)} again", 3)
 
 
 def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None = None,
@@ -338,14 +338,37 @@ def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None 
 
 
 # ---- the store ---------------------------------------------------------------------------------------------------
+def _can_become_a_root(root: Path) -> None:
+    """Refuses, with nothing changed, a repository that init would have to change or could not read as a root."""
+    if _cur(root, "HEAD") is not None:
+        _one_branch(root, *"store init --mode full".split())
+    if _git(root, "status", "--porcelain"):
+        raise GriplinkRefusal(f"{root} has files that are not committed; commit or remove them, then run it again. "
+                              "Nothing was changed", 3)
+    if _cur(root, "HEAD") is not None and any(mode == "160000" for mode, _, _ in _ls_tree(root, "HEAD", recursive=True).values()):
+        raise GriplinkRefusal(f"{root} holds submodules, which full mode does not take over; make the root in a new "
+                              "directory. Nothing was changed", 4)
+
+
+def writes_as(root: Path) -> str:
+    """The name and address git writes this root's commits under: "Name <address>"."""
+    return _git(root, "var", "GIT_AUTHOR_IDENT").rsplit(">", 1)[0] + ">"
+
+
 def init(root: Path) -> str:
-    """A new full-mode root: main (the shadow) and an empty STOOK."""
+    """A full-mode root: main (the shadow) and an empty STOOK. A repository that is there already becomes the root
+    with its history as it is; one without a commit gets the first one, on main."""
     root.mkdir(parents=True, exist_ok=True)
-    _git(root, "init", "-q", "-b", "main", ".")
+    if (root / ".git").exists():
+        _can_become_a_root(root)
+    else:
+        _git(root, "init", "-q", "-b", "main", ".")
     _git(root, "config", "fetch.recurseSubmodules", "false")
-    (root / "README.md").write_text(f"# {root.name}\n")
-    _git(root, "add", "README.md")
-    _git(root, "commit", "-q", "--no-verify", "-m", "workspace")
+    if _cur(root, "HEAD") is None:
+        _git(root, "symbolic-ref", "HEAD", MAIN)
+        (root / "README.md").write_text(f"# {root.name}\n")
+        _git(root, "add", "README.md")
+        _git(root, "commit", "-q", "--no-verify", "-m", "workspace")
     _git(root, "update-ref", STOOK, _git(root, "commit-tree", _git(root, "rev-parse", "HEAD^{tree}"), input="stook\n"))
     return _git(root, "rev-parse", "HEAD")
 
@@ -360,6 +383,9 @@ def add(root: Path, m: str, url: str) -> str:
     if mrepo.parent.exists():
         raise GriplinkRefusal(f"{m}: {mrepo.parent.name} is already at this root (an existing member, or one left by an "
                               "earlier add); nothing was changed", 3)
+    if (root / m).exists() and not (root / m).is_symlink():
+        raise GriplinkRefusal(f"{m}: this root has a file or folder of that name; give the member another name. "
+                              "Nothing was changed", 3)
     mrepo.parent.mkdir(parents=True)
     try:
         gitops.out(root, "clone", "-q", "--", url, str(mrepo))

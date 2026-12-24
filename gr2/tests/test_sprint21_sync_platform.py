@@ -807,6 +807,10 @@ def test_pr_merge_success_receipts_keep_adapter_provenance_when_membership_match
     ]
 
 
+# A lane of several repos says of each one what it is, or `pr create` refuses it.
+DECLARED = ["--visibility", "app=public", "--visibility", "api=public"]
+
+
 def test_pr_create_persists_group_state_by_pr_group_id(tmp_path: Path, monkeypatch) -> None:
     workspace_root = tmp_path / "workspace"
     workspace_root.mkdir()
@@ -869,7 +873,7 @@ def test_pr_create_persists_group_state_by_pr_group_id(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(app_module.platform_ops, "get_platform_adapter", lambda name="github": FakeAdapter())
 
-    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", "--json"])
+    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", *DECLARED, "--json"])
     assert result.exit_code == 0
     payload = json.loads(result.stdout)
     assert payload["pr_group_id"].startswith("pg_")
@@ -1243,7 +1247,7 @@ def test_pr_create_exits_non_zero_when_a_sibling_edit_fails(tmp_path: Path, monk
 
     monkeypatch.setattr(app_module.platform_ops, "get_platform_adapter", lambda name="github": HalfLinkedAdapter())
 
-    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", "--json"])
+    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", *DECLARED, "--json"])
 
     assert result.exit_code != 0, "a half-linked set must NOT exit 0"
     # AND IT MUST FAIL DELIBERATELY. `exit_code != 0` alone is satisfied by a crash:
@@ -1442,7 +1446,7 @@ def test_pr_create_for_a_github_url_without_owner_repo_hands_gh_the_bare_name(
     adapter = _NeverCreateAdapter()
     monkeypatch.setattr(app_module.platform_ops, "get_platform_adapter", lambda name="github": adapter)
 
-    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router"])
+    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", *DECLARED])
 
     # The adapter records the first request and then raises, so one request is all this row reads.
     assert [request.repo for request in adapter.created] == ["app"], result.output
@@ -1458,6 +1462,6 @@ def test_pr_create_for_a_github_url_with_a_trailing_slash_hands_gh_owner_repo(tm
     adapter = _NeverCreateAdapter()
     monkeypatch.setattr(app_module.platform_ops, "get_platform_adapter", lambda name="github": adapter)
 
-    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router"])
+    result = runner.invoke(app, ["pr", "create", str(workspace_root), "atlas", "feat-router", *DECLARED])
 
     assert [request.repo for request in adapter.created] == ["acme/api"], result.output

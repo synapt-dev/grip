@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Sequence
 
-from . import gitops
+from . import gitops, next_steps
 from .keys import member_path_key
 
 DECLARED_SET_CHECK = "declared_set"
@@ -313,6 +313,12 @@ def mode_refusal(declaration: Declaration) -> str | None:
     return None
 
 
+def _check_step(dset: DeclaredSet) -> str:
+    """The set check to type, with the declaration it asks for: every member, and the workspace itself as `.`."""
+    said = " ".join(f"--visibility {next_steps._shown(name)}=public|private" for name in (*dset.members, "."))
+    return f"gr2 check set <workspace> --root-commit <sha> --set {next_steps._shown(dset.name)} " + said + " -- <command>"
+
+
 def judge(root: Path, declaration: Declaration, dset: DeclaredSet, member: str, head: str,
           rows: Sequence[Mapping], tie: Callable[[str, str], str | None] | None = None) -> str | None:
     """None when a `declared_set` record covers this member at this head, else the named refusal.
@@ -326,7 +332,8 @@ def judge(root: Path, declaration: Declaration, dset: DeclaredSet, member: str, 
     named =[r for r in rows if r.get("name") == DECLARED_SET_CHECK and r.get("set_name") == dset.name]
     if not named:
         return (f"declared_set_absent: {member} belongs to set {dset.name!r}, which needs one record over all of "
-                f"{list(dset.members)}; commit the workspace with every pin, run `check set --root-commit <sha>`, then merge")
+                f"{list(dset.members)}; commit the workspace with every pin, "
+                f"run `{_check_step(dset)}`, then merge")
     by_commit: dict[str, list[Mapping]] = {}
     for row in named:
         by_commit.setdefault(str(row.get("root_commit")), []).append(row)
@@ -358,7 +365,8 @@ def _judge_one(root: Path, declaration: Declaration, dset: DeclaredSet, member: 
     recorded = row.get("declared_members")
     if not isinstance(recorded, list) or sorted(recorded) != list(dset.members):
         return (f"declared_set_changed: set {dset.name!r} is declared as {list(dset.members)} now and the record "
-                f"was made for {recorded}; run `check set --root-commit` again")
+                f"was made for {recorded}; "
+                f"run `{_check_step(dset)}` again")
     commit = row.get("root_commit")
     if not isinstance(commit, str) or not _HEX40.fullmatch(commit) \
             or gitops.run(root, "cat-file", "-e", f"{commit}^{{commit}}").returncode:

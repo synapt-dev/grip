@@ -147,7 +147,10 @@ def test_local_cas_race_retries_without_losing_winner(repositories, monkeypatch)
 
     monkeypatch.setattr(check_records, '_git', race)
     check_records.publish_observation(repo, remote, receipt(head))
-    assert fired and {r['name'] for r in read(repo, remote, head)['records']} == {'test', 'other'}
+    # The other writer's row stays in the clone, and it is that writer's to send: this one sends its own row alone.
+    assert fired and {r['name'] for r in read(repo, remote, head)['records']} == {'test'}
+    kept = check_records._entries(repo, check_records._local_snapshot(repo))[head[:2] + '/' + head[2:]]
+    assert {r['name'] for r in check_records._records(original(repo, 'cat-file', 'blob', kept), head)} == {'test', 'other'}
 
 
 def test_applied_push_with_lost_ack_is_reconciled(repositories, monkeypatch):

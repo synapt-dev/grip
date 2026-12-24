@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -625,6 +626,34 @@ def group_routing(adapter: PlatformAdapter, group: Mapping[str, object]) -> dict
     return {str(m["repo"]): member_routing(adapter, str(m["repo"]), m) for m in group["prs"]}  # type: ignore[index]
 
 
+class PRSetVisibilityError(AdapterError):
+    """The set is not declared all public or all private, so it is not opened as one group."""
+
+
+def refuse_mixed_set(repos: list[str], visibility: Mapping[str, str], names: Mapping[str, str] | None = None,
+                     push: str = "") -> None:
+    """A set is opened when each repo is declared and all are of one kind, public or private. One repo alone is no set.
+    ``names`` gives each repo the member name that --visibility takes; a refusal prints that one. --repo-path takes a
+    member checkout of the workspace and no lane folder, so for a lane ``push`` is the command that pushes it."""
+    if len(repos) < 2:
+        return
+    names = names or {}
+    if silent := [names.get(repo, repo) for repo in repos if not visibility.get(repo)]:
+        raise PRSetVisibilityError(
+            f"visibility_mismatch: {', '.join(silent)} declares no visibility and reads public, so nothing was "
+            "opened. Declare each one with --visibility NAME=public|private: "
+            "on gr2 pr create for a lane, on gr2 review pin for a review")
+    if private := [names.get(repo, repo) for repo in repos if visibility[repo] == "private"]:
+        if len(private) < len(repos):
+            raise PRSetVisibilityError(
+                f"visibility_mismatch: {', '.join(private)} is private and the set holds a public repo, so nothing "
+                "was opened. " + (
+                    f"Push the branches and open each pull request at its host: {push}"
+                    if push else
+                    "Open each one by itself: gr2 pr create <workspace> --repo-path <checkout> --base <branch>, with the "
+                    "member's checkout in the workspace; work in a lane is pushed with gr2 lane push and opened at its host"))
+
+
 def create_pr_group(
     workspace_root: Path,
     owner_unit: str,
@@ -640,8 +669,11 @@ def create_pr_group(
     draft: bool = True,
     review_target: str | None = None,
     remotes: Mapping[str, str] | None = None,
+    visibility: Mapping[str, str] | None = None,
+    names: Mapping[str, str] | None = None,
 ) -> dict:
-    """Create linked PRs across repos and emit pr.created. A group opened for a review
+    """Create linked PRs across repos and emit pr.created. ``visibility`` declares each repo public or private; a
+    set of several that is not all of one kind is refused before the platform is called, by its ``names``. A group opened for a review
     records its `review_target` (gr:<sha>); that field, not a unit or lane, is how the pr
     verbs find it again."""
     if len(set(repos)) != len(repos):
@@ -649,6 +681,8 @@ def create_pr_group(
     require_adapter_capability(adapter, "create_pr")
     if len(repos) > 1:
         require_adapter_capability(adapter, "edit_pr_body")
+    push = "" if review_target else shlex.join(["gr2", "lane", "push", str(workspace_root), owner_unit, lane_name])
+    refuse_mixed_set(repos, visibility or {}, names, push)
     pr_group_id = _generate_group_id()
     prs: list[dict] = []
 

@@ -170,6 +170,7 @@ def _group(workspace: Path, adapter: _RecordingAdapter, *, body: str = "gr2 PR g
         base_branch="main",
         head_branch="set-lane",
         repos=["synapt-dev/gitgrip-test-1", "synapt-dev/gitgrip-test-2"],
+        visibility=dict.fromkeys(["synapt-dev/gitgrip-test-1", "synapt-dev/gitgrip-test-2"], "public"),
         adapter=adapter,
         actor="agent:apollo",
         body=body,

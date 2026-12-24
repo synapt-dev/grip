@@ -53,7 +53,7 @@ def test_nested_ambient_pr_reader_uses_marked_group(reviewed, monkeypatch, verb)
         git(ambient, "config", "--local", f"url.file://{reviewed['bare'][key]}.insteadOf", URL[key])
         git(ambient / key, "switch", "-c", "feat/decoy")
         git(ambient / key, "commit", "--allow-empty", "-m", "decoy review")
-    bound = gr2(ambient, monkeypatch, "review", "bind")
+    bound = gr2(ambient, monkeypatch, "review", "bind", *(a for k in KEYS for a in ("--visibility", f"{k}=public")))
     assert bound.exit_code == 0, bound.output
     decoy_target = bound.stdout.strip()
     for key in KEYS:

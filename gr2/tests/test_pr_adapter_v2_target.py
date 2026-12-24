@@ -112,6 +112,7 @@ def _create(tmp_path: Path, adapter: object) -> dict:
         base_branch="main",
         head_branch="feat",
         repos=["app", "lib"],
+        visibility=dict.fromkeys(["app", "lib"], "public"),
         adapter=adapter,  # type: ignore[arg-type]
         actor="a",
         remotes=REMOTES,

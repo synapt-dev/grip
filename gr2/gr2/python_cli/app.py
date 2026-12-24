@@ -959,8 +959,6 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
     existing = pr_ops.review_pr_groups(workspace_root, target)
     if any(len(pr_ops.closed_members(adapter, group)) < len(group.get("prs", [])) for _, group in existing):
         _refuse(f"a PR group for review {target} already exists; read it with `gr2 pr status`")
-    for path, _ in existing:  # every recorded PR is closed: the new group replaces the record
-        path.unlink()
     v2 = adapter if platform_ops.adapter_api_version(adapter) >= 2 else None
     on_host = _review_members_on_host(workspace_root, members, v2)
     from . import review_members
@@ -1001,6 +999,11 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
         raise typer.Exit(code=2)
     group_body = body_file.read_text(encoding="utf-8") if body_file is not None else body
     head, repos = next(iter(heads.values())), list(on_host)
+    states = _review_call(grip._read_repo_state, workspace_root, _strip_gr_prefix(target), bind=True)
+    seen_as = {slug: states[m["key"]].get("visibility", "") for slug, (m, _) in on_host.items()}
+    pr_ops.refuse_mixed_set(repos, seen_as, {slug: m["key"] for slug, (m, _) in on_host.items()})
+    for path, _ in existing:  # every recorded PR is closed: the new group replaces the record, once the set may open
+        path.unlink()
     try:
         payload = pr_ops.create_pr_group(
             workspace_root=workspace_root, owner_unit="review", lane_name=target, title=title or head,
@@ -1008,6 +1011,7 @@ def _pr_create_for_review(workspace_root, review, platform, base_branch, draft, 
             adapter=adapter, actor="agent:review",
             body=group_body or _default_pr_group_body("review", target, repos), draft=draft, review_target=target,
             remotes={slug: m["remote"] for slug, (m, _) in on_host.items()},
+            visibility=seen_as,
         )
     except pr_ops.SiblingLinkError as exc:
         typer.echo(json.dumps(exc.group, indent=2))
@@ -2872,7 +2876,7 @@ def _root_commit(root, message: str, *, stage_all: bool, amend: bool) -> None:
         typer.echo(f"committed {done['shadow']} ({moved})")
 
 
-def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool) -> None:
+def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool, private_remote: bool = False) -> None:
     """gr2 push at a griplink root pushes the root (--root is accepted and changes nothing); an older-shape store
     refuses and keeps gr2 store push. A root found by its gitlink alone refuses in _griplink_call, naming the fetch."""
     from . import root_verbs
@@ -2884,7 +2888,7 @@ def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool)
     # Spec 13.2 push, amended for 13.8 q2: every root push first sends each member's pin its member remote
     # lacks, so the CLI always asks griplink for the member half.
     done = _griplink_call(root, "push", griplink_mod().push, remote=remote or "origin", allow_rewind=allow_rewind,
-                         push_members=True, fetch_from=remote or "origin", fetch_lenient=True)
+                         private_remote=private_remote, push_members=True, fetch_from=remote or "origin", fetch_lenient=True)
     typer.echo(json.dumps(done) if not isinstance(done, str) else done)
 
 
@@ -3060,6 +3064,10 @@ def push_cmd(
         False, "--allow-rewind", help="At a full-mode workspace root: let a member move back from what the remote "
         "recorded, recorded"
     ),
+    private_remote: bool = typer.Option(
+        False, "--private-remote", help="At a full-mode workspace root: say that the root's remote is private. The root "
+        "holds its members' files, so gr2 push refuses a remote on another host until this clone has said it once"
+    ),
 ) -> None:
     """Push one branch and verify its immutable remote commit.
 
@@ -3071,9 +3079,10 @@ def push_cmd(
     if repo_path is None:
         root = _root_for("push", "git push")
         if root is not None:
-            _root_push(root, root_push=root_push, remote=remote, allow_rewind=allow_rewind)
+            _root_push(root, root_push=root_push, remote=remote, allow_rewind=allow_rewind,
+                       private_remote=private_remote)
             return
-    if root_push or allow_rewind:
+    if root_push or allow_rewind or private_remote:
         typer.echo("Error: no full-mode workspace root at or above here", err=True)
         raise typer.Exit(code=2)
     target = (repo_path or Path.cwd()).resolve()
@@ -5270,12 +5279,16 @@ def pr_create(
     title: Optional[str] = typer.Option(None, "--title", help="Title for every PR in the group. Defaults to the lane name, which makes every PR in a set read identically; pass one when a reviewer must be able to tell the PRs apart."),
     body: Optional[str] = typer.Option(None, "--body", help="Body for every PR in the group. Defaults to a line naming the group and listing its repos."),
     body_file: Optional[Path] = typer.Option(None, "--body-file", help="Read the group body from a file. Use this for anything long or shell-sensitive: the body is passed to gh through a file, so quoting is not the caller's problem."),
+    visibility: Optional[List[str]] = typer.Option(None, "--visibility", help="For a lane, NAME=public|private, repeatable: a lane of several repos must declare each one; a set that is not all public or all private is refused. A review carries its own, from review pin."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
     root: Optional[Path] = ROOT_OPTION,
 ) -> None:
     """Create a grouped set of per-repo PRs for a lane, or for the current review."""
     workspace_root = workspace_root.resolve()
     _refuse_review_beside_unit(owner_unit, review)
+    declared = _parse_visibility_flags(visibility or [])
+    if declared and owner_unit is None:
+        _refuse("--visibility is for a lane; a review carries each member's visibility: declare it with gr2 review pin --visibility NAME=public|private")
     if repo_path is not None:
         if owner_unit is not None:
             _refuse("--repo-path opens the PR of one branch for the review form; do not combine it with OWNER_UNIT")
@@ -5317,6 +5330,10 @@ def pr_create(
     branch_map = dict(lane_doc.get("branch_map", {}))
     repos: list[str] = []
     remotes: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    names: dict[str, str] = {}
+    if unknown := sorted(declared.keys() - set(lane_doc.get("repos", []))):
+        _refuse(f"--visibility names {', '.join(unknown)}, which is no repo of lane {resolved_lane}")
     for repo_name in lane_doc.get("repos", []):
         repo_spec = next(repo for repo in spec.get("repos", []) if repo.get("name") == repo_name)
         remote = str(repo_spec.get("url", "")).strip()
@@ -5324,6 +5341,7 @@ def pr_create(
             _refuse(f"{repo_name}: its url carries credentials or cannot be parsed; use a url without them")
         repo = _repo_slug_from_url(remote, repo_name)
         repos.append(repo)
+        seen[repo], names[repo] = declared.get(repo_name, ""), repo_name
         if remote:
             remotes[repo] = remote
     if body is not None and body_file is not None:
@@ -5350,6 +5368,8 @@ def pr_create(
             body=group_body or _default_pr_group_body(owner_unit, resolved_lane, repos),
             draft=draft,
             remotes=remotes,
+            visibility=seen,
+            names=names,
         )
     except pr_ops.SiblingLinkError as exc:
         # The group is already persisted, so print it and fail: a half-linked set that
@@ -7741,6 +7761,10 @@ def check_set(
         None, "--root-commit",
         help="Check a DECLARED set (a [[sets]] table in grip.toml) at this root commit instead of a review"),
     set_name: Optional[str] = typer.Option(None, "--set", help="With --root-commit: the declared set to check"),
+    visibility: Optional[List[str]] = typer.Option(
+        None, "--visibility",
+        help="With --root-commit, NAME=public|private, repeatable: every member of the set must be declared, and the "
+             "workspace itself as .=public when a member is public (a review carries its members' visibility from review pin)"),
     at_remote_heads: Optional[str] = typer.Option(
         None, "--at-remote-heads",
         help="Check the review's members at the head this branch names on each member's remote NOW (after a move); "
@@ -7754,15 +7778,19 @@ def check_set(
     every member's remote as a check named `set` that carries this review and this set of heads. Exit 0 pass,
     1 fail, 2 refused or not published to every member.
     """
+    declared = _parse_visibility_flags(visibility or [])
     try:
+        if declared and root_commit is None:
+            raise check_records.CheckRefused("visibility_applies_to_root_commit: a review carries each member's visibility; "
+                                             "declare it when you pin (gr2 review pin --visibility NAME=public|private)")
         if at_remote_heads is not None:
             if root_commit is not None or set_name is not None:
                 raise check_records.CheckRefused("at_remote_heads_takes_a_review: gr2 check set <workspace> gr:<id> --at-remote-heads <branch> -- <command>")
             result = set_check.run_set_check_at_remote_heads(workspace_root, review_id, at_remote_heads, command or [])
         elif root_commit is not None:
             if review_id != ROOT_COMMIT_SUBJECT or not set_name:
-                raise check_records.CheckRefused("declared_set_check_needs_a_set: gr2 check set <workspace> --root-commit <sha> --set <name> -- <command>")
-            result = set_check.run_declared_set_check(workspace_root, set_name, root_commit, command or [])
+                raise check_records.CheckRefused("declared_set_check_needs_a_set: gr2 check set <workspace> --root-commit <sha> --set <name> --visibility <member>=public|private --visibility .=public|private -- <command>")
+            result = set_check.run_declared_set_check(workspace_root, set_name, root_commit, command or [], declared)
         elif set_name is not None:
             raise check_records.CheckRefused("set_applies_to_root_commit: pass --root-commit with --set")
         else:

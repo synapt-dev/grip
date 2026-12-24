@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a14]` below.
+Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for the next `v1.x` patch release. The gr2 changes already released are in `[gr2 2.0.0a15]` below.
 
 ### Added
 
@@ -49,6 +49,97 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   regardless of branch, and `--repo manifest` now selects the manifest. A
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
+
+## [gr2 2.0.0a15] - 2026-12-24
+
+gr2 runs a set check, and opens a set of pull requests, only when you have said which repositories are public and which
+are private. You say it with `--visibility NAME=public` or `--visibility NAME=private`. gr2 does not look at the host:
+the word is your statement, so declare what is true.
+
+### Changed
+
+- **`gr2 check set` follows the declared visibility**, by the rule of `gr2 review publish`: it runs on a review
+  whose members are all public or all private, with and without `--at-remote-heads`, and refuses any other with
+  `visibility_mismatch` before the command runs. Declare each member with `gr2 review pin --visibility`.
+- **`gr2 check set --root-commit` asks for `--visibility`.** A check over a declared set that ran before with
+  nothing declared now stops until you say `--visibility NAME=public|private` for every member. When a member is
+  public, the workspace must be declared public too, as `--visibility .=public`. A set whose members are all private
+  runs whatever the workspace is.
+- **A check sends its own record and no other.** It sends each remote the records it holds already and the new
+  one. Records the clone keeps besides stay in the clone. A check whose push failed is run again to be sent.
+- **`gr2 pr create` opens a set only when it is all public or all private.** Any other set of several repos is
+  refused with `visibility_mismatch` before a pull request is opened. A review carries what `gr2 review pin
+  --visibility` declared; a lane of several repos now needs `--visibility NAME=public|private` for each one. To open one
+  repo's pull request by itself, use `gr2 pr create --repo-path <checkout> --base <branch>` with a member checkout of
+  the workspace; for a lane, push its branches with `gr2 lane push` and open each one at its host.
+- **`gr2 pr create` keeps the record of a review's closed pull requests when it refuses the set** or a member of
+  it. It replaces that record after those checks.
+- **`gr2 push` of a full-mode root asks for a private remote.** The root holds its members' files and their addresses, so
+  a remote on another host is refused until this clone has said once, with `--private-remote`, that it is private. gr2
+  does not ask the host. A plain `git push` of the root does not make this check.
+- **`gr2 store push` makes the same check whichever version of gr2 wrote the workspace,** and for every address the push
+  goes to.
+
+### What to type
+
+- **After the upgrade, once in each workspace where you use `gr2 store`.** A workspace's git hooks run the gr2 that wrote
+  them; this points them at the new one:
+
+  ```
+  gr2 store init
+  ```
+
+`gr2 check set` over a review and `gr2 review merge` work in a store root; a full-mode root does not have them yet.
+
+- **A check over a review.** Pin with the words, publish, and check the id that pin prints:
+
+  ```
+  gr2 review pin <workspace> --visibility api=public --visibility web=public
+  gr2 review publish <workspace> gr:<id>
+  gr2 check set <workspace> gr:<id> -- <your test command>
+  ```
+
+  A review of several repositories that was pinned without the words is pinned again with them. It gets a new id;
+  publish that one.
+
+- **A check over a declared set.** Say it at each check; the workspace file has no word for it yet. The dot is the
+  workspace itself, and is needed when a member is public:
+
+  ```
+  gr2 check set <workspace> --root-commit <sha> --set <name> --visibility api=public --visibility web=public --visibility .=public -- <your test command>
+  ```
+
+- **Pull requests for a lane of several repositories:**
+
+  ```
+  gr2 pr create <workspace> <owner> <lane> --visibility api=public --visibility web=public
+  ```
+
+- **The first push of a full-mode root, in each clone,** when its remote is private:
+
+  ```
+  gr2 push --private-remote
+  ```
+
+- **Public and private repositories together.** gr2 does not land such a review yet. Check each repository by itself,
+  open each pull request by itself, and merge it at its host:
+
+  ```
+  gr2 check run <checkout> -- <your test command>
+  gr2 pr create <workspace> --repo-path <checkout> --base <branch>
+  ```
+
+  `<checkout>` is a member's folder in the workspace, not in a lane. For a lane, push the branches with
+  `gr2 lane push <workspace> <owner> <lane>` and open each pull request at its host.
+
+### Fixed
+
+- **`gr2` review lanes close after a restart of the machine.** gr2 remembers a lane's folders by disk number and inode
+  and compares both before it closes a lane, finishes a stopped close or recovers a stopped publication. macOS gives its
+  disks new numbers at a restart, so every lane from before one was refused with "allocated target physical identity
+  changed" and its disk space stayed in use. Now the inode is compared, and lanes made before a restart can be closed
+  again. Records written before this change work, and another folder at the same path is still refused.
+- **`gr2 check set` in an entered lane reads the lane's own clones,** not the workspace's shared checkouts.
 
 ## [gr2 2.0.0a14] - 2026-12-22
 

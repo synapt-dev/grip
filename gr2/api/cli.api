@@ -40,6 +40,7 @@ flag  check set --name <str>                                          stable
 flag  check set --root-commit <str>                                   stable
 flag  check set --root/-C <str>                                       stable
 flag  check set --set <str>                                           stable
+flag  check set --visibility <str>                                    stable
 verb  check set                                                       stable
 # check show
 arg   check show repo <str>                                           stable
@@ -453,6 +454,7 @@ flag  pr create --repo-path <str>                                     stable
 flag  pr create --review <str>                                        stable
 flag  pr create --root/-C <str>                                       stable
 flag  pr create --title <str>                                         stable
+flag  pr create --visibility <str>                                    stable
 verb  pr create                                                       stable
 # pr merge
 arg   pr merge lane_name <str>                                        stable
@@ -504,6 +506,7 @@ verb  pull (hidden)                                                   stable
 # push
 flag  push --allow-rewind                                             stable
 flag  push --force-with-lease                                         stable
+flag  push --private-remote                                           stable
 flag  push --remote <str>                                             stable
 flag  push --repo-path <str>                                          stable
 flag  push --root                                                     stable

@@ -19,9 +19,10 @@ from tests.test_review_merge_gate import _git_identity, git  # noqa: F401  (fixt
 runner = make_cli_runner()
 
 
-def check_set(w):
+def check_set(w, members=("producer", "consumer")):
+    said = [a for name in (*members, ".") for a in ("--visibility", f"{name}=public")]
     return runner.invoke(app, ["check", "set", str(w["author"]), "--root-commit", w["root"],
-                               "--set", "money", "--", *ACCEPT], catch_exceptions=False)
+                               "--set", "money", *said, "--", *ACCEPT], catch_exceptions=False)
 
 
 def _ids_out(stdout):
@@ -45,14 +46,14 @@ def test_check_set_prints_the_hint_for_ui_and_keeps_it_out_of_the_record(tmp_pat
 
 def test_ui_declared_into_the_set_has_nothing_to_hint(tmp_path, monkeypatch):
     w = _world(tmp_path, monkeypatch, consumer_adapted=True, in_set=["producer", "consumer", "ui"])
-    out = check_set(w)
+    out = check_set(w, ["producer", "consumer", "ui"])
     assert out.exit_code == 1, out.output  # the joint check is red on ui, as row D' measured
     assert hint_lines(out) == []
 
 
 def test_an_adapted_reader_outside_the_set_is_not_a_hit(tmp_path, monkeypatch):
     w = _world(tmp_path, monkeypatch, consumer_adapted=True, in_set=["producer"])
-    out = check_set(w)
+    out = check_set(w, ["producer"])
     assert [line.split()[1] for line in hint_lines(out)] == ["ui"], out.stderr  # amountCents is not the WORD amount
 
 

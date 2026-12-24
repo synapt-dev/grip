@@ -18,6 +18,11 @@ beside it: a member that a review record in the pushed history names is judged b
 of a member that NO record declares, sent to a destination that is not host-local, is refused unless the declaration
 below names that address (the record's own per-member answer, not a layer-level one).
 
+Both kinds stand in one more place. A store may hold FIELD-COMMITS (`member_field_tree`): the record of a member is
+then a commit of its own, a parent of the root's commit, with the layers in its entry 7 and the records in its entry 9.
+The root's tree names no path for them, so they are looked for by commit, in the same history, and judged by the same
+rule.
+
 The store may declare itself private for ONE address: `[store] visibility = "private"` with `origin = "<address>"`
 in the root's grip.toml, honoured only when the destination's canonical identity equals that address. gr2 does not
 check a host's real visibility; the line is the user's claim.
@@ -34,6 +39,9 @@ from .layout import FIELDS_DIR, GRIP_DIR
 _RECORD_PATH = re.compile(re.escape(FIELDS_DIR) + r"/[^/]+/records/[^/]+/[^/]+")
 _LAYER_PATH = re.compile(re.escape(FIELDS_DIR) + r"/[^/]+/layers/[^/]+")
 _HEX2 = re.compile(r"[0-9a-f]{2}")
+_FIELD_ENTRY = re.compile(r"([0-9]{3})\.")
+_FIELD_ENTRIES = (":(top,glob)007.*/**", ":(top,glob)009.*/**")   # layers and records, by number: the name is a hint
+_FIELD_SCHEMA = "dev.synapt.grip.field."
 
 
 def _git(root: Path, *args: str):
@@ -102,6 +110,35 @@ def layer_paths(root: Path, tips: list[str]) -> list[str]:
     return found
 
 
+def field_commits(root: Path, tips: list[str]) -> list[tuple[str, dict[int, tuple[str, str]]]]:
+    """Every field-commit in the history of `tips` that carries a layer or a record, as (commit, {field number: (entry
+    name, object)}). It is told by its schema entry, so a folder of the user's own that has such a name is not one."""
+    # --no-literal-pathspecs: with GIT_LITERAL_PATHSPECS set, git would read the two patterns as plain file names
+    walk = _git(root, "--no-literal-pathspecs", "log", "--full-history", "--format=%H", *tips, "--", *_FIELD_ENTRIES)
+    if walk.returncode:
+        raise RuntimeError(walk.stderr.strip() or "git log of the pushed history failed")
+    found: list[tuple[str, dict[int, tuple[str, str]]]] = []
+    for commit in walk.stdout.split():
+        listed = _git(root, "ls-tree", "-z", commit)
+        if listed.returncode:
+            raise RuntimeError(listed.stderr.strip() or f"git ls-tree of {commit} failed")
+        entries: dict[int, tuple[str, str]] = {}
+        for row in filter(None, listed.stdout.split("\0")):
+            head, name = row.split("\t", 1)
+            if number := _FIELD_ENTRY.match(name):
+                entries[int(number[1])] = (name, head.split()[2])
+        if 1 in entries and _text(root, entries[1][1]).startswith(_FIELD_SCHEMA) and entries.keys() & {7, 9}:
+            found.append((commit, entries))
+    return found
+
+
+def _text(root: Path, blob: str) -> str:
+    shown = _git(root, "cat-file", "blob", blob)
+    if shown.returncode:
+        raise RuntimeError(shown.stderr.strip() or f"git cat-file of {blob} failed")
+    return shown.stdout
+
+
 def _member_dir(path: str) -> str:
     """The member directory of a `<fields dir>/<member>/...` path."""
     return path.split("/")[len(FIELDS_DIR.split("/"))]
@@ -149,7 +186,19 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
     if declared is not None and identity(destination) == identity(declared):
         return
     recorded: set[str] = set()
-    for path, tree in record_trees(root, tips):
+    remotes: set[str] = set()
+    commits = field_commits(root, tips)
+    trees = record_trees(root, tips)
+    for commit, entries in commits:
+        if 9 in entries:
+            name, held = entries[9]
+            listed = _git(root, "ls-tree", "-z", held)
+            if listed.returncode:
+                raise RuntimeError(listed.stderr.strip() or f"git ls-tree of {held} failed")
+            for row in filter(None, listed.stdout.split("\0")):
+                head, number = row.split("\t", 1)
+                trees.append((f"{commit[:12]}:{name}/{number}", head.split()[2]))
+    for path, tree in trees:
         if _shape(root, tree) != "review":
             continue
         try:
@@ -159,6 +208,7 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
                 f"visibility_unreadable_record: the record at {path} cannot be read ({exc}), so its visibility is "
                 f"unknown and the push is refused", 2) from exc
         recorded.update(states)  # the members the record NAMES, not the directory it is filed under
+        remotes.update(identity(state["remote"]) for state in states.values())
         refusal = grip_mod.visibility_target_refusal(states, destination)
         if refusal:
             way_out = (f"push to a host-local target instead: gr2 store push --to <path>" if first_push else
@@ -169,6 +219,9 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
                 f"every push of this branch. To go on: {way_out}", 2)
 
     undeclared = [p for p in layer_paths(root, tips) if _member_dir(p) not in recorded]
+    # a field-commit names its member by address (entry 4)
+    undeclared += [f"{commit[:12]}:{entries[7][0]}" for commit, entries in commits if 7 in entries
+                   and (4 not in entries or identity(_text(root, entries[4][1])) not in remotes)]
     if undeclared and not _host_local(destination):
         way_out = ("push to a host-local target instead: gr2 store push --to <path>" if first_push else
                    "declare the store private for this address in grip.toml: [store] visibility = \"private\" "

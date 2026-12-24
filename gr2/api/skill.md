@@ -269,6 +269,7 @@ Push one branch and verify its immutable remote commit.
 - `--repo-path`: Repo to operate on (defaults to cwd; gr2 verbs are single-repo)
 - `--root`: Push the full-mode workspace root (the default)
 - `--allow-rewind`: At a full-mode workspace root: let a member move back from what the remote recorded, recorded
+- `--private-remote`: At a full-mode workspace root: say that the root's remote is private. The root holds its members' files, so gr2 push refuses a remote on another host until this clone has said it once
 
 ### gr2 review publish
 
@@ -319,6 +320,7 @@ Run ONE command over every member of a pinned review, side by side at the pinned
 - `--name` [default: set]: Name the set record is stored under
 - `--root-commit`: Check a DECLARED set (a [[sets]] table in grip.toml) at this root commit instead of a review
 - `--set`: With --root-commit: the declared set to check
+- `--visibility`: With --root-commit, NAME=public|private, repeatable: every member of the set must be declared, and the workspace itself as .=public when a member is public (a review carries its members' visibility from review pin)
 - `--at-remote-heads`: Check the review's members at the head this branch names on each member's remote NOW (after a move); recorded as remote_set, which no merge reads
 - `--root/-C`: The workspace root. Same as the leading WORKSPACE_ROOT argument; give one or the other.
 

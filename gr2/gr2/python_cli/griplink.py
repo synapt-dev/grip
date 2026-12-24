@@ -890,14 +890,40 @@ def _push_members(root: Path) -> tuple[list[str], dict[str, str]]:
     return sent, preflight
 
 
-def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_members: bool = False) -> dict:
+def _require_private_remote(root: Path, remote: str, said_private: bool) -> None:
+    """The root holds its members' files and addresses, so it goes to a remote on another host only when this clone has
+    said that the remote is private. The word is kept in the clone's own git config for each address git pushes to
+    (`pushurl` may differ from the fetch address, and there may be several), and never travels: another desk says it for
+    itself. gr2 does not ask the host; the word is the caller's. Refuses at exit 2 before anything is fetched or sent."""
+    from .read_review import _redact
+    from .store_visibility import _host_local
+
+    addresses = [a for a in _git(root, "remote", "get-url", "--push", "--all", remote).splitlines() if not _host_local(a)]
+    if said_private:
+        for address in addresses:
+            _git(root, "config", "--local", f"gr2.{address}.visibility", "private")
+    unsaid = [a for a in addresses
+              if gitops.run(root, "config", "--local", "--get", f"gr2.{a}.visibility").stdout.strip() != "private"]
+    if unsaid:
+        flag = "" if remote == "origin" else f" --remote={shlex.quote(remote)}"
+        raise GriplinkRefusal(
+            f"this workspace root holds its members' files and their addresses, and nothing here says that the remote "
+            f"{remote} ({', '.join(_redact(a) for a in unsaid)}) is private; nothing was pushed. next: if everyone who can read that remote may read every "
+            f"member, run gr2 push{flag} --private-remote (said once for each address, kept in this clone; gr2 does "
+            f"not ask the host)", 2)
+
+
+def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_members: bool = False,
+         private_remote: bool = False) -> dict:
     """One atomic push of main, SHADOW, STOOK and every member and record ref that is ahead; never forced. Refused, with nothing
     pushed: (1) "fetch first" when the remote's shadow is not an ancestor of ours after a fresh fetch; (2) an entry
     that would move back from what the remote's shadow recorded, by entry (--allow-rewind is the recorded
     exception). A remote whose shadow cannot be read (ls-remote or the fetch fails) refuses at exit 5. When git
-    refuses the push, its own words are printed, after the size sentence for a size refusal."""
+    refuses the push, its own words are printed, after the size sentence for a size refusal. Before all of that, a remote
+    on another host is refused until this clone has said it is private (`private_remote` says it)."""
     _one_branch(root, "push")
     _require_remote(root, remote, "pushed", "push")
+    _require_private_remote(root, remote, private_remote)
     theirs = None
     listed = gitops.run(root, "ls-remote", remote, MAIN)
     if listed.returncode:

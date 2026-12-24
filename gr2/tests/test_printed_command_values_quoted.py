@@ -67,6 +67,8 @@ _DIAGNOSTIC = re.compile(r"^(?:git|gr2) [\w-]+:|\b(?:failed|exited|timed out|ret
 _QUOTERS = {"_shown", "shown", "quote"}
 
 ALLOWLIST: dict[tuple[str, str], str] = {
+    ('gr2/python_cli/griplink.py', 'f"member, run gr2 push{flag} --private-remote (said once for each address, kept in this clone; gr2 does "'):
+        'flag is built quoted: shlex.quote(remote), griplink.py',
     ('gr2/python_cli/app.py', 'typer.echo(f"gr2 {verb}: no workspace root at or above {Path.cwd()}", err=True)'):
         'placeholder: verb is a literal root verb name from the caller (app.py root verbs)',
     ('gr2/python_cli/app.py', 'typer.echo(f"gr2 {verb}: this workspace is in an older shape; {verb} needs the full-mode shape; next: "'):

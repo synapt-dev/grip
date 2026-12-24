@@ -117,3 +117,12 @@ def test_ref_away_from_a_workspace_root_stages_nothing(here, monkeypatch):  # no
         out = gr2("add", *argv, "--ref", "dev")
         assert out.exit_code == 2 and "at a workspace root" in out.output + out.stderr, out.output + out.stderr
     assert git(one, "status", "--porcelain") == "?? f"
+
+
+def test_a_second_init_with_a_branch_is_refused_and_changes_nothing(here):  # noqa: F811
+    root = here / "W"
+    assert gr2("store", "init", "--mode", "full", str(root)).exit_code == 0
+    before = git(root, "rev-parse", "HEAD")
+    out = gr2("store", "init", "--mode", "full", str(root), "--ref", "api=dev")
+    assert out.exit_code == 4 and "members are added with gr2 add" in out.output + out.stderr, out.output + out.stderr
+    assert git(root, "rev-parse", "HEAD") == before and git(root, "status", "--porcelain") == ""

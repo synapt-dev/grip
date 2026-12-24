@@ -12,6 +12,7 @@ from pathlib import Path
 from .gitops import git, is_ancestor
 from .keys import member_path_key
 from .layout import grip_dir
+from .review_records import is_recorded_folder
 
 
 class ReviewAllocationError(ValueError):
@@ -104,7 +105,7 @@ def _read_allocation(workspace: Path, target: Path, *, owner_unit: str | None,
         if type(doc["disposable"]) is not bool or doc["state"] not in {"open", "closing"} or not isinstance(doc["members"], list) or not doc["members"]:
             raise ValueError("invalid allocation state or members")
         if target.exists():
-            if _physical(target) != doc["identity"]:
+            if not is_recorded_folder(doc["identity"], target):
                 raise ValueError("allocated target physical identity changed")
             for item in doc["members"]:
                 relative = Path(item["path"])
@@ -114,7 +115,7 @@ def _read_allocation(workspace: Path, target: Path, *, owner_unit: str | None,
                 if member.is_symlink() or (member != target and target not in member.resolve().parents):
                     raise ValueError("allocated member changed location")
                 gd = member / ".git"
-                if not gd.is_dir() or gd.is_symlink() or _physical(member) != item["identity"] or _physical(gd) != item["git_identity"]:
+                if not gd.is_dir() or gd.is_symlink() or not is_recorded_folder(item["identity"], member) or not is_recorded_folder(item["git_identity"], gd):
                     raise ValueError("allocated Git identity unavailable or changed; operator recovery required")
                 if check_head:
                     head = git(member, "rev-parse", "HEAD")

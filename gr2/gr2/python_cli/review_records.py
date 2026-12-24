@@ -48,6 +48,12 @@ def _physical_identity(path: Path) -> list[int]:
     return [stat.st_dev, stat.st_ino]
 
 
+def is_recorded_folder(recorded: object, path: Path) -> bool:
+    """Whether *path* is the folder a stored [st_dev, st_ino] names. Only the inode is compared: macOS gives its disks
+    new numbers at a restart, so a stored st_dev refuses the same folder after one. The record keeps both numbers."""
+    return _valid_physical_identity(recorded) and recorded[1] == path.stat().st_ino
+
+
 def _publication_coordinates(paths: ReviewRecordPaths) -> tuple[Path, str, str, str]:
     context = paths.context
     workspace = context.parents[5]
@@ -92,6 +98,13 @@ def _valid_physical_identity(value: object) -> bool:
     return isinstance(value, list) and len(value) == 2 and all(type(v) is int for v in value)
 
 
+def _same_ownership(recorded: dict, live: dict) -> bool:
+    return (recorded["workspace"] == live["workspace"]
+            and is_recorded_folder(recorded["workspace_identity"], Path(live["workspace"]))
+            and set(recorded["parents"]) == set(live["parents"])
+            and all(is_recorded_folder(value, Path(name)) for name, value in recorded["parents"].items()))
+
+
 def _stage_publication_pending(paths: ReviewRecordPaths, pointer: Path,
                                previous: dict[Path, bytes | None], data: bytes) -> None:
     repo = paths.repo_root or paths.current.parent.parent
@@ -127,9 +140,9 @@ def recover_review_publication(paths: ReviewRecordPaths) -> None:
                 or not _valid_physical_identity(doc["repo_identity"])
                 or not _valid_physical_identity(doc["git_identity"])
                 or doc["repo"] != str(repo) or doc["context"] != str(paths.context)
-                or doc["repo_identity"] != _physical_identity(repo)
+                or not is_recorded_folder(doc["repo_identity"], repo)
                 or doc["git_dir"] != str(paths.current.parent)
-                or doc["git_identity"] != _physical_identity(paths.current.parent)
+                or not is_recorded_folder(doc["git_identity"], paths.current.parent)
                 or legacy_review_record_path(repo) != paths.current):
             raise ValueError("publication owner or Git identity changed")
         targets = list(dict.fromkeys([paths.current, pointer] + ([paths.legacy] if doc["workspace_evidence"] else [])))
@@ -138,7 +151,7 @@ def recover_review_publication(paths: ReviewRecordPaths) -> None:
                 or not _valid_physical_identity(ownership["workspace_identity"])
                 or not isinstance(ownership["parents"], dict)
                 or not all(_valid_physical_identity(value) for value in ownership["parents"].values())
-                or ownership != _publication_ownership(paths, targets, doc["workspace_evidence"])):
+                or not _same_ownership(ownership, _publication_ownership(paths, targets, doc["workspace_evidence"]))):
             raise ValueError("publication workspace or destination parent identity changed")
         if not isinstance(doc["targets"], dict) or set(doc["targets"]) != {str(p) for p in targets}:
             raise ValueError("publication targets differ from owning coordinates")

@@ -245,7 +245,8 @@ class ReviewHeadTrailingCommand(ReviewHeadCommand):
         if not asked_for_help and any(w == "--root-commit" or w.startswith("--root-commit=") for w in option_tokens):
             if len(positions) + (root_value is not None) != 1:
                 ctx.fail("--root-commit takes the workspace root and no review: "
-                         "gr2 check set <workspace> --root-commit <sha> --set <name> -- <command>")
+                         "gr2 check set <workspace> --root-commit <sha> --set <name> --visibility <member>=public|private "
+                         "--visibility .=public|private -- <command>")
             args.insert(args.index("--") if "--" in args else len(args), ROOT_COMMIT_SUBJECT)
             return super().parse_args(ctx, args)
         if not asked_for_help and not positions:

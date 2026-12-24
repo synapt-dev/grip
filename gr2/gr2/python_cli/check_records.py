@@ -356,10 +356,16 @@ def _publish(repo: Path, remote: str, row: dict, head: str, line: bytes, identit
     for _attempt in range(4):
         snapshot = _snapshot(repo, remote, store)
         local = _local_snapshot(repo, store)
-        entries = _union(repo, (snapshot, local, attempted), head, line, store)
-        commit = _commit_union(repo, entries, (snapshot, local, attempted), store)
+        # This remote gets the rows it holds already and the new one, and no more. What the
+        # clone keeps besides stays in its own ref, which is neither merged into what is sent nor a parent of it.
+        entries = _union(repo, (snapshot, attempted), head, line, store)
+        commit = kept = _commit_union(repo, entries, (snapshot, attempted), store)
+        if local not in (None, snapshot, attempted):
+            everything = _union(repo, (commit, local), head, line, store)
+            if everything != entries:
+                kept = _commit_union(repo, everything, (commit, local), store)
         try:
-            _git(repo, "update-ref", CHECK_REF, commit, local or "0" * len(head))
+            _git(repo, "update-ref", CHECK_REF, kept, local or "0" * len(head))
         except CheckRefused:
             attempted = commit
             continue  # Re-read local CAS winner and retain both histories.

@@ -508,7 +508,8 @@ one-member review the default `test` is also decided by a passing `set` record f
 record for another review or other heads never counts. The requirement comes from the
 review, not from the person merging: on a multi-member review `--no-set` is refused, and so is any `--check` name other
 than `test` and `set`. `review pin` refuses a multi-member review whose rows do not each carry a `source` or a `range`,
-because `check set` could never run on it. `check show --require set --review <id>` reads a `set` record for another
+because `check set` could never run on it. `check set` refuses the reviews that
+`publish` refuses, those that mix public and private members, before the command runs. `check show --require set --review <id>` reads a `set` record for another
 review as stale.
 
 A failed command is recorded and `check run` exits 1. Publication or execution

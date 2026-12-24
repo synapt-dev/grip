@@ -173,6 +173,7 @@ def test_check_set_root_commit_runs_on_a_full_roots_set(full, monkeypatch):
     commit = _declare(root, ("api", "billing"), ("web", "billing"))
     monkeypatch.chdir(root)
     out = make_cli_runner().invoke(app, ["check", "set", str(root), "--root-commit", commit, "--set", "billing",
+                                         *[a for m in (*MEMBERS, ".") for a in ("--visibility", f"{m}=public")],
                                          "--", sys.executable, "-c", "pass"], catch_exceptions=False)
     assert out.exit_code == 0, out.output
     body = json.loads(out.stdout.splitlines()[0])

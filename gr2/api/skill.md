@@ -319,6 +319,7 @@ Run ONE command over every member of a pinned review, side by side at the pinned
 - `--name` [default: set]: Name the set record is stored under
 - `--root-commit`: Check a DECLARED set (a [[sets]] table in grip.toml) at this root commit instead of a review
 - `--set`: With --root-commit: the declared set to check
+- `--visibility`: With --root-commit, NAME=public|private, repeatable: every member of the set must be declared, and the workspace itself as .=public when a member is public (a review carries its members' visibility from review pin)
 - `--at-remote-heads`: Check the review's members at the head this branch names on each member's remote NOW (after a move); recorded as remote_set, which no merge reads
 - `--root/-C`: The workspace root. Same as the leading WORKSPACE_ROOT argument; give one or the other.
 

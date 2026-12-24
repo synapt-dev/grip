@@ -113,8 +113,12 @@ def untouched(w, names=SET):
     return all(git(w["members"][n]["remote"], "rev-parse", "main") == w["members"][n]["base"] for n in names)
 
 
+PUBLIC = {name: "public" for name in (*SET, ".")}
+SAID = [a for name in PUBLIC for a in ("--visibility", f"{name}=public")]
+
+
 def record(w, argv=PASS, commit=None):
-    return set_check.run_declared_set_check(w["author"], "core", commit or w["root"], argv)
+    return set_check.run_declared_set_check(w["author"], "core", commit or w["root"], argv, PUBLIC)
 
 
 # ── the story ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -361,7 +365,7 @@ def test_an_invalid_declaration_stops_the_merge_before_anything_moves(world):
 
 def test_the_check_refuses_an_undeclared_set_name(world):
     with pytest.raises(check_records.CheckRefused, match="declared_set_unknown"):
-        set_check.run_declared_set_check(world["author"], "nope", world["root"], PASS)
+        set_check.run_declared_set_check(world["author"], "nope", world["root"], PASS, PUBLIC)
 
 
 # ── the verb: check set --root-commit ────────────────────────────────────────────────────────────────────────────────
@@ -372,7 +376,7 @@ def _check(world, *args):
 
 
 def test_check_set_root_commit_writes_the_record_and_the_merges_then_proceed(world):
-    out = _check(world, str(world["author"]), "--root-commit", world["root"], "--set", "core")
+    out = _check(world, str(world["author"]), "--root-commit", world["root"], "--set", "core", *SAID)
 
     assert out.exit_code == 0, out.output
     body = json.loads(out.stdout)
@@ -383,7 +387,7 @@ def test_check_set_root_commit_writes_the_record_and_the_merges_then_proceed(wor
 
 
 def test_check_set_root_commit_takes_the_root_as_dash_c_too(world):
-    out = _check(world, "-C", str(world["author"]), "--root-commit", world["root"], "--set", "core")
+    out = _check(world, "-C", str(world["author"]), "--root-commit", world["root"], "--set", "core", *SAID)
 
     assert out.exit_code == 0, out.output
     assert json.loads(out.stdout)["result"] == "pass"

@@ -98,7 +98,7 @@ def test_row_a_the_producer_alone_with_no_set_record_is_refused(tmp_path, monkey
 
 def test_row_b_the_joint_check_goes_red_on_the_stale_consumer_and_both_merges_refuse(tmp_path, monkeypatch):
     w = _world(tmp_path, monkeypatch, consumer_adapted=False, in_set=["producer", "consumer"])
-    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT)
+    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT, {"producer": "public", "consumer": "public", ".": "public"})
     print("ROW B check", out["result"], out["output_tail"].strip())
     assert out["result"] == "fail"
     for name in ("producer", "consumer"):
@@ -109,7 +109,7 @@ def test_row_b_the_joint_check_goes_red_on_the_stale_consumer_and_both_merges_re
 
 def test_row_c_d_adapted_consumer_merges_and_ui_outside_the_set_is_left_broken(tmp_path, monkeypatch):
     w = _world(tmp_path, monkeypatch, consumer_adapted=True, in_set=["producer", "consumer"])
-    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT)
+    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT, {"producer": "public", "consumer": "public", ".": "public"})
     print("ROW C check", out["result"], out["output_tail"].strip())
     assert out["result"] == "pass"
     for name in ("producer", "consumer", "ui"):
@@ -123,7 +123,7 @@ def test_row_c_d_adapted_consumer_merges_and_ui_outside_the_set_is_left_broken(t
 
 def test_row_d_prime_ui_declared_into_the_set_is_caught(tmp_path, monkeypatch):
     w = _world(tmp_path, monkeypatch, consumer_adapted=True, in_set=["producer", "consumer", "ui"])
-    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT)
+    out = set_check.run_declared_set_check(w["author"], "money", w["root"], ACCEPT, {"producer": "public", "consumer": "public", "ui": "public", ".": "public"})
     print("ROW D' check", out["result"], out["output_tail"].strip())
     assert out["result"] == "fail"
     code, receipt = merge(w, "producer")

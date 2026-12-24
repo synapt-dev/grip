@@ -1878,6 +1878,18 @@ def pull(root: Path, remote: str = "origin") -> dict:
 
 
 # ---- promote (step 4) ------------------------------------------------------------------------------------------------
+def _move_member(mrepo: Path, pin: str, sha: str) -> None:
+    """The member's checkout moves from the pin to the promoted commit. A member on a branch that stands at the pin
+    stays on it and the branch moves forward with it, as a commit made there would; a branch that stands elsewhere, or
+    that the new commit does not descend from, is left where it is and the checkout is detached."""
+    branch = _try(mrepo, "symbolic-ref", "-q", "HEAD")
+    follows = branch and _cur(mrepo, branch) == pin and _anc(mrepo, pin, sha) is True
+    _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+    if follows:
+        _git(mrepo, "update-ref", branch, sha, pin)
+        _git(mrepo, "symbolic-ref", "HEAD", branch)
+
+
 def _reland_promoted(root: Path, m: str, mrepo: Path, pin: str) -> tuple[str, int] | None:
     """13.8 q1 for a change already promoted to a member commit (13.2 promote: "already a member commit the remote
     lacks"): when the member's branch, as push or pull last fetched it (no network here), has moved past the pin and
@@ -1981,7 +1993,7 @@ def promote(root: Path, m: str) -> dict:
             return {"member": m, "commit": None, "paths": 0, "shadow": shadow}
         sha, paths = relanded
         _refuse_overwrite(mrepo, m, sha)
-        _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+        _move_member(mrepo, pin, sha)
         _git(root, "update-index", "--cacheinfo", f"160000,{sha},{m}.griplink/{PIN}")
         _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))
         shadow = _cut(root, f"promote {m} -> {sha[:12]}", [shadow])[1]
@@ -2041,7 +2053,7 @@ def promote(root: Path, m: str) -> dict:
     _refuse_overwrite(mrepo, m, tree)
     sha = _git(mrepo, "commit-tree", tree, "-p", parent, input=rd(GC_MSG), env=env)
     # every check is behind us: now the refs move, the member's first
-    _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+    _move_member(mrepo, pin, sha)
     _git(root, "update-ref", "-d", member_ref(m))
     _git(root, "update-index", "--cacheinfo", f"160000,{sha},{m}.griplink/{PIN}")
     _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))

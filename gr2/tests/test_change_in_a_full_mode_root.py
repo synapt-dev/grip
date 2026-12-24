@@ -90,3 +90,29 @@ def test_a_refusal_of_change_names_the_member_and_the_way_on(root):
     git(root / "api", "reset", "-q")
     assert (root / "api" / "f").read_text() == "api edited\n"
     assert _change("api").exit_code == 0
+
+
+@pytest.mark.parametrize("where", ["on a branch at the pin", "detached", "on a branch past the pin"])
+def test_promote_keeps_a_member_on_the_branch_it_stood_on(root, where):
+    api = root / "api"
+    pin = git(api, "rev-parse", "HEAD")
+    git(api, "checkout", "-q", *(["--detach"] if where == "detached" else ["-B", "topic"]))
+    git(api, "branch", "-f", "other", pin)
+    _edit(root, "api")
+    assert gr2("commit", "-a", "-m", "carried").exit_code == 0
+    if where == "on a branch past the pin":
+        tree = git(api, "rev-parse", f"{pin}^{{tree}}")
+        later = git(api, "commit-tree", tree, "-p", pin, "-m", "later")
+        git(api, "update-ref", "refs/heads/topic", later)
+    out = gr2("promote", "api")
+    if where == "on a branch past the pin":
+        assert git(api, "rev-parse", "topic") == later  # never moved over a commit it holds
+        return
+    assert out.exit_code == 0, out.output + out.stderr
+    head = git(api, "rev-parse", "HEAD")
+    assert git(api, "rev-parse", "HEAD~1") == pin
+    assert git(api, "rev-parse", "--abbrev-ref", "HEAD") == ("HEAD" if where == "detached" else "topic")
+    if where != "detached":
+        assert git(api, "rev-parse", "topic") == head
+    assert git(api, "rev-parse", "other") == pin
+    assert git(api, "status", "--porcelain") == ""

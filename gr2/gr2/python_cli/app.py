@@ -2514,7 +2514,7 @@ def branch_cmd(
     typer.echo(f"Switched to branch '{name}'")
 
 
-@app.command("change", hidden=True)
+@app.command("change")
 def change_cmd(
     branch: str,
     message: str = typer.Option(..., "--message", "-m", help="Commit message for every member"),

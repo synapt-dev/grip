@@ -268,7 +268,7 @@ The everyday commands, what `gr2 --help` shows. `gr2 help <command>` prints any 
 |---|---|
 | `workspace` | init, materialize, status |
 | `exec` | run |
-| (top level) | clone, branch, add, commit, push, status, update, footprint |
+| (top level) | clone, branch, change, add, commit, push, status, update, footprint |
 | `lane` | create, enter, exit, list, push, remove |
 | `store` | init, add, commit, check, push, status, materialize |
 | `review` | open, run, pin, publish, receive, show, stamp, merge, update, close |
@@ -282,7 +282,7 @@ What scripts, CI and other gr2 verbs call. These are hidden from `gr2 --help`, l
 
 | Group | Verbs |
 |---|---|
-| (top level) | change, plan, apply, prune, checkout, pull, follow, pin, promote, record |
+| (top level) | plan, apply, prune, checkout, pull, follow, pin, promote, record |
 | `workspace` | init-from-topology, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
 | `spec` | show, validate |
 | `lane` | show, resolve, bind, lease |

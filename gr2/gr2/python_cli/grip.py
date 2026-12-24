@@ -2602,7 +2602,8 @@ def receive_review_commit(workspace: Path, commit: str, remote: str,
     import uuid
     full, canonical = _review_transport_identity(commit, ref)
     source = _review_transport_remote(remote)
-    _validate_bind_store(workspace, migrate=False)  # a receive never moves the old store's pins
+    # a receive never moves the old store's pins; a full root's binds are its own .git's
+    _validate_bind_store(workspace, migrate=False, full_root_reads=True)
     if ref is None:
         # No spelling named: the exact v1 ref, then the exact legacy ref only when v1 is absent.
         # A v1 fault or a v1 at another target refuses; it never falls back.
@@ -2686,7 +2687,7 @@ def _fetch_received_heads(workspace: Path, commit: str, source: str,
     root = Path(workspace).resolve()
     want = same(source)
     rows: list[dict[str, str]] = []
-    for m in show_review_commit(workspace, commit, migrate=False)["members"]:
+    for m in show_review_commit(workspace, commit, migrate=False, full_root_reads=True)["members"]:
         key, head = str(m["key"]), str(m["head"])
         row = {"key": key, "head": head}
         refused = False

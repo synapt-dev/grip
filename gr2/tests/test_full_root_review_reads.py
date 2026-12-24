@@ -1,12 +1,12 @@
 """`review list` and `review show` at a full-mode root read its binds from the root's own .git (spec 13.5 item 8),
-before `workspace init` and after it, and leave nothing in the work tree. The other bind readers (receive, stamp) still
-refuse there until their own builds. A spec workspace that is not a full root keeps its not_bound refusal and writes
-nothing. Each row names what must make it go red:
+before `workspace init` and after it, and leave nothing in the work tree. `review receive` writes its bind there
+too; `review stamp` still refuses until its own build. A spec workspace that is not a full root keeps its not_bound
+refusal and writes nothing. Each row names what must make it go red:
   * review list/show stop passing full_root_reads (the full-mode sentence returns) -> the before-init and after-init rows
   * the full-root branch reads only before workspace init                          -> the after-init row
   * the spec workspace's refusal is dropped (a read sets up a store)               -> the spec-workspace row
   * the refusal is a GripInitError, not a ReviewStoreAbsent                        -> the callers row
-  * receive starts reading a full root before its build                            -> the receive row
+  * receive refuses at a full root                                                 -> the receive row
 """
 from __future__ import annotations
 
@@ -135,11 +135,11 @@ def test_full_root_after_init_callers_that_read_nothing_bound_as_empty_go_on_as_
     assert f"refused: not_received: {_sentence(root)}" in out, out
 
 
-def test_full_root_receive_after_workspace_init_refuses_with_the_full_mode_sentence(pinned, monkeypatch, tmp_path):
+def test_full_root_receive_after_workspace_init_reads_the_roots_own_binds(pinned, monkeypatch, tmp_path):
+    """The review is already bound here, so asking a remote that lacks it is refused for the remote's sake."""
     root, rid = pinned
     rc, out = _run(root, monkeypatch, "workspace", "init")
     assert rc == 0, out
     rc, out = _run(root, monkeypatch, "review", "receive", str(root), f"gr:{rid}", "--remote", str(tmp_path / "app.git"))
     assert rc == 2, out
-    assert "not_initialized" in out and _sentence(root) in out, out
-    assert "not_bound" not in out and "No review is pinned" not in out, out
+    assert "remote_review_ref_missing" in out and _sentence(root) not in out, out

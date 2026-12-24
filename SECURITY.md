@@ -2,17 +2,20 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| 0.1.x   | :x:                |
+| Version | Supported |
+| ------- | --------- |
+| The newest gr2 alpha (`gitgrip` on PyPI) | yes |
+| The newest 1.x release of the Rust tool, `gr` | yes |
+| Any older version | no |
+
+A fix for gr2 comes in the next alpha, not as a patch to an older one. `gr2 --version` prints the version you have.
 
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability, please report it privately:
 
 1. **Do not** open a public issue
-2. Email the maintainers or use GitHub's private vulnerability reporting
+2. Email security@synapt.dev, or use [GitHub's private vulnerability reporting](https://github.com/synapt-dev/grip/security/advisories/new)
 3. Include:
    - Description of the vulnerability
    - Steps to reproduce

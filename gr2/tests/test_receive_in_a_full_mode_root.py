@@ -49,16 +49,23 @@ def test_a_second_workspace_receives_the_review_and_opens_it(shared, shape, monk
     here, rid = shared  # noqa: F811
     second = _workspace(here, "second", shape)
     assert is_full_mode_root(second) is (shape == "full")
-    if shape == "plain":  # a plain workspace holds no clones of its members until the reader makes them
-        for m in MEMBERS:
-            git(here, "clone", "-q", str(here / f"{m}.git"), str(second / m))
     monkeypatch.chdir(second)
     before = git(second, "status", "--porcelain")
-    out = gr2("review", "receive", rid, "--remote", str(here / "api.git"), "--all")
+    receive = ("review", "receive", rid, "--remote", str(here / "api.git"), "--all")
+    where = {m: second / m for m in MEMBERS}
+    if shape == "plain":  # the review names the folders of the full-mode root; receive says where to clone, and is run again
+        first = gr2(*receive)
+        assert first.exit_code == 4, (first.output, first.stderr)
+        where = {m: second / f"{m}.griplink" / "001.2_pin" for m in MEMBERS}
+        for m in MEMBERS:
+            assert f"next: clone {here / (m + '.git')} at {where[m]}, then receive again" in first.output, first.output
+            git(here, "clone", "-q", str(here / f"{m}.git"), str(where[m]))
+        before = git(second, "status", "--porcelain")
+    out = gr2(*receive)
     assert out.exit_code == 0, (out.output, out.stderr)
     for m in MEMBERS:
         head = git(here / "first" / m, "rev-parse", "HEAD")
-        assert git(second / m, "cat-file", "-t", head) == "commit", m
+        assert git(where[m], "cat-file", "-t", head) == "commit", m
     assert git(second, "status", "--porcelain") == before
     shown = _ok("review", "show", rid)
     assert "(2 members)" in shown, shown

@@ -57,6 +57,13 @@ uv tool install --compile-bytecode --pre gitgrip
 
 Without uv: `pip install --pre gitgrip`.
 
+**Used gr2 2.0.0a5 to 2.0.0a14?** Some gr2 commands in these versions could
+write a private repository's files, name or address, or work you had not pushed
+yet, to a public repository. The lines above leave an older gr2 in place.
+Upgrade with `uv tool install --prerelease allow gitgrip@latest`, or
+`pip install --pre -U gitgrip`, and check with `gr2 --version`. Then read
+[who is affected, what to do after the upgrade, and how to look](https://github.com/synapt-dev/grip/releases/tag/gr2/v2.0.0a15).
+
 Start with [gr2/README.md](gr2/README.md) for the five-minute walk. Everything
 below installs the Rust gr1 `gr`.
 

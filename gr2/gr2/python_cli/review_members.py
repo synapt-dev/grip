@@ -165,6 +165,10 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
                 skipped.append(f"{m.name} (checkout is at its remote-tracking tip {track})")
                 continue
             ancestry = gitops.ancestry_proc(checkout, base, sha, via_cwd=True)
+            if ancestry.returncode == 1 and gitops.ancestry_proc(checkout, sha, base, via_cwd=True).returncode == 0:
+                skipped.append(f"{m.name} (checkout is behind its remote-tracking tip {track} and has no commit of its "
+                               "own to pin)")
+                continue
             if ancestry.returncode == 1:
                 # Neither behind nor "not ahead": the remote moved after promote; the step is the one push prints for
                 # the same state.

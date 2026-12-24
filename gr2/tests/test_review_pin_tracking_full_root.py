@@ -361,6 +361,19 @@ def test_the_stale_tip_step_followed_as_printed_binds_one_review(full, monkeypat
     _promote_again_then_pin(root, monkeypatch, moved)
 
 
+def test_a_member_only_behind_its_tip_is_said_to_be_behind(full, monkeypatch):
+    """No commit of its own and nothing promoted: the reason is that, with no step that has nothing to do."""
+    root = full["root"]
+    _move_remote(full)
+    git(_checkout(root, "api"), "fetch", "-q", "origin")
+    r = gr2(root, monkeypatch, "review", "pin")
+    out = _out(r)
+    assert r.exit_code != 0, out
+    assert f"api (checkout is behind its remote-tracking tip {TRACK} and has no commit of its own to pin)" in out, out
+    assert "gr2 promote api" not in out, out
+    assert _reviews(root) == []
+
+
 def test_a_fetched_moved_tip_then_promote_again_and_pin_binds_one_review(full, monkeypatch):
     """The fetched state: pin names promote again (the tip is not an ancestor of the checkout); doing it binds."""
     root = full["root"]

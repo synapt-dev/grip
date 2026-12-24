@@ -156,6 +156,8 @@ git -C ~/ws/agents/default/lanes/feat-x/repo-b clean -fd
 
 In full mode the workspace is one git repository, the root, that records each member by its own commit, and a change in a member is committed and pushed from the root. Two people (or two agents) each hold a clone of the root and move work between them with `gr2 push` and `gr2 pull`. Every command below was run, in this order, against two member repositories and one empty repository for the root. `$API` and `$WEB` stand for your members' URLs and `$ROOT` for the empty repository's URL.
 
+The root holds its members' files and their addresses, so it belongs on a private remote, one that only people who may read every member can read. `gr2 push` refuses a remote on another host until you have said once, in each clone, that it is private: `--private-remote` says it. gr2 does not ask the host. A plain `git push` of the root does not make this check.
+
 On desk A, make the root; it clones each member into it:
 
 ```bash
@@ -168,7 +170,7 @@ Edit a file in `api` (say `api/README`), then commit it from the root, give the 
 ```bash
 gr2 commit -a -m "api: first change"
 git remote add origin $ROOT
-gr2 push
+gr2 push --private-remote
 ```
 
 `-a` stages each member's tracked changes, as `git commit -a` does.
@@ -202,7 +204,7 @@ Desk B edits `api`, commits and pushes, and desk A pulls it:
 
 ```bash
 gr2 commit -a -m "api: a change from desk B"
-gr2 push
+gr2 push --private-remote
 cd ~/full
 gr2 pull
 ```

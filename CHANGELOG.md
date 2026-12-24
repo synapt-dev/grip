@@ -38,6 +38,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   public, the workspace must be declared public too, as `--visibility .=public`. A set whose members are all private
   runs whatever the workspace is.
 
+- **A check sends its own record and no other** (`gr2`). It sends each remote the records it holds already and the new
+  one. Records the clone keeps besides stay in the clone. A check whose push failed is run again to be sent.
+
 - **gr1 pane capture is bounded.** `gr spawn up` now pipes each pane's output to a capture worker that rotates
   `output.log` at 10 MiB and keeps one previous segment as `output.log.1`, so a busy pane no longer grows its
   log without limit. Current output keeps flowing through a rotation. A capture setup error warns and the

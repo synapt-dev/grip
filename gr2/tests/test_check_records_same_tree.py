@@ -90,7 +90,7 @@ def test_an_empty_fanout_tree_beside_a_valid_record_is_refused(tmp_path, monkeyp
     assert (got["status"], got["reason"], got["records"]) == ("fail", "empty_checks_fanout", []), got
 
 
-def test_a_fail_and_a_pass_stored_as_different_blobs_at_one_head_both_survive_a_publish(tmp_path, monkeypatch):
+def test_a_fail_and_a_pass_stored_as_different_blobs_at_one_head_both_survive_in_the_clone(tmp_path, monkeypatch):
     for name, value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"), ("GIT_COMMITTER_NAME", "t"),
                         ("GIT_COMMITTER_EMAIL", "t@example.invalid"), ("GIT_CONFIG_NOSYSTEM", "1")):
         monkeypatch.setenv(name, value)
@@ -111,6 +111,8 @@ def test_a_fail_and_a_pass_stored_as_different_blobs_at_one_head_both_survive_a_
     _git(repo, "update-ref", "-d", check_records.CHECK_REF, env=env)
     check_records.publish_observation(repo, str(remote_b), record(x, "pass", 0))
     check_records.publish_observation(repo, str(remote_a), record(y, "pass", 0))
-    got = check_records.read_remote_check(str(remote_a), {"path": repo, "key": "r", "remote": str(remote_a)}, x)
-    assert sorted(r["result"] for r in got["records"]) == ["fail", "pass"], got
-    assert got["status"] == "fail", got
+    # the clone keeps both; each remote holds the one that was made for it
+    for where, results in ((repo, ["fail", "pass"]), (remote_a, ["fail"]), (remote_b, ["pass"])):
+        got = check_records.read_remote_check(str(where), {"path": repo, "key": "r", "remote": str(where)}, x)
+        assert sorted(r["result"] for r in got["records"]) == results, (where, got)
+        assert got["status"] == results[0], (where, got)

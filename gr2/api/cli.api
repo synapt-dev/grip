@@ -506,6 +506,7 @@ verb  pull (hidden)                                                   stable
 # push
 flag  push --allow-rewind                                             stable
 flag  push --force-with-lease                                         stable
+flag  push --private-remote                                           stable
 flag  push --remote <str>                                             stable
 flag  push --repo-path <str>                                          stable
 flag  push --root                                                     stable

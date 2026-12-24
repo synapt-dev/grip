@@ -269,6 +269,7 @@ Push one branch and verify its immutable remote commit.
 - `--repo-path`: Repo to operate on (defaults to cwd; gr2 verbs are single-repo)
 - `--root`: Push the full-mode workspace root (the default)
 - `--allow-rewind`: At a full-mode workspace root: let a member move back from what the remote recorded, recorded
+- `--private-remote`: At a full-mode workspace root: say that the root's remote is private. The root holds its members' files, so gr2 push refuses a remote on another host until this clone has said it once
 
 ### gr2 review publish
 

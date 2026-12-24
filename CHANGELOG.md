@@ -45,6 +45,14 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   nothing uncommitted and without submodules, and it keeps its history; one without a commit gets its first. Init now
   says under which name and address the root's commits are written. `gr2 add` refuses a member name that a file or
   folder of the root has already, instead of leaving the member without its link.
+- **`gr2 review receive` works in a full-mode workspace.** Only a store root could receive a review, so the second
+  person needed another kind of workspace than the first.
+- **`gr2 status` in a full-mode root names the way to one review.** For members with edits it prints the `gr2 change`
+  command that puts them on a branch each, and it names a member's own commit as past the pin. Such a commit was called
+  "changes staged for gr2 commit" before.
+- **`gr2 change` is listed in `gr2 --help`.** It puts the edits of several members on one branch name, a commit in each.
+- **A member can be brought in on a branch you name:** `gr2 store init --mode full --clone NAME=URL --ref NAME=BRANCH`,
+  and `gr2 add <url> [<name>] --ref BRANCH` in the root. Without it a member comes in on its remote's HEAD branch.
 
 ### Changed
 
@@ -128,6 +136,19 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   from the root's repository, where push used to say "the member remote moved". A root that already went out pinning
   such a commit is not mended.
 
+- **`gr2 review pin` refuses when a member with commits of its own would be left out.** It named that member in a line,
+  pinned the others and exited 0, so the review was missing part of the change. It now exits 2, makes no review id, and
+  says what to do. To leave a member out on purpose, name the others with `--members`.
+- **`gr2 promote` keeps a member on the branch it stood on,** when that branch stands at the workspace's pin, and
+  moves the branch forward. It left every member on a detached HEAD. A branch that stands elsewhere is not moved.
+- **A full-mode member whose main line is not `main` can be pinned at once.** Adding a member now writes the branch its
+  remote names as HEAD into `.gitmodules`. Before, that line had to be written by hand.
+- **`gr2 review pin` says that a member is behind its remote** when it is only that. It named `gr2 promote`, which had
+  nothing to do.
+- **`gr2 change` in a full-mode root prints the member's name,** not its folder `001.2_pin`, and its refusal of a staged
+  index says how to go on.
+- **`gr2 commit` says so when it takes `.gitmodules` out** of a store whose `grip.toml` was changed to `mode = "full"`,
+  and a commit that is refused leaves the file alone.
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old

@@ -1,238 +1,130 @@
-# Contributing to gitgrip
+# Contributing to grip
 
-Thank you for your interest in contributing to gitgrip! This document provides guidelines for contributing.
+Thank you for helping. This page takes you from a fork to an open pull request.
 
-## Getting Started
+Two tools live in this repository:
 
-### Prerequisites
-- Rust toolchain (rustc, cargo) — MSRV 1.80
-- Git
+- **gr2**, the Python tool, in `gr2/`.
+- **gr** (also called gr1), the Rust tool, in `src/`.
 
-### Setting Up the Development Environment
+Found a security problem? Please do not open an issue. Follow [SECURITY.md](SECURITY.md).
+
+## 1. Fork, then clone your fork
+
+You cannot push to this repository, so you work in your own copy. Press **Fork** on GitHub, then:
 
 ```bash
-# Clone the repository
-git clone git@github.com:synapt-dev/grip.git
+git clone https://github.com/YOUR-USERNAME/grip.git
 cd grip
-
-# Build the project
-cargo build
-
-# Run tests
-cargo test
+git remote add upstream https://github.com/synapt-dev/grip.git
+git fetch upstream
 ```
 
-## Development Workflow
-
-### 1. Create a Feature Branch
-Always create a new branch for your changes. Never work directly on `main`.
+## 2. Branch from `dev`
 
 ```bash
-# Ensure you're on latest main
-git checkout main
-git pull origin main
-
-# Create your feature branch
-git checkout -b feat/your-feature-name
-# or
-git checkout -b fix/your-bugfix-name
-# or
-git checkout -b docs/your-docs-change-name
+git switch -c fix/short-name upstream/dev
 ```
 
-### 2. Make Changes
-Make your changes to the codebase. Follow Rust conventions:
+`dev` is where changes are collected. `main` holds what has been released, and it only receives changes from `dev`. Starting from `upstream/dev` works even if your fork copied only `main`.
 
-- Use `cargo clippy` to check for linting issues
-- Use `cargo fmt` to format code
-- Add tests for new functionality
-- Update documentation as needed
+## 3. Make the change
 
-### 3. Commit Your Changes
-Write descriptive commit messages following [conventional commits](https://www.conventionalcommits.org/):
+Add a test for what you change. If a user would notice the change, add a line to `CHANGELOG.md` under **Unreleased**, and begin it with `gr2` in backquotes if it is about gr2.
+
+Then commit it:
 
 ```bash
-# Format your code first
-cargo fmt
-
-# Run linting
-cargo clippy
-
-# Stage and commit
-git add <files>
-git commit -m "feat: add new command for xyz"
-
-# Or for fixes:
-git commit -m "fix: resolve issue with xyz"
-
-# Or for documentation:
-git commit -m "docs: improve readme section"
+git add -A
+git commit -m "Say what the change does"
 ```
 
-### 4. Push Your Branch and Create a PR
-```bash
-git push origin feat/your-feature-name
-gh pr create --title "feat: your feature description" --body "..."
-```
+## 4. Run the checks before you send
 
-### 5. Code Review
-- Wait for CI checks to pass
-- Address any review feedback
-- Don't merge until all checks pass
+Run the part that matches what you changed. CI runs both parts on every pull request.
 
-### 6. Merge
-Once approved and CI passes, merge the PR via GitHub's interface.
+### If you changed gr2 (Python)
 
-## Pull Request Guidelines
-
-### What to Include
-- Clear title describing the change
-- Detailed description of the problem and solution
-- Steps to test the changes
-- Screenshots or GIFs for UI changes
-- References to related issues
-
-### Testing
-- Run `cargo test` before pushing
-- Add unit tests for new functionality
-- Integration tests for user-facing commands
-
-### Code Quality
-- Run `cargo fmt` before committing
-- Fix any `cargo clippy` warnings
-- Document public APIs with doc comments
-
-## Git Workflow
-
-### Branch Strategy
-
-**Main Branch (`main`)**
-- Production-ready code only
-- Protected with PR requirements and CI checks
-- All PRs must target `main`
-- Never force push to `main` ❌
-
-**Feature Branches**
-- All development happens here
-- Short-lived, deleted after merge
-- Clean merge history when merged properly
-
-### Merge vs Rebase
-
-**✅ Use REBASE** (correct):
-```bash
-git rebase origin/main           # Keeps history linear
-git push --force-with-lease      # Safe force-push after rebase (feature branches only!)
-```
-
-**❌ DO NOT Use MERGE** (incorrect):
-```bash
-git merge origin/main            # Creates unnecessary merge commits
-```
-
-**❌ DO NOT Force Push to Main** (NEVER!):
-```bash
-git push --force origin main     # ABSOLUTELY FORBIDDEN
-```
-
-### Why Force Pushing to Main is Forbidden
-
-1. **Destroys history**: Rewrites shared history, breaking anyone who pulled
-2. **Lose work**: Others' commits may be erased
-3. **Breaks CI/CD**: GitHub Actions and deploys may fail
-4. **Trust issues**: Team members can't trust what they pulled
-
-### Correct PR Process
-
-1. Create feature branch from latest main
-2. Make changes and commit
-3. Push branch and create PR
-4. Get reviewed and approved
-5. Merge via GitHub button
-6. Delete feature branch
-
-### If You Accidentally Force Pushed to Main
-
-1. **Stop immediately** - Don't do anything else
-2. **Contact team** - Alert everyone who might have pulled
-3. **Restore from backup** - Use reflog or team members' clones
-4. **Redo properly** - Cherry-pick commits to a new branch and create proper PR
-
-## Code of Conduct
-
-This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md).
-
-## Questions?
-
-Open an issue for discussion or reach out to the maintainers.
-
-## Git Workflow for the Workspace
-
-This section applies when using gitgrip to manage the workspace itself.
-
-### Creating Changes in the Workspace
-
-When working with the gitgrip workspace:
+You need Python 3.11 or newer. On Debian or Ubuntu, install the venv module first:
 
 ```bash
-# Make changes in the tooling repo (where gitgrip source lives)
-cd tooling/src/cli/commands/repo.rs
-# ... edit file ...
-
-# Stage and commit (runs gr commit across all workspaces)
-git add .
-git commit -m "fix: ..."
-
-# Push (runs gr push across all workspaces)
-git push
+sudo apt install python3-venv
 ```
 
-### Creating a PR for gitgrip Itself
+Then, from the repository root:
 
-1. Make changes to gitgrip code in the `tooling` repo
-2. The commit/push operations automatically apply to all workspace repos
-3. When creating a PR, only ONE GitHub PR is needed (for the tooling repo)
-4. GitHub Actions and CI run from the tooling repo
-5. Merging the PR updates only the tooling repo's history
-
-### Important: PR for gitgrip Goes to the gitgrip Repo
-
-The PR for gitgrip changes should be created from the `tooling` repo's perspective:
 ```bash
-gh pr create  # From the tooling directory
-```
-This creates the PR for `github.com/synapt-dev/grip`, not the workspace manifest.
-
-## Documentation
-
-- **CLAUDE.md** - Development guide and command reference
-- **README.md** - User-facing documentation
-- **CONTRIBUTING.md** - This file
-- **CHANGELOG.md** - Version history
-- **docs/SKILL.md** - AI assistant skill definition
-- **docs/MANIFEST.md** - Manifest reference
-- **.claude/skills/gitgrip/SKILL.md** - Claude Code skill integration
-
-
-## Worktree Conflicts
-
-If you see an error like:
-```
-fatal: 'main' is already used by worktree at '...'
+python3 -m venv ~/grip-venv && source ~/grip-venv/bin/activate
+pip install -e "gr2[dev]"
+cd gr2
+pytest
 ```
 
-This happens when gitgrip has multiple worktrees (e.g., in codi-workspace and codi-dev).
+The venv matters: on Debian and Ubuntu, `pip install` outside a venv stops with `externally-managed-environment`.
 
-**To resolve:**
-1. Create a new branch instead of checking out main:
-   ```bash
-   git checkout -b fix/my-feature
-   gr branch fix/my-feature
-   ```
+The whole suite is long: in one piece it took CI 38 to 55 minutes. While you work, run only the test files near your change, from `gr2/`:
 
-2. Or use the existing worktree at codi-workspace for gitgrip-related work
+```bash
+pytest tests/test_ci_shards.py
+```
 
-**Prevention:**
-- Keep main checked out in one workspace (codi-workspace recommended)
-- Use other workspaces for feature branches
-- Or use `gr branch` which handles this automatically
+CI splits the suite into six parts. To run one of them, from `gr2/`:
+
+```bash
+GR2_TEST_SHARD=1/6 pytest
+```
+
+`ruff check .`, also from `gr2/`, shows style findings. CI prints them but does not fail on them, and there are many old ones, so look only at the lines you touched.
+
+### If you changed gr (Rust)
+
+Install Rust with [rustup](https://rustup.rs). The version is pinned in `rust-toolchain.toml`, and rustup picks it up by itself. From the repository root:
+
+```bash
+cargo fmt --all --check
+./scripts/ci-clippy.sh
+cargo test --workspace --all-features --no-fail-fast
+```
+
+Use the script and not plain `cargo clippy`: it runs the same command as CI, and it treats warnings as errors. It stops if your clippy does not belong to the pinned Rust version, and it says what to fix. Keep `--workspace`: without it, cargo tests only the root package.
+
+If `cargo fmt --all --check` complains, run `cargo fmt --all` and commit the result.
+
+### What you can leave to CI
+
+CI also tests the Rust code on macOS and Windows, makes a release build, builds the benchmarks and runs a test that needs tmux. You do not have to repeat these.
+
+One check can surprise you: **Boundary Lint** fails if `workspace.toml`, `agent.toml`, `repo.toml` or `g2_` appears in a file under `src`, `tests`, `.github` or `benches`. Markdown and JSON files are not searched. If your change needs one of these words, say so in the pull request.
+
+## 5. Open the pull request against `dev`
+
+```bash
+git push -u origin fix/short-name
+```
+
+Open the pull request on GitHub.
+
+> **Check the base branch.** GitHub suggests `main`. Change **base** to `dev` before you press **Create pull request**. If it is already open against `main`, press **Edit** beside the title and change the base there.
+
+The form asks for a summary, the issue it closes if there is one, and how you tested it. Say which checks you ran and which you did not.
+
+## 6. What happens next
+
+- **Each pull request waits for a maintainer before its checks start.** This is expected and does not mean that anything is wrong with your change. After you push new commits, the checks can wait for a maintainer again.
+- **One result sums up the rest.** It is named **CI**, and it passes only when every job it waits for has passed.
+- **A maintainer reviews and merges.** You do not merge it yourself. If you are asked for changes, push them to the same branch and the pull request updates.
+- **It reaches users with the next release**, when `dev` is brought into `main`.
+
+If `dev` has moved on and your branch conflicts:
+
+```bash
+git fetch upstream
+git rebase upstream/dev
+git push --force-with-lease
+```
+
+Do this only on your own branch.
+
+## Questions
+
+Open an issue. Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).

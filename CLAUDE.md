@@ -22,7 +22,7 @@ cargo bench                # Run benchmarks
 **Main Branch (`main`)**
 - Production-ready code
 - Protected with PR requirements
-- PRs target `main` by default (configurable via `gr target`)
+- PRs target `dev` by default (configurable via `gr target`)
 - Use `gr sync` to stay current (not `git pull`)
 
 **Feature Branches (`feat/*`, `fix/*`, `chore/*`)**
@@ -35,7 +35,7 @@ cargo bench                # Run benchmarks
 # 1. Start new work
 gr sync                              # Pull latest from all repos
 gr status                            # Verify clean state
-gr target list                       # Check current PR target (should be main)
+gr target list                       # Check current PR target (should be dev)
 gr branch feat/my-feature            # Create branch across repos
 
 # 2. Develop
@@ -75,8 +75,8 @@ gr pr create -t "feat: sub-feature-1" --push
 gr pr merge
 gr checkout epic/big-feature && gr sync
 
-# 4. When epic is complete, reset target and merge epic → main
-gr target set main                   # PRs target main again
+# 4. When epic is complete, reset target and merge epic → dev
+gr target set dev                    # PRs target dev again
 gr checkout epic/big-feature
 gr pr create -t "epic: big feature" --push
 gr pr merge

@@ -2,6 +2,7 @@
 import subprocess
 
 from gr2.python_cli import review_members
+from tests.git_capability_helper import skip_unless_git_stops_on_missing_parent
 
 
 def _g(w, *a, **kw):
@@ -9,6 +10,7 @@ def _g(w, *a, **kw):
 
 
 def test_missing_parent_refusal_quotes_git_error(tmp_path, monkeypatch):
+    skip_unless_git_stops_on_missing_parent()
     work = tmp_path / "m"; work.mkdir(); _g(work, "init", "-q", "-b", "main")
     ident = ["-c", "user.name=t", "-c", "user.email=t@x"]
     _g(work, *ident, "commit", "-q", "--allow-empty", "-m", "pin")

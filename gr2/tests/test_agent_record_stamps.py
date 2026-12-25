@@ -15,7 +15,8 @@ carries (_stamped), so the name in the stamp is gr2's, and these rows test gr2's
 A and B are in the same rheon and the same second, and neither saw the other. So each appends to its OWN
 STOOK (own refs: never contended). The record is the union of their writes. Two writes merge clean
 iff git merges their field trees clean: ``git merge-tree --write-tree --merge-base=<empty tree> A B``
-(git 2.53: merge-tree takes bare trees here). The judge is git's merge, as in the experiment. The
+(each tree held by a commit: git 2.53 merges bare trees there, git 2.43 only commits, and the merged
+tree is the same). The judge is git's merge, as in the experiment. The
 trees it judges are the ones append wrote, read back from each writer's tip at the ordinal append
 returned.
 
@@ -40,6 +41,7 @@ from pathlib import Path
 import pytest
 
 from gr2.python_cli import review_field_tree as fd
+from tests.git_capability_helper import init_bare
 
 ORG = "example"  # the caller's org namespace; gr2 ships none
 
@@ -98,7 +100,7 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 def make_repo(tmp_path: Path) -> Path:
     r = tmp_path / "files.git"
-    subprocess.run(["git", "init", "-q", "--bare", "--ref-format=files", str(r)], check=True)
+    init_bare(r, "files")
     return r
 
 
@@ -115,6 +117,11 @@ def written_tree(repo: Path, agent: str, got) -> str:
     return git(repo, "rev-parse", f"{got.commit}^{{tree}}:{got.ordinal:07d}").stdout.strip()
 
 
+def holding(repo: Path, tree: str) -> str:
+    """A commit whose tree is `tree`, so merge-tree takes it on every git that has --merge-base."""
+    return git(repo, "commit-tree", tree, "-m", "tree").stdout.strip()
+
+
 def paths(repo: Path, tree: str) -> set[str]:
     return set(git(repo, "ls-tree", "-r", "--name-only", tree).stdout.split())
 
@@ -122,8 +129,8 @@ def paths(repo: Path, tree: str) -> set[str]:
 def run(agent_record, repo: Path, layout: str, which: str, rounds: int = ROUNDS) -> dict:
     """One round, through append: A and B each append one change to record item-<i> on their own
     STOOKs, then git merges the two field trees append wrote."""
-    empty = subprocess.run(["git", "-C", str(repo), "mktree"], input="", capture_output=True, text=True,
-                           check=True, env=ENV).stdout.strip()
+    empty = holding(repo, subprocess.run(["git", "-C", str(repo), "mktree"], input="", capture_output=True,
+                                         text=True, check=True, env=ENV).stdout.strip())
     fa, fb = ("Status", "Desk") if which == "diff" else ("Status", "Status")
     va, vb = ("In Progress", "desk-b") if which == "diff" else ("In Progress", "Blocked")
     out = {"rounds": rounds, "clean": 0, "conflicts": 0, "both_kept": 0, "picked": 0,
@@ -142,7 +149,7 @@ def run(agent_record, repo: Path, layout: str, which: str, rounds: int = ROUNDS)
             out["own_stamped"] += stamp == {"by": who, "ts": TS, "rheon": RHEON}
             out["only_own_field"] += set(back) == {"key", f, *(["stamp"] if layout == "item" else [])}
         m = git(repo, "merge-tree", "--write-tree", "--name-only", f"--merge-base={empty}",
-                trees["a"], trees["b"], check=False)
+                holding(repo, trees["a"]), holding(repo, trees["b"]), check=False)
         assert m.returncode in (0, 1), m.stderr
         lines = m.stdout.split("\n")
         if m.returncode == 1:

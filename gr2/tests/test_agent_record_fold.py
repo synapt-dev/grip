@@ -41,6 +41,7 @@ from pathlib import Path
 import pytest
 
 from gr2.python_cli import review_field_tree as fd
+from tests.git_capability_helper import init_bare
 
 ORG = "example"  # the caller's org namespace; gr2 ships none
 
@@ -87,7 +88,7 @@ def git_spawns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def make_repo(tmp_path: Path, name: str) -> Path:
     r = tmp_path / f"{name}.git"
-    subprocess.run(["git", "init", "-q", "--bare", "--ref-format=files", str(r)], check=True)
+    init_bare(r, "files")
     return r
 
 

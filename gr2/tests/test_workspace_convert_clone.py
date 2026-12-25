@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from gr2.prototypes import repo_maintenance_prototype as repo_proto
+from tests.git_capability_helper import skip_as_root
 
 
 def _init_repo(path: Path) -> None:
@@ -588,6 +589,7 @@ def test_aside_disposition_returns_unreadable_when_it_cannot_enter_the_tree(tmp_
     so this cannot pass vacuously on a host where the mode does not bite (root, or a
     filesystem that ignores it).
     """
+    skip_as_root()
     aside = tmp_path / "aside"
     _init_repo(aside)
     (aside / "work.txt").write_text("uncommitted work\n")

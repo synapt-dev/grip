@@ -29,7 +29,9 @@ gr2 --version
 
 `--pre` is required while every gr2 release is an alpha: 1.5.0 and 1.5.1 were pre-alpha builds and are yanked, so without `--pre` there is nothing to install.
 
-Already installed 1.5.0 or 1.5.1? The install commands above leave it in place, because an installed version already satisfies them. Upgrade explicitly: `uv tool upgrade --prerelease allow gitgrip`, or `pip install --pre -U gitgrip`. To run unreleased development code instead, install from a checkout: `pip install -e gr2/` from the repository root.
+**Used gr2 2.0.0a5 to 2.0.0a14?** Some gr2 commands in these versions could write a private repository's files, name or address, or work you had not pushed yet, to a public repository. Upgrade as the next paragraph says, then read [who is affected, what to do after the upgrade, and how to look](https://github.com/synapt-dev/grip/releases/tag/gr2/v2.0.0a15).
+
+Already installed an older version? The install commands above can leave it in place. Upgrade explicitly: `uv tool install --prerelease allow gitgrip@latest`, or `pip install --pre -U gitgrip`, and check with `gr2 --version`. (`uv tool upgrade` does not move a gr2 that was installed by its number.) To run unreleased development code instead, install from a checkout: `pip install -e gr2/` from the repository root.
 
 The package installs two commands. `gr2` always runs gr2. `gr` picks by the nearest workspace marker: in a gr1 workspace (`.gitgrip`) it runs gr1, and anywhere else, including outside any workspace, it runs gr2.
 

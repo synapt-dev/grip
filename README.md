@@ -798,6 +798,10 @@ Add this to your MCP client config (for example `.mcp.json`):
 
 This project was originally written in TypeScript and published to npm as `gitgrip`. It was rewritten in Rust for better performance and additional features.
 
+## Contributing
+
+To send a change, read [CONTRIBUTING.md](CONTRIBUTING.md). It takes you from a fork to an open pull request.
+
 ## License
 
 MIT

@@ -338,17 +338,65 @@ def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None 
 
 
 # ---- the store ---------------------------------------------------------------------------------------------------
-def _can_become_a_root(root: Path) -> None:
-    """Refuses, with nothing changed, a repository that init would have to change or could not read as a root."""
-    if _cur(root, "HEAD") is not None:
-        _one_branch(root, *"store init --mode full".split())
+INIT_AGAIN = "then gr2 store init --mode full again. Nothing was changed"
+#: What git leaves in its folder while a merge, a rebase or the like is not finished.
+_UNDER_WAY = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply",
+              "sequencer")
+
+
+def _step_to_a_branch(root: Path) -> str:
+    """The git command that puts HEAD on a branch with commits: main where there is one, then one that is here."""
+    seen = [line.split(" ") for line in _git(root, "for-each-ref", "--format=%(refname) %(refname:lstrip=2) %(symref)",
+                                             "refs/heads", "refs/remotes").splitlines()]
+    here = [short for ref, short, *sym in seen if ref.startswith("refs/heads/") and not any(sym)]
+    there = [short for ref, short, *sym in seen if ref.startswith("refs/remotes/") and not any(sym)]
+    if "main" in here:
+        return "git switch main"
+    for short in there:
+        if short.partition("/")[2] == "main":
+            return f"git switch --track {shlex.quote(short)}"
+    if here:
+        return f"git switch {shlex.quote(here[0])}"
+    if there:
+        return f"git switch --track {shlex.quote(there[0])}"
+    return "git switch -c main COMMIT, with the tag or commit it should start from"
+
+
+def _known_state(root: Path) -> str:
+    """Which of the three states that init knows this folder is in: "new" (no repository), "empty" (a repository without
+    a single ref) or "main" (on main, which has a commit, with nothing uncommitted). Any other state is refused with
+    nothing changed, one that nobody thought of too: init makes a commit and may move HEAD."""
+    if not os.path.lexists(root / ".git"):
+        if all((root / name).exists() for name in ("HEAD", "objects", "refs")) or \
+                _try(root, "rev-parse", "--is-inside-git-dir") == "true":
+            raise GriplinkRefusal(f"{root} is a bare repository or lies inside one; make the root in a new directory. "
+                                  "Nothing was changed", 3)
+        return "new"
+    if (root / ".git").is_symlink() or not (root / ".git").is_dir() or \
+            _git(root, "rev-parse", "--is-bare-repository") == "true" or \
+            not os.path.samefile(_git(root, "rev-parse", "--show-toplevel"), root):
+        raise GriplinkRefusal(f"{root} is a linked worktree, a submodule, or a repository whose files or .git folder lie "
+                              "elsewhere; make the root in a new directory. Nothing was changed", 3)
+    if any((root / ".git" / name).exists() for name in _UNDER_WAY):
+        raise GriplinkRefusal(f"{root}: a merge, a rebase or the like is not finished; git status says how to finish or "
+                              f"end it, {INIT_AGAIN}", 3)
     # the option, since a user's status.showUntrackedFiles=no would hide a file that init then writes over
     if _git(root, "status", "--porcelain", "--untracked-files=normal"):
-        raise GriplinkRefusal(f"{root} has files that are not committed; commit or remove them, then run it again. "
-                              "Nothing was changed", 3)
-    if _cur(root, "HEAD") is not None and any(mode == "160000" for mode, _, _ in _ls_tree(root, "HEAD", recursive=True).values()):
+        raise GriplinkRefusal(f"{root} has files that are not committed; commit or remove them, {INIT_AGAIN}", 3)
+    if _cur(root, "HEAD") is None:
+        if not _git(root, "for-each-ref", "--count=1"):
+            return "empty"
+        raise GriplinkRefusal(f"{root} has commits, but the branch it is on has none; next: {_step_to_a_branch(root)}, "
+                              f"{INIT_AGAIN}", 3)
+    _one_branch(root, *"store init --mode full".split())
+    if any(line[0] != "H" for line in _git(root, "ls-files", "-v").splitlines()):
+        raise GriplinkRefusal(f"{root}: git is told to pass over some of its files (a sparse checkout, or files marked "
+                              "assume-unchanged or skip-worktree), so an edit in them would not be seen; undo that, "
+                              f"{INIT_AGAIN}", 3)
+    if any(mode == "160000" for mode, _, _ in _ls_tree(root, "HEAD", recursive=True).values()):
         raise GriplinkRefusal(f"{root} holds submodules, which full mode does not take over; make the root in a new "
                               "directory. Nothing was changed", 4)
+    return "main"
 
 
 def writes_as(root: Path) -> str:
@@ -360,17 +408,18 @@ def init(root: Path) -> str:
     """A full-mode root: main (the shadow) and an empty STOOK. A repository that is there already becomes the root
     with its history as it is; one without a commit gets the first one, on main."""
     root.mkdir(parents=True, exist_ok=True)
-    there = (root / ".git").exists()
-    if there:
-        _can_become_a_root(root)
-    if (not there or _cur(root, "HEAD") is None) and os.path.lexists(root / "README.md"):  # an ignored one, too
+    try:
+        state = _known_state(root)
+    except gitops.GitError as exc:
+        raise GriplinkRefusal(f"{root}: git cannot read the repository there: {exc}. Nothing was changed", 3)
+    if state != "main" and os.path.lexists(root / "README.md"):  # an ignored one, too
         raise GriplinkRefusal(f"{root} has a README.md that is not committed, and a new root gets one of its own; commit "
                               "yours first (git init -b main, git add -f README.md, git commit -m readme), then run it "
                               "again. Nothing was changed", 3)
-    if not there:
+    if state == "new":
         _git(root, "init", "-q", "-b", "main", ".")
     _git(root, "config", "fetch.recurseSubmodules", "false")
-    if _cur(root, "HEAD") is None:
+    if state != "main":
         _git(root, "symbolic-ref", "HEAD", MAIN)
         (root / "README.md").write_text(f"# {root.name}\n")
         _git(root, "add", "README.md")

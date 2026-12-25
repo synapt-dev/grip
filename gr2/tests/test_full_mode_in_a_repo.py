@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 
 import pytest
 
@@ -123,6 +124,291 @@ def test_a_readme_in_a_folder_without_a_repo_is_kept_and_the_step_works(tmp_path
 def test_another_branch_is_refused_with_the_next_step(repo, monkeypatch):
     git(repo, "branch", "-m", "trunk")
     _refused(repo, monkeypatch, 3, "(or git branch -m trunk main), then gr2 store init --mode full again")
+
+
+def _all_of(folder):
+    """Every file, link and folder under it, with its bytes. Not the index, whose time stamps git status refreshes."""
+    seen = {}
+    for path in sorted(folder.rglob("*")):
+        name = str(path.relative_to(folder))
+        if path.name != "index":
+            seen[name] = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+    return seen
+
+
+def _two_files(repo):
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text(f"{name}\n")
+    git(repo, "add", "a.txt", "b.txt")
+    git(repo, "commit", "-q", "-m", "two files")
+    return repo
+
+
+def _bare_copy(repo, head):
+    """A host whose HEAD names `head`, there or not."""
+    up = repo.parent / "up.git"
+    git(repo.parent, "clone", "-q", "--bare", str(repo), str(up))
+    git(up, "symbolic-ref", "HEAD", f"refs/heads/{head}")
+    return up
+
+
+def _clone_of(up):
+    git(up.parent, "clone", "-q", str(up), "C")
+    return up.parent / "C"
+
+
+def orphan_branch_beside_main(repo):
+    git(_two_files(repo), "switch", "-q", "--orphan", "fresh")
+    return repo
+
+
+def clone_whose_host_names_a_missing_branch(repo):
+    return _clone_of(_bare_copy(_two_files(repo), "master"))
+
+
+def clone_with_no_main_at_all(repo):
+    git(_two_files(repo), "branch", "-m", "trunk")
+    return _clone_of(_bare_copy(repo, "main"))
+
+
+def fetched_and_never_checked_out(repo):
+    up, new = _bare_copy(_two_files(repo), "main"), repo.parent / "C"
+    new.mkdir()
+    git(new, "init", "-q", "-b", "main")
+    git(new, "remote", "add", "origin", str(up))
+    git(new, "fetch", "-q", "origin")
+    return new
+
+
+def only_a_local_branch_of_another_name(repo):
+    git(_two_files(repo), "branch", "-m", "trunk")
+    git(repo, "switch", "-q", "--orphan", "fresh")
+    return repo
+
+
+def remote_names_its_branch_and_none_is_here(repo):
+    """origin/HEAD is there too, a name for another branch that cannot be switched to."""
+    git(_two_files(repo), "branch", "-m", "trunk")
+    new = _clone_of(_bare_copy(repo, "trunk"))
+    git(new, "switch", "-q", "--orphan", "fresh")
+    git(new, "branch", "-D", "trunk")
+    return new
+
+
+def main_is_at_the_remote_beside_another_branch_here(repo):
+    git(_two_files(repo), "branch", "another")
+    new = _clone_of(_bare_copy(repo, "main"))
+    git(new, "switch", "-q", "another")
+    git(new, "branch", "-D", "main")
+    git(new, "switch", "-q", "--orphan", "fresh")
+    return new
+
+
+def only_tags(repo):
+    git(_two_files(repo), "tag", "v1")
+    git(repo, "switch", "-q", "--orphan", "fresh")
+    git(repo, "branch", "-D", "main")
+    return repo
+
+
+def only_a_stash(repo):
+    (_two_files(repo) / "a.txt").write_text("later\n")
+    git(repo, "stash", "-q")
+    git(repo, "switch", "-q", "--orphan", "fresh")
+    git(repo, "branch", "-D", "main")
+    return repo
+
+
+def detached_head(repo):
+    git(_two_files(repo), "switch", "-q", "--detach")
+    return repo
+
+
+def _side_and_main(repo):
+    """main and side both change a.txt, so neither merges into the other by itself."""
+    git(_two_files(repo), "switch", "-q", "-c", "side")
+    (repo / "a.txt").write_text("side\n")
+    git(repo, "commit", "-q", "-a", "-m", "side")
+    git(repo, "switch", "-q", "main")
+    (repo / "a.txt").write_text("main\n")
+    git(repo, "commit", "-q", "-a", "-m", "main")
+    return repo
+
+
+def merge_under_way_with_nothing_to_see(repo):
+    git(_side_and_main(repo), "merge", "-q", "--no-commit", "-s", "ours", "side")
+    assert git(repo, "status", "--porcelain") == ""
+    return repo
+
+
+def _stops(repo, *args):
+    """A git command that stops halfway, and leaves nothing uncommitted behind."""
+    assert subprocess.run(["git", "-C", str(repo), *args], capture_output=True).returncode != 0
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        git(repo, "restore", "--staged", "--worktree", ".")
+    assert git(repo, "status", "--porcelain") == ""
+    return repo
+
+
+def cherry_pick_that_came_out_empty(repo):
+    _side_and_main(repo)
+    return _stops(repo, "cherry-pick", "HEAD")
+
+
+def revert_that_stopped(repo):
+    (_side_and_main(repo) / "a.txt").write_text("two\n")
+    git(repo, "commit", "-qam", "two")
+    (repo / "a.txt").write_text("three\n")
+    git(repo, "commit", "-qam", "three")
+    return _stops(repo, "revert", "--no-edit", "HEAD~1")
+
+
+def patch_series_that_stopped(repo):
+    _side_and_main(repo)
+    (repo / ".git" / "one.patch").write_text(git(repo, "format-patch", "--stdout", "-1", "side") + "\n")
+    return _stops(repo, "am", "-q", str(repo / ".git" / "one.patch"))
+
+
+def picks_left_over_after_a_reset(repo):
+    _side_and_main(repo)
+    subprocess.run(["git", "-C", str(repo), "cherry-pick", "side", "main~1"], capture_output=True)
+    git(repo, "reset", "-q", "--hard")
+    assert not (repo / ".git" / "CHERRY_PICK_HEAD").exists() and (repo / ".git" / "sequencer").is_dir()
+    return repo
+
+
+def rebase_stopped_for_an_edit(repo):
+    _two_files(repo)
+    (repo / ".git" / "edit.sh").write_text("sed -e s/^pick/edit/ \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n")
+    git(repo, "-c", f"sequence.editor=sh {shlex.quote(str(repo / '.git' / 'edit.sh'))}", "rebase", "-q", "-i", "HEAD~1")
+    assert git(repo, "status", "--porcelain") == ""
+    return repo
+
+
+def bisect_begun(repo):
+    git(_two_files(repo), "bisect", "start")
+    return repo
+
+
+def bare_repository(repo):
+    return _bare_copy(_two_files(repo), "main")
+
+
+def bare_repository_that_git_cannot_read(repo):
+    up = bare_repository(repo)
+    (up / "HEAD").write_text("")
+    return up
+
+
+def folder_inside_a_git_folder(repo):
+    (repo / ".git" / "inside").mkdir()
+    return repo / ".git" / "inside"
+
+
+def git_folder_marked_bare(repo):
+    git(repo, "config", "core.bare", "true")
+    return repo
+
+
+def files_that_lie_elsewhere(repo):
+    (repo.parent / "files").mkdir()
+    git(repo, "config", "core.worktree", str(repo.parent / "files"))
+    return repo
+
+
+def linked_worktree(repo):
+    git(_two_files(repo), "switch", "-q", "-c", "side")
+    git(repo, "worktree", "add", "-q", str(repo.parent / "W"), "main")
+    return repo.parent / "W"
+
+
+def git_folder_that_is_a_link(repo):
+    (repo / ".git").rename(repo.parent / "gitdir")
+    (repo / ".git").symlink_to(repo.parent / "gitdir")
+    return repo
+
+
+def git_link_to_nowhere(repo):
+    (repo.parent / "D").mkdir()
+    (repo.parent / "D" / ".git").symlink_to(repo.parent / "gone")
+    return repo.parent / "D"
+
+
+def git_folder_that_git_cannot_read(repo):
+    (repo.parent / "D" / ".git").mkdir(parents=True)
+    return repo.parent / "D"
+
+
+def a_file_marked_assume_unchanged(repo):
+    git(_two_files(repo), "update-index", "--assume-unchanged", "a.txt")
+    (repo / "a.txt").write_text("an edit nobody sees\n")
+    return repo
+
+
+def sparse_checkout(repo):
+    git(_two_files(repo), "sparse-checkout", "set", "--no-cone", "/b.txt")
+    return repo
+
+
+# state, words of the refusal, the steps as printed (None: no step that can be typed as it stands), what a second init says
+ODD = [
+    (orphan_branch_beside_main, "the branch it is on has none", ["git switch main"], 0),
+    (clone_whose_host_names_a_missing_branch, "the branch it is on has none", ["git switch --track origin/main"], 0),
+    (clone_with_no_main_at_all, "the branch it is on has none",
+     ["git switch --track origin/trunk", "git branch -m trunk main"], 0),
+    (fetched_and_never_checked_out, "the branch it is on has none", ["git switch --track origin/main"], 0),
+    (only_a_local_branch_of_another_name, "the branch it is on has none", ["git switch trunk", "git branch -m trunk main"], 0),
+    (remote_names_its_branch_and_none_is_here, "the branch it is on has none",
+     ["git switch --track origin/trunk", "git branch -m trunk main"], 0),
+    (main_is_at_the_remote_beside_another_branch_here, "the branch it is on has none",
+     ["git switch --track origin/main"], 0),
+    (only_tags, "git switch -c main COMMIT", None, None),
+    (only_a_stash, "git switch -c main COMMIT", None, None),
+    (detached_head, "a detached HEAD", ["git switch main"], 0),
+    (merge_under_way_with_nothing_to_see, "is not finished", None, None),
+    (rebase_stopped_for_an_edit, "is not finished", None, None),
+    (cherry_pick_that_came_out_empty, "is not finished", None, None),
+    (revert_that_stopped, "is not finished", None, None),
+    (patch_series_that_stopped, "is not finished", None, None),
+    (picks_left_over_after_a_reset, "is not finished", None, None),
+    (bisect_begun, "is not finished", None, None),
+    (bare_repository, "bare repository or lies inside one", None, None),
+    (bare_repository_that_git_cannot_read, "bare repository or lies inside one", None, None),
+    (folder_inside_a_git_folder, "bare repository or lies inside one", None, None),
+    (git_folder_marked_bare, "lie elsewhere", None, None),
+    (files_that_lie_elsewhere, "lie elsewhere", None, None),
+    (linked_worktree, "linked worktree", None, None),
+    (git_folder_that_is_a_link, "lie elsewhere", None, None),
+    (git_link_to_nowhere, "lie elsewhere", None, None),
+    (git_folder_that_git_cannot_read, "git cannot read the repository there", None, None),
+    (a_file_marked_assume_unchanged, "pass over some of its files", None, None),
+    (sparse_checkout, "pass over some of its files", None, None),
+]
+
+
+@pytest.mark.parametrize("state,words,steps,then", ODD, ids=[row[0].__name__ for row in ODD])
+def test_a_state_that_init_does_not_know_is_refused_and_not_written_into(repo, monkeypatch, state, words, steps, then):
+    odd = state(repo)
+    everything = _all_of(repo.parent)
+    made = init(odd, monkeypatch) if odd.parent == repo.parent else gr2(odd, monkeypatch, "store", "init", "--mode", "full")
+    assert made.exit_code == 3 and words in made.stderr and "Traceback" not in made.output, made.output
+    assert _all_of(repo.parent) == everything
+    for step in steps or []:
+        assert step in made.stderr, made.output
+        git(odd, *shlex.split(step)[1:])
+        made = init(odd, monkeypatch)
+    if steps:
+        assert made.exit_code == then and _ref(odd, STOOK), made.output
+        assert (odd / "a.txt").read_text() == "a.txt\n" and git(odd, "log", "-1", "--format=%s", "HEAD") == "two files"
+
+
+def test_a_refusal_is_about_the_whole_history_and_main_keeps_its_files(repo, monkeypatch):
+    """The state of the first row again, by what it cost: a commit on main that deleted every file in it, at exit 0."""
+    at = git(_two_files(repo), "rev-parse", "main")
+    git(repo, "switch", "-q", "--orphan", "fresh")
+    assert init(repo, monkeypatch).exit_code == 3
+    assert git(repo, "rev-parse", "main") == at and git(repo, "symbolic-ref", "HEAD") == "refs/heads/fresh"
+    assert git(repo, "ls-tree", "--name-only", "main").split() == ["README.md", "a.txt", "b.txt"]
 
 
 def test_a_repo_with_submodules_is_refused(repo, monkeypatch):

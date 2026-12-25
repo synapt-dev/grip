@@ -42,8 +42,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - **`gr2 workspace status` no longer says "No workspace detected" in a workspace whose root is its own git
   repository.** It says what it looks for, and names `gr2 status`, which shows the members.
 - **`gr2 store init --mode full` makes a root of a repository that is there already.** It must be on `main` with
-  nothing uncommitted and without submodules, and it keeps its history; one without a commit gets its first. Init now
-  says under which name and address the root's commits are written. `gr2 add` refuses a member name that a file, folder
+  nothing uncommitted and without submodules, and it keeps its history; one without any commit gets its first. Every
+  other state (a branch with no commit yet, a merge under way, a linked worktree and so on) is refused, with nothing
+  changed. Init now says under which name and address the root's commits are written. `gr2 add` refuses a member name that a file, folder
   or link of the root has already, instead of leaving the member without its link.
 - **`gr2 review receive` works in a full-mode workspace.** Only a store root could receive a review, so the second
   person needed another kind of workspace than the first.

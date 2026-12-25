@@ -3836,8 +3836,8 @@ STORE_STATUS_NOTES = {
 
 def _member_inspection(path: Path, upstream: str | None) -> dict[str, object]:
     """What an operator otherwise asks each member with plain git: the branch it is on (null when detached), commits
-    ahead of and behind ``upstream`` (null when no upstream could be measured; the caller passes one only after its
-    fetch succeeded, so this adds no network read), and how many entries its own ``status --porcelain`` lists.
+    ahead of and behind ``upstream`` (null when no upstream could be measured; the caller passes the commit it
+    stands at, read from the remote before, so this adds no network read), and how many entries its own ``status --porcelain`` lists.
 
     The porcelain read runs with GIT_OPTIONAL_LOCKS=0: the member's checkout belongs to the operator, and a plain
     status refreshes stale stat data by REWRITING the member's index, so an inspection would otherwise write."""
@@ -3905,23 +3905,22 @@ def _native_store_status(root: Path) -> tuple[list[dict[str, str | None]], dict[
                          **_member_inspection(path, None)})
             continue
         remote, separator, branch = member["upstream"].partition("/")
-        fetched = _store_git(path, "fetch", "--", remote, check=False) if separator else None
-        measured = bool(separator and remote and branch and fetched is not None and not fetched.returncode)
-        if not measured:
+        tip = gitops.branch_now(path, remote, branch)[0] if separator and remote and branch else None
+        if tip is None:
             state = "cannot-measure"
-        elif gitops.is_ancestor(path, member["pin"], member["upstream"]) is not True:
+        elif gitops.is_ancestor(path, member["pin"], tip) is not True:
             # Full mode records a pin no remote has in LAYERS, so "upstream lacks the pin" is the
             # designed state there, not a loss: `check` calls it `layer`, and status must say the same
             # word for the same member (a healthy layered member used to read `missing`).
             state = "layer" if full and _layers_carry_pin(root, member) else "missing"
         elif head_sha != member["pin"]:
             state = "unpinned"
-        elif _store_git(path, "rev-parse", member["upstream"], check=False).stdout.strip() != member["pin"]:
+        elif tip != member["pin"]:
             state = "stale"
         else:
             state = "upstream"
         rows.append({"name": member["name"], "pin": pin, "gitlink": gitlink, "head": head_sha, "state": state,
-                     **_member_inspection(path, member["upstream"] if measured else None)})
+                     **_member_inspection(path, tip)})
     # The root's status recurses into every member gitlink and the child status would refresh that member's index,
     # so the root read carries GIT_OPTIONAL_LOCKS=0 too (git passes it to the child).
     root_read = gitops.run(root, "status", "--porcelain", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})

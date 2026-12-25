@@ -794,7 +794,8 @@ def _stale_tracking_step(source: str, branch: str, member: str) -> str:
     """The step a full-root pin prints when the member remote moved past the tracking tip it pinned from: every value
     from the member's checkout or .gitmodules is quoted, so pasting the step through sh runs only the fetch."""
     return (f"next: the member remote moved past {member}'s remote-tracking tip; git -C {shlex.quote(source)} fetch "
-            f"origin {shlex.quote(branch)}, then gr2 promote {shlex.quote(member)} again onto the moved tip, then pin "
+            f"origin {shlex.quote(branch)}, then gr2 promote {shlex.quote(member)} again onto the moved tip (for commits "
+            f"of your own on a branch: git -C {shlex.quote(source)} rebase {shlex.quote('origin/' + branch)}), then pin "
             "again")
 
 
@@ -2982,7 +2983,7 @@ def add_cmd(
     ref: str | None = typer.Option(
         None,
         "--ref",
-        help="At a workspace root, with gr2 add <url> [<name>]: the branch to bring the member in on",
+        help="At a workspace root, with a url to add: the branch to bring the member in on",
     ),
 ) -> None:
     """Stage paths in one repository, including tracked deletions.

@@ -159,6 +159,41 @@ def test_status_of_a_full_mode_root_says_when_a_remote_cannot_be_read(here, push
     assert lines["web"].endswith("(its remote could not be read)")
 
 
+def test_status_moves_nothing_in_a_member(here, pushed, monkeypatch):
+    """The remote has moved on: status says so, and the member's refs and FETCH_HEAD are what they were."""
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    other = here / "other-desk"
+    git(here, "clone", "-q", str(pushed["urls"]["web"]), str(other))
+    git(other, "commit", "-q", "--allow-empty", "-m", "moved on")
+    git(other, "tag", "later")
+    git(other, "push", "-q", "origin", "HEAD", "later")
+    web = root / "web"
+    fetch_head = Path(git(web, "rev-parse", "--absolute-git-dir")) / "FETCH_HEAD"
+    refs, before = git(web, "for-each-ref"), fetch_head.read_bytes() if fetch_head.exists() else None
+    assert "refs/remotes/origin/" in refs  # control: there is a ref a plain fetch would move
+    monkeypatch.chdir(root)
+    assert "behind=1" in _member_lines()["web"]  # control: the move was seen
+    assert git(web, "for-each-ref") == refs
+    assert (fetch_head.read_bytes() if fetch_head.exists() else None) == before
+    git(web, "fetch", "-q", "origin")
+    assert git(web, "for-each-ref") != refs  # control: a plain fetch does move them
+
+
+def test_status_says_when_the_upstream_branch_is_gone(here, pushed, monkeypatch):
+    root = here / "desk" / "mine"
+    assert gr2("clone", str(pushed["bare"]), "mine").exit_code == 0
+    git(Path(pushed["urls"]["web"]), "branch", "-m", "main", "renamed")
+    monkeypatch.chdir(root)
+    out = gr2("status")
+    assert out.exit_code == (0 if pushed["shape"] == "full" else 5), out.output
+    lines = {ln.split()[0]: ln for ln in out.stdout.splitlines()}
+    assert lines["web"].startswith("web cannot-measure ")
+    if pushed["shape"] == "full":
+        assert lines["web"].endswith("(its upstream branch is not on the remote)")
+    assert lines["api"].startswith("api stale ")
+
+
 def test_status_of_a_full_mode_root_names_a_member_that_is_not_here(here, pushed, monkeypatch):
     if pushed["shape"] != "full":
         pytest.skip("a store root lists its members already")
@@ -243,7 +278,7 @@ def test_an_address_that_does_not_exist_leaves_nothing(here):
 
 
 @pytest.mark.parametrize("address, code", [
-    ("https://user:hunter2@example.invalid/team.git", 4), ("-uevil", 2), ("", 2), ("/", 2)])
+    ("https://user:hunter2@example.invalid/team.git", 4), ("-uevil", 2), ("-uevil/team.git", 2), ("", 2), ("/", 2)])
 def test_an_address_that_cannot_be_used_is_refused_before_git_runs(here, monkeypatch, address, code):
     from gr2.python_cli import gitops
 

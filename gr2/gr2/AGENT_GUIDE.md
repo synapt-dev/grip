@@ -172,7 +172,7 @@ Stage paths in one repository, including tracked deletions.
 - `--repo-path`: Repo to operate on (defaults to cwd; gr2 verbs are single-repo)
 - `--lane`: Stage in EVERY repo of the entered lane (the workspace, unit and lane are read from where you are)
 - `--include-bytecode`: Also stage untracked Python bytecode (__pycache__/, *.pyc, *.pyo), which add skips by default
-- `--ref`: At a workspace root, with gr2 add <url> [<name>]: the branch to bring the member in on
+- `--ref`: At a workspace root, with a url to add: the branch to bring the member in on
 
 ### gr2 commit
 

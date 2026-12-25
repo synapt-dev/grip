@@ -720,15 +720,15 @@ def _member_row(mrepo: Path, m: str, pin: str) -> dict:
     up = (_try(mrepo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
           or _try(mrepo, "rev-parse", "--abbrev-ref", "origin/HEAD") or "")
     remote, _, branch = up.partition("/")
-    if not branch or gitops.run(mrepo, "fetch", "-q", "--", remote).returncode:
-        return {**row, **_member_inspection(mrepo, None), "state": "cannot-measure",
-                "note": "  (its remote could not be read)" if branch else "  (it has no upstream branch)"}
-    if gitops.is_ancestor(mrepo, pin, up) is not True:
+    tip, why = gitops.branch_now(mrepo, remote, branch) if branch else (None, "it has no upstream branch")
+    if tip is None:
+        return {**row, **_member_inspection(mrepo, None), "state": "cannot-measure", "note": f"  ({why})"}
+    if gitops.is_ancestor(mrepo, pin, tip) is not True:
         state, note = "missing", "  (the upstream branch does not contain the pin)"
     else:
-        state = "unpinned" if head != pin else "stale" if _try(mrepo, "rev-parse", up) != pin else "upstream"
+        state = "unpinned" if head != pin else "stale" if tip != pin else "upstream"
         note = STORE_STATUS_NOTES.get(state, "")
-    return {**row, **_member_inspection(mrepo, up), "state": state, "note": note}
+    return {**row, **_member_inspection(mrepo, tip), "state": state, "note": note}
 
 
 def record(root: Path, m: str, rid: str, text: str = "", kind: str = "review") -> str:

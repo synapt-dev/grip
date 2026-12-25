@@ -195,7 +195,8 @@ def test_a_stale_tracking_tip_refuses_base_not_live_head_and_names_the_fetch(ful
     assert f"pin api {tip[:12]}..{head[:12]}" in out, out
     assert f"refused: base_not_live_head: expected '{tip}', observed '{moved}'" in out, out
     assert "next: the member remote moved past api's remote-tracking tip; git -C " in out, out
-    assert "fetch origin main, then gr2 promote api again onto the moved tip, then pin again" in out, out
+    assert "fetch origin main, then gr2 promote api again onto the moved tip (for commits of your own on a branch: " in out
+    assert " rebase origin/main), then pin again" in out, out
     assert _reviews(root) == []
 
 

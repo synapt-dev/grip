@@ -132,6 +132,19 @@ def test_a_gitmodules_already_deleted_by_hand_leaves_the_record_too(tmp_path: Pa
     assert ".gitmodules" not in git(root, "ls-tree", "--name-only", "HEAD").stdout.split()
 
 
+def test_a_gitmodules_gr2_did_not_write_stays_in_full_mode(tmp_path: Path) -> None:
+    root, alpha, _ = _workspace(tmp_path)
+    _commit(alpha, "on-main")
+    toml = root / "grip.toml"
+    toml.write_text('mode = "full"\n' + toml.read_text())
+    own = '[submodule "theirs"]\n\tpath = theirs\n\turl = ../theirs.git\n'
+    (root / ".gitmodules").write_text(own)
+    result = gr2(root, "commit", "-m", "carried", check=False)
+    assert result.returncode == 0 and ".gitmodules is taken out" not in result.stderr, result.stderr
+    assert (root / ".gitmodules").read_text() == own
+    assert ".gitmodules" in git(root, "ls-tree", "--name-only", "HEAD").stdout.split()
+
+
 def test_a_refused_full_mode_commit_leaves_gitmodules_alone(tmp_path: Path, monkeypatch) -> None:
     import pytest
 

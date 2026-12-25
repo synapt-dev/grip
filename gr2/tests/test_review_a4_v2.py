@@ -196,6 +196,7 @@ def test_mixed_with_an_orphan_mints_no_id_until_it_is_left_out_by_name(two_membe
     result = _invoke("review", "bind", str(ws))
     assert result.exit_code == 2 and result.stdout == "" and _refs(ws) == before, result.output
     assert f"cannot pin: beta (checkout does not descend from the workspace's pin {beta_pin[:12]}" in _flat(result.stderr)
+    assert "leave a member out on purpose, name the others with --members" in _flat(result.stderr)
     result = _invoke("review", "bind", str(ws), "--members", "alpha")
     gr_id = _assert_only_bind_stdout(result)
     assert "beta (excluded by --members)" in result.stderr

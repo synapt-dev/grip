@@ -4,6 +4,8 @@ Written by the author of the change (not by an independent reader).
 """
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from gr2.python_cli import griplink
@@ -42,6 +44,11 @@ def test_the_road_status_names_ends_in_one_review_of_every_member(root):
     heads = _heads(root)
     assert out.stdout.splitlines() == [f"{m}: topic {heads[m][:7]} (1 paths)" for m in MEMBERS]
     before = git(root, "for-each-ref")
+    out = gr2("review", "pin")
+    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    assert out.exit_code == 2 and "base_not_live_head" in said and " rebase origin/main), then pin again" in said, said
+    fetch = said.split("remote-tracking tip; ", 1)[1].split(", then ", 1)[0]
+    assert subprocess.run(["sh", "-c", fetch], cwd=root).returncode == 0, fetch  # the step it names, as printed
     out = gr2("review", "pin")
     said = " ".join((out.output + out.stderr).replace("│", " ").split())
     assert out.exit_code == 2 and "no review id was minted" in said, said

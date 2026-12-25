@@ -342,7 +342,8 @@ def _can_become_a_root(root: Path) -> None:
     """Refuses, with nothing changed, a repository that init would have to change or could not read as a root."""
     if _cur(root, "HEAD") is not None:
         _one_branch(root, *"store init --mode full".split())
-    if _git(root, "status", "--porcelain"):
+    # the option, since a user's status.showUntrackedFiles=no would hide a file that init then writes over
+    if _git(root, "status", "--porcelain", "--untracked-files=normal"):
         raise GriplinkRefusal(f"{root} has files that are not committed; commit or remove them, then run it again. "
                               "Nothing was changed", 3)
     if _cur(root, "HEAD") is not None and any(mode == "160000" for mode, _, _ in _ls_tree(root, "HEAD", recursive=True).values()):
@@ -359,9 +360,14 @@ def init(root: Path) -> str:
     """A full-mode root: main (the shadow) and an empty STOOK. A repository that is there already becomes the root
     with its history as it is; one without a commit gets the first one, on main."""
     root.mkdir(parents=True, exist_ok=True)
-    if (root / ".git").exists():
+    there = (root / ".git").exists()
+    if there:
         _can_become_a_root(root)
-    else:
+    if (not there or _cur(root, "HEAD") is None) and os.path.lexists(root / "README.md"):  # an ignored one, too
+        raise GriplinkRefusal(f"{root} has a README.md that is not committed, and a new root gets one of its own; commit "
+                              "yours first (git init -b main, git add -f README.md, git commit -m readme), then run it "
+                              "again. Nothing was changed", 3)
+    if not there:
         _git(root, "init", "-q", "-b", "main", ".")
     _git(root, "config", "fetch.recurseSubmodules", "false")
     if _cur(root, "HEAD") is None:
@@ -384,8 +390,9 @@ def add(root: Path, m: str, url: str, ref: str | None = None) -> str:
     if mrepo.parent.exists():
         raise GriplinkRefusal(f"{m}: {mrepo.parent.name} is already at this root (an existing member, or one left by an "
                               "earlier add); nothing was changed", 3)
-    if (root / m).exists() and not (root / m).is_symlink():
-        raise GriplinkRefusal(f"{m}: this root has a file or folder of that name; give the member another name. "
+    own = f"{m}.griplink/{PIN}"
+    if os.path.lexists(root / m) and not ((root / m).is_symlink() and os.readlink(root / m) == own):
+        raise GriplinkRefusal(f"{m}: this root has a file, folder or link of that name; give the member another name. "
                               "Nothing was changed", 3)
     mrepo.parent.mkdir(parents=True)
     try:
@@ -410,7 +417,7 @@ def add(root: Path, m: str, url: str, ref: str | None = None) -> str:
         _git(root, "config", "-f", gm, f"submodule.{m}.branch", own_line)
     link = root / m
     if not link.is_symlink() and not link.exists():
-        link.symlink_to(f"{m}.griplink/{PIN}")
+        link.symlink_to(own)
     _git(root, "add", ".gitmodules", m)
     _git(root, "update-index", "--add", "--cacheinfo", f"160000,{pin},{m}.griplink/{PIN}")
     _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))

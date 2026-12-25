@@ -43,8 +43,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   repository.** It says what it looks for, and names `gr2 status`, which shows the members.
 - **`gr2 store init --mode full` makes a root of a repository that is there already.** It must be on `main` with
   nothing uncommitted and without submodules, and it keeps its history; one without a commit gets its first. Init now
-  says under which name and address the root's commits are written. `gr2 add` refuses a member name that a file or
-  folder of the root has already, instead of leaving the member without its link.
+  says under which name and address the root's commits are written. `gr2 add` refuses a member name that a file, folder
+  or link of the root has already, instead of leaving the member without its link.
 - **`gr2 review receive` works in a full-mode workspace.** Only a store root could receive a review, so the second
   person needed another kind of workspace than the first.
 - **`gr2 status` in a full-mode root names the way to one review.** For members with edits it prints the `gr2 change`
@@ -136,6 +136,11 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   from the root's repository, where push used to say "the member remote moved". A root that already went out pinning
   such a commit is not mended.
 
+- **`gr2 store init --mode full` no longer writes over a `README.md` that is there.** In a folder without a git
+  repository it replaced that file with one of its own. It now refuses, changes nothing, and says how to go on, so a
+  script that runs it over such a folder stops with exit 3.
+- **`gr2 status` at a store root exits 5 when a member's upstream branch is gone from its remote,** and names the
+  member. It read the copy it had fetched last and exited 0. You can meet this after a merge that deletes the branch.
 - **`gr2 review pin` refuses when a member with commits of its own would be left out.** It named that member in a line,
   pinned the others and exited 0, so the review was missing part of the change. It now exits 2, makes no review id, and
   says what to do. To leave a member out on purpose, name the others with `--members`.

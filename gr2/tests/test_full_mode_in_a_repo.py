@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
 
 import pytest
 
@@ -79,6 +82,44 @@ def test_a_file_in_a_repo_without_a_commit_is_not_touched(tmp_path, repo, monkey
     assert (empty / "README.md").read_text() == "mine\n"
 
 
+def test_a_file_that_the_users_git_settings_hide_is_seen(repo, monkeypatch):
+    git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "notes.txt").write_text("mine\n")
+    _refused(repo, monkeypatch, 3, "files that are not committed")
+
+
+@pytest.mark.parametrize("how", ["hidden", "ignored", "a dangling link"])
+def test_a_readme_in_a_repo_without_a_commit_is_never_written_over(tmp_path, repo, monkeypatch, how):
+    """HEAD is on another branch than main, so a refusal that comes late would show as a moved HEAD."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    git(empty, "init", "-q", "-b", "trunk")
+    readme = empty / "README.md"
+    readme.symlink_to(tmp_path / "gone") if how == "a dangling link" else readme.write_text("mine\n")
+    if how == "hidden":
+        git(empty, "config", "status.showUntrackedFiles", "no")
+    else:
+        (empty / ".git" / "info").mkdir(exist_ok=True)
+        (empty / ".git" / "info" / "exclude").write_text("README.md\n")
+    _refused(empty, monkeypatch, 3, "not committed")
+    assert git(empty, "symbolic-ref", "HEAD") == "refs/heads/trunk"
+    assert os.readlink(readme) == str(tmp_path / "gone") if how == "a dangling link" else readme.read_text() == "mine\n"
+    assert not (tmp_path / "gone").exists()
+
+
+def test_a_readme_in_a_folder_without_a_repo_is_kept_and_the_step_works(tmp_path, repo, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "README.md").write_text("mine\n")
+    made = init(plain, monkeypatch)
+    assert made.exit_code == 3 and "Nothing was changed" in made.stderr, made.output
+    assert [p.name for p in plain.iterdir()] == ["README.md"] and (plain / "README.md").read_text() == "mine\n"
+    for step in re.search(r"\((git init.*?)\)", made.stderr)[1].split(", "):
+        git(plain, *shlex.split(step)[1:])
+    assert init(plain, monkeypatch).exit_code == 0
+    assert (plain / "README.md").read_text() == "mine\n" and _ref(plain, STOOK)
+
+
 def test_another_branch_is_refused_with_the_next_step(repo, monkeypatch):
     git(repo, "branch", "-m", "trunk")
     _refused(repo, monkeypatch, 3, "(or git branch -m trunk main), then gr2 store init --mode full again")
@@ -99,8 +140,27 @@ def test_a_member_cannot_take_the_name_of_a_folder_that_is_there(world, repo, mo
     assert init(repo, monkeypatch).exit_code == 0
     at = git(repo, "rev-parse", "HEAD")
     added = gr2(repo, monkeypatch, "add", str(world["url"]), "api")
-    assert added.exit_code == 3 and "file or folder of that name" in added.stderr, added.output
+    assert added.exit_code == 3 and "file, folder or link of that name" in added.stderr, added.output
     assert git(repo, "rev-parse", "HEAD") == at and not (repo / "api.griplink").exists()
+
+
+@pytest.mark.parametrize("target", ["elsewhere", "nowhere"])
+def test_a_member_cannot_take_the_name_of_a_link_of_the_users_own(world, repo, monkeypatch, target):
+    (repo.parent / "elsewhere").mkdir()
+    assert init(repo, monkeypatch).exit_code == 0
+    (repo / "api").symlink_to(repo.parent / target)
+    at = git(repo, "rev-parse", "HEAD")
+    added = gr2(repo, monkeypatch, "add", str(world["url"]), "api")
+    assert added.exit_code == 3 and "file, folder or link of that name" in added.stderr, added.output
+    assert git(repo, "rev-parse", "HEAD") == at and not (repo / "api.griplink").exists()
+    assert os.readlink(repo / "api") == str(repo.parent / target)
+
+
+def test_a_link_that_an_earlier_add_left_is_taken_over(world, repo, monkeypatch):
+    assert init(repo, monkeypatch).exit_code == 0
+    (repo / "api").symlink_to("api.griplink/001.2_pin")
+    added = gr2(repo, monkeypatch, "add", str(world["url"]), "api")
+    assert added.exit_code == 0 and (repo / "api" / "a.txt").read_text() == "v1\n", added.output
 
 
 def test_init_says_under_which_name_its_commits_are_written(tmp_path, repo, monkeypatch):

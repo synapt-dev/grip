@@ -127,12 +127,24 @@ def test_a_staged_or_detached_member_is_not_sent_to_a_verb_that_refuses_it(root)
     assert "gr2 change" not in gr2("status").stdout
 
 
+def test_a_member_staged_back_to_its_pin_is_not_sent_to_change_which_refuses_it(root):
+    """The index holds the pin's files again and HEAD is past the pin: nothing for gr2 commit, and still a staged change."""
+    pin = _heads(root)["api"]
+    _edit(root, "api")
+    assert _change("api").exit_code == 0
+    git(root / "api", "read-tree", pin)
+    (root / "api" / "f").write_text("and more\n")
+    said = gr2("status").stdout
+    assert "api" in said and "gr2 change" not in said, said
+    assert "staged_index" in _change("api").stderr
+
+
 def test_a_refusal_of_change_names_the_member_and_the_way_on(root):
     _edit(root, "api")
     git(root / "api", "add", "f")
     out = _change("api")
     assert out.exit_code == 2 and griplink.PIN not in out.stderr, out.stderr
-    assert "staged_index: api: the index already differs from HEAD; next: git reset inside it" in out.stderr
+    assert "staged_index: api: the index already differs from HEAD; next: git reset inside it unstages and keeps the edits" in out.stderr
     git(root / "api", "reset", "-q")
     assert (root / "api" / "f").read_text() == "api edited\n"
     assert _change("api").exit_code == 0
@@ -153,6 +165,8 @@ def test_promote_keeps_a_member_on_the_branch_it_stood_on(root, where):
     out = gr2("promote", "api")
     if where == "on a branch past the pin":
         assert git(api, "rev-parse", "topic") == later  # never moved over a commit it holds
+        assert out.exit_code == 0, out.output + out.stderr
+        assert (git(api, "rev-parse", "HEAD~1"), git(api, "rev-parse", "--abbrev-ref", "HEAD")) == (pin, "HEAD")
         return
     assert out.exit_code == 0, out.output + out.stderr
     head = git(api, "rev-parse", "HEAD")

@@ -1069,6 +1069,83 @@ def _require_remote(root: Path, remote: str, done: str, verb: str) -> None:
                               f"{shlex.quote(remote)} <url> at the root, then gr2 {shlex.quote(verb)} again", 5)
 
 
+def _unread(mrepo: Path) -> str | None:
+    """None when the member's place holds a .git for git to read (_member_state says what git reads there). Else ""
+    when there is none (no folder, no .git), or the OS's words for why the folder cannot be read. os.lstat, never
+    Path.exists: on 3.14 exists() answers False for a folder it may not enter, on 3.13 it raises."""
+    try:
+        os.lstat(mrepo / ".git")
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError as e:
+        return e.strerror or type(e).__name__
+    return None
+
+
+def _served(root: Path, m: str, pin: str) -> tuple[bool | None, str]:
+    """Asks member m's own remote once whether it serves `pin`, as gr2 checkout then asks it (_scratch_at_pin): a
+    clone, and when the clone lacks the pin, a fetch of the pin by its id with the same words. Then "gr2 checkout" is
+    a true next step when it does, and no gr2 step reaches the pin when it does not. A bare clone, so no files are
+    written. When that fetch fails, git's words say why: the remote does not serve the pin only when they say it
+    refused the id or does not have it (_refused, read under LC_ALL=C, since the client's words are translated); any
+    other failure (the time limit, a cut connection, a remote gone since the clone) is that it could not be asked.
+    True, False, or None when it could not be asked, with the sentence that says so, git's words in it (masked, as a
+    url can carry a credential, and the url as well); nothing is kept."""
+    said = f"{m}'s remote could not be asked whether it serves {pin[:12]}"
+    url = gitops.run(root, "config", "--blob", "HEAD:.gitmodules", f"submodule.{m}.url").stdout.strip()
+    if not url or url.startswith(("-", "./", "../")) or gitops.unsafe_in_identifier(url):
+        return None, f"{said} (its .gitmodules url is {gitops._shown_arg(url)!r})"
+    with tempfile.TemporaryDirectory(prefix="gr2-ask-", ignore_cleanup_errors=True) as d:
+        args = ("clone", "-q", "--bare", "--", url, d)
+        done = gitops.run(root, *args)
+        if done.returncode:
+            return None, f"{said} ({_said(args, done.stderr, done.returncode, root)})"
+        if _has(Path(d), f"{pin}^{{commit}}"):
+            return True, f"{m}'s remote serves {pin[:12]}"
+        args = ("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", url, pin)
+        got = gitops.run(Path(d), *args, env={**os.environ, "LC_ALL": "C"})
+        if _has(Path(d), f"{pin}^{{commit}}"):
+            return True, f"{m}'s remote serves {pin[:12]}"
+        words = f" ({_said(args, got.stderr, got.returncode, Path(d))})" if got.returncode else ""
+        if not _refused(got.stderr):
+            return None, f"{said}{words}"
+        return False, f"{m}'s remote does not serve {pin[:12]}{words}"
+
+
+def _unvouched(root: Path, m: str, pin: str, unread: str | None, state: str | None = None, said: str = "") -> str | None:
+    """For member m with no checkout push may read: `unread` as _unread says it, or, when there is a .git, `state` and
+    `said` as _member_state says them (a checkout that did not finish, or one git does not read as its own, where git
+    would answer from the root's repository). None when a remote of this root, as this clone last fetched it
+    (refs/remotes/<remote>/main), records `pin` for m, so the pin's commit went out with that root and the member is
+    skipped. Else the refusal's words, after asking m's remote once (_served); nothing is sent."""
+    for r in _git(root, "remote").splitlines():
+        rec = _cur(root, f"refs/remotes/{r}/main")
+        if rec and _pins(root, rec).get(m) == pin:
+            return None
+    where = member_dir(root, m).relative_to(root).as_posix()
+    served, asked = _served(root, m, pin)
+    head = f"no remote of this root records its pin {pin[:12]} (as this clone last fetched them); {asked}"
+    if unread:
+        return f"{m}: its checkout {where} cannot be read ({unread}), and {head}. next: make {where} readable, then push again"
+    if state == NOT_ITS_OWN:
+        why, fix = (said, "fix what git names") if said else ("its .git is damaged or cannot be read", "repair its .git")
+        return (f"{m}: {where} is not read by git as a repository of its own ({why}), and {head}. next: {fix}, then "
+                "push again")
+    if state == UNFINISHED:  # the clone an older gr2 left when its checkout stopped
+        gone = f"no checkout here ({where} holds a checkout that did not finish: it has no index)"
+        clear = f"move {where} aside, then "  # it may hold other commits of theirs
+    else:
+        gone, clear = "no checkout here", ""
+    moved = f"if its checkout was moved, {clear}put it back at {where}, then push again"
+    if served:
+        step = f"{clear}gr2 checkout, then push again"
+    elif served is False:
+        step = f"{moved}; if it was removed, no gr2 step makes {pin[:12]} again"
+    else:  # the remote may hold the pin, so a removed checkout is not yet lost
+        step = f"push again once {m}'s remote can be asked; {moved}"
+    return f"{m}: {gone}, and {head}. next: {step}"
+
+
 def _push_members(root: Path) -> tuple[list[str], dict[str, str]]:
     """13.2 push as amended 2026-10-31 (13.8 q2 and q3): send each member's pin that its own remote's branch lacks,
     fast-forward only, before the root moves. Every member is read first: its branch is fetched from its own remote
@@ -1078,14 +1155,25 @@ def _push_members(root: Path) -> tuple[list[str], dict[str, str]]:
     before any byte is sent; a member clone with no such hook gets the dry run too, which proves reach and fast-forward
     only. Only then
     the real pushes, member by member. Any refusal raises with every member named and the root not pushed. A member
-    with no checkout holds no commit made here and is skipped. Returns the members sent, and for each member the
+    with no checkout (or one that cannot be read, did not finish and lacks the pin, or that git does not read as its
+    own) may have held
+    the only copy of a pin promoted here, so it is skipped
+    only when a remote of this root, as this clone last fetched it, records that pin for it (_unvouched). Returns the
+    members sent, and for each member the
     preflight read: "pre-push hook" or "no pre-push hook" (reach and fast-forward only, no guard)."""
     plan, refused = [], []
     for m, link in sorted(_links(root, _tree_of(root, "HEAD")).items()):
         mrepo = member_dir(root, m)
-        if not (mrepo / ".git").exists():
-            continue
         pin = _ls_tree(root, link)[PIN][2]
+        unread = _unread(mrepo)
+        state, said = _member_state(mrepo) if unread is None else (None, "")
+        if state == UNFINISHED and _has(mrepo, f"{pin}^{{commit}}"):
+            state = None  # its own repository holds the pin, and a push of a commit reads no index
+        if unread is not None or state:
+            why = _unvouched(root, m, pin, unread, state, said)
+            if why:
+                refused.append(why)
+            continue
         url = _git(root, "config", "--blob", "HEAD:.gitmodules", f"submodule.{m}.url")  # the pins' own commit
         _check_url(m, url)
         if url.startswith(("./", "../")):

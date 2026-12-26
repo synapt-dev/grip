@@ -17,6 +17,7 @@ from tests.test_declared_set_pins import _move_beta, _refusal
 from tests.test_declared_sets import merge
 from tests.test_review_update import run_printed
 from tests.test_declared_sets import PASS, record, untouched, world  # noqa: F401  (fixtures)
+from tests.git_capability_helper import skip_as_root
 
 PRUNED = "refs/dev.synapt.grip/__reviews__/zz-pruned"
 GONE = "0" * 39 + "1"  # sorts before every real oid, so the per-review read meets it first
@@ -145,6 +146,7 @@ def test_a_pruned_review_reads_the_others_one_by_one(world, monkeypatch):
 
 
 def test_any_other_batch_failure_refuses_with_it_after_one_fetch(world, monkeypatch):
+    skip_as_root()
     moved = _move_beta(world, push=True)
     beta = world["members"]["beta"]
     oids = {oid for oid, _ in _reviews(beta["remote"])}

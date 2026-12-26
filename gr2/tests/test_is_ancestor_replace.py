@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from gr2.python_cli import branch_update, gitops
+from tests.git_capability_helper import skip_unless_git_stops_on_missing_parent
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -115,6 +116,7 @@ def test_update_does_not_read_a_grafted_tip_as_up_to_date(tmp_path):
 
 def test_ancestry_stderr_is_git_error_not_graft_hint(tmp_path):
     """A walk that stops on a missing parent reports git's own error first: callers print stderr's head."""
+    skip_unless_git_stops_on_missing_parent()
     work, feature, _target = _setup(tmp_path)
     tree = _git(work, "rev-parse", f"{feature}^{{tree}}")
     body = f"tree {tree}\nparent {'2' * 40}\nauthor t <t@x> 1 +0000\ncommitter t <t@x> 1 +0000\n\nx\n"

@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from gr2.python_cli import review_field_tree as fd
+from tests.git_capability_helper import init_bare
 
 ORG = "example"  # the caller's org namespace; gr2 ships none
 
@@ -75,7 +76,7 @@ def git(repo: Path, *args: str) -> str:
 
 def make_repo(tmp_path: Path, backend: str) -> Path:
     r = tmp_path / f"{backend}.git"
-    subprocess.run(["git", "init", "-q", "--bare", f"--ref-format={backend}", str(r)], check=True)
+    init_bare(r, backend)
     # lock timeout 0: a lock refusal surfaces to the verb instead of being waited out in git
     git(r, "config", "core.filesRefLockTimeout", "0")
     git(r, "config", "reftable.lockTimeout", "0")

@@ -26,6 +26,7 @@ from typer.testing import CliRunner
 
 from gr2.python_cli import app as gr2_app
 from gr2.python_cli.version import version_line
+from tests.git_capability_helper import skip_as_root
 
 # A name no real installation uses, so the fixture can never be shadowed by -- or shadow
 # -- the interpreter's own gitgrip. The mechanism under test is the same either way.
@@ -639,6 +640,7 @@ def test_a_record_under_a_non_traversable_directory_answers_and_does_not_raise(
     The answer is `<version>+unknown` rather than `released`, which is the design decision
     this version took: the record SAYS editable, so asserting there is no checkout is false.
     """
+    skip_as_root()
     parent = tmp_path / "closed"
     clone = parent / "clone"
     clone.mkdir(parents=True)

@@ -28,6 +28,7 @@ from gr2.python_cli.app import app
 
 from tests.conftest import make_cli_runner
 from tests.test_materialize_pin import _superproject_with_a_divergent_pair
+from tests.git_capability_helper import skip_as_root
 
 
 def _run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -156,6 +157,7 @@ def test_an_unreadable_member_directory_is_reported_not_a_crash(tmp_path: Path) 
     An unreadable directory is not an empty one: we cannot know, so it is not
     exempt and the conflict is reported.
     """
+    skip_as_root()
     root = _workspace_with_a_declared_repo(tmp_path, checkout=False)
     member = root / "repos" / "m"
     (member / "a-file.txt").unlink()

@@ -86,7 +86,7 @@ cargo install gitgrip
 
 ### From GitHub Releases
 
-Pre-built binaries for Linux, macOS (Intel & Apple Silicon), and Windows are available on the [releases page](https://github.com/synapt-dev/grip/releases).
+Pre-built binaries for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64) are available on the [releases page](https://github.com/synapt-dev/grip/releases).
 
 ### From Source
 
@@ -102,7 +102,7 @@ cargo install --path .
 
 ## Quick Start
 
-You need two git repositories of your own, each with a remote you can push to (two small repos you own are fine). Clone both into one new folder and push any local commits first:
+You need two git repositories of your own, each with a remote you can push to (two small repos you own are fine). Clone both into one new folder and push any local commits first. gr2 commits in your name, so if `git config user.name` prints nothing, export `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` first:
 
 ```text
 mkdir ~/ws
@@ -128,9 +128,9 @@ gr2 store commit -C ~/ws -m "first snapshot"
 
 `store init` also installs two git hooks in `~/ws`, so a plain `git commit` or `git push` there runs the same check as `gr2 store commit`: each member's recorded commit must already be on its remote. If your git config sets `core.hooksPath`, git skips those hooks, and gr2 says so on stderr.
 
-That is the whole first step. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
+That is the whole first step. The everyday commands across repos are `cd ~/ws && gr2 status` and `gr2 sync run ~/ws` (fetch every repo and fast-forward the clean ones); `gr2 branch` switches only the workspace's own repo. [gr2/README.md](gr2/README.md) carries on from here with lanes and grouped review.
 
-**Which `gr` did you get?** `pip install --pre gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` answer "No such command". gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
+**Which `gr` did you get?** `pip install --pre gitgrip` (or the `uv tool install` line above) installs three commands: `gr2`, `gr` and `git-review`. The command to type for gr2 is `gr2`. On a machine with only that install, `gr` runs gr2 too, so gr1's commands such as `gr init` and `gr spawn` answer "No such command", `gr sync` prints help, and `gr branch` switches only the workspace's own repo, not each member. gr1 is the Rust tool, installed from Homebrew, crates.io, GitHub Releases or source (see Installation above), and its Quick Start is the next section.
 
 ## Quick Start (gr1)
 
@@ -206,7 +206,7 @@ gr sync
 
 ## Tutorial
 
-Work through the [layered gripspaces codelab](https://synapt.dev/grip/tutorial/)
+For gr2, start with the gr2 walk at the top of [grip-tutorial](https://github.com/synapt-dev/grip-tutorial). For gr1, work through the [layered gripspaces codelab](https://synapt.dev/grip/tutorial/)
 with its [runnable fixture](https://github.com/synapt-dev/grip-tutorial).
 The six chapters start from a clean workspace, then build through materialization,
 composition, overrides, and extension.
@@ -756,7 +756,7 @@ cp docs/SKILL.md .claude/skills/gitgrip/SKILL.md
 
 Or copy from an existing gitgrip workspace.
 
-That file covers `gr` (gr1). For `gr2`, the skill ships inside the package; print it with `gr2 help agent`:
+That file covers `gr` (gr1) and needs a clone of this repository. Starting agents in tmux ([gr spawn](docs/gr-spawn.md)) and the MCP server below are gr1 only, so they need gr1 from Homebrew, crates.io, GitHub Releases or source (see Installation above). For `gr2`, the skill ships inside the package; print it with `gr2 help agent`:
 
 ```bash
 mkdir -p .claude/skills/gr2-review && gr2 help agent > .claude/skills/gr2-review/SKILL.md

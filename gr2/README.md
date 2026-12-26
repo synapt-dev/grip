@@ -9,7 +9,7 @@ uv tool install --compile-bytecode --pre gitgrip
 gr2 --version
 ```
 
-The PyPI package is `gitgrip`; it installs `gr` and `gr2`. `--compile-bytecode` writes the `.pyc` files at install time; without it uv leaves them to the first `gr2` call, which then takes about a third of a second longer. pip compiles at install on its own.
+The PyPI package is `gitgrip`; it installs `gr2`, `gr` and `git-review`. `--compile-bytecode` writes the `.pyc` files at install time; without it uv leaves them to the first `gr2` call, which then takes about a third of a second longer. pip compiles at install on its own.
 
 Without uv, a venv and pip do the same. On Debian or Ubuntu, `python3 -m venv` fails until the venv module is installed, so install it first:
 
@@ -33,7 +33,7 @@ gr2 --version
 
 Already installed an older version? The install commands above can leave it in place. Upgrade explicitly: `uv tool install --prerelease allow gitgrip@latest`, or `pip install --pre -U gitgrip`, and check with `gr2 --version`. (`uv tool upgrade` does not move a gr2 that was installed by its number.) To run unreleased development code instead, install from a checkout: `pip install -e gr2/` from the repository root.
 
-The package installs two commands. `gr2` always runs gr2. `gr` picks by the nearest workspace marker: in a gr1 workspace (`.gitgrip`) it runs gr1, and anywhere else, including outside any workspace, it runs gr2.
+The package installs three commands: `gr2`, `gr` and `git-review`. `gr2` always runs gr2. `gr` picks by the nearest workspace marker: in a gr1 workspace (`.gitgrip`) it runs gr1, and anywhere else, including outside any workspace, it runs gr2.
 
 The Rust `gr` (gr1, 1.x) installs with `brew install synapt-dev/tap/gitgrip` or `cargo install gitgrip`, as `gr` and `gitgrip`. You can have both installed. Whichever `gr` comes first on `PATH` answers: gitgrip 1.5 and earlier always run gr1, so if it comes first, type `gr2` for gr2 (`gr2` says so once). In a gr1 workspace, this package's `gr` runs gr1 through `gitgrip`. With no gr1 installed, it serves a workspace already moved with `gr2 workspace migrate-gr1`, and in one not yet moved it says how to move it.
 

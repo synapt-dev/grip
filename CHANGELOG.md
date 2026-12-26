@@ -38,6 +38,26 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2` checkout no longer leaves a half clone that `gr2 commit` records as deleting every file.** A member with no
+  checkout that could not be checked out (its pin not served by its remote, a filter that fails, a full disk) was left
+  as a clone with no files in the member's place; the next checkout called it uncommitted work, and `gr2 commit`
+  recorded every file of the member as deleted. Checkout now builds such a member in a scratch inside the root's git
+  dir and moves it into place only when it is done; it asks the member's remote for the pin by its id when the clone
+  lacks it, as pull does; and a failure leaves the member's place as it was. Where the root's git dir lies on another
+  disk than its files (`git clone --separate-git-dir`), so no rename can move the checkout, it is copied into place:
+  the files first, links kept as links and modes kept, then its `.git`, which appears last with its index already
+  refreshed; a copy that fails or is interrupted leaves the place as it was. A half clone an older gr2 left behind is
+  named by checkout, status, commit, pull and promote ("did not finish (it has no index)") and is not removed: move
+  aside anything of yours in it, remove it, then `gr2 checkout`. A member whose `.git` git cannot read is refused by
+  the same verbs, with git's words when it says why ("detected dubious ownership"), rather than answered from the
+  root's repository. A member url with a name and a token is shown
+  without them when the clone fails. Not covered: a deletion already recorded or pushed is not undone; a member's
+  checkout keeps its time limit; members after one that fails are not checked out in the same run. Members are
+  checked out one after another, so when a later one fails the earlier ones stand at their pins with their changes
+  staged: the refusal says the member that failed was not checked out and names those already checked out, and
+  `gr2 checkout` again finishes the rest. The remote is said not to serve the pin only when git's words say it refused
+  or lacks it; any other failed fetch says the remote could not be asked, with git's words.
+
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old

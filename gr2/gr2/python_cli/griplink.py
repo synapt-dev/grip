@@ -23,10 +23,13 @@ clone of main carries every workspace change.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shlex
+import shutil
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -483,11 +486,71 @@ def staged(root: Path) -> tuple[list[str], dict[str, str], list[str]]:
     return sorted(held), pinless, sorted(unreadable)
 
 
+UNFINISHED, NOT_ITS_OWN = "unfinished", "not its own"
+
+
+def _unfinished(mrepo: Path) -> str | None:
+    """Why the checkout at `mrepo` (it has a .git) is not one a verb may read as the person's work, or None.
+    UNFINISHED: git names a repository of its own there and that repository has no index, as a clone that stopped
+    before its files were written leaves; every file of the member would read as staged for deletion. A meant
+    `git rm -r .` keeps an index with no entries, so it is finished. NOT_ITS_OWN: git names another top folder, or
+    cannot answer: a .git that is damaged or cannot be read is passed over and git answers from the root's repository,
+    which has an index. The git dir is git's own answer, so a .git that is a file naming its repository reads as git
+    reads it."""
+    return _member_state(mrepo)[0]
+
+
+def _member_state(mrepo: Path) -> tuple[str | None, str]:
+    """_unfinished's answer, with git's words (masked) when git failed to answer: often no damage at all, as a member
+    another user cloned ("detected dubious ownership"). The top folder is compared as a folder, not as a spelling: git
+    answers with the spelling on the disk, and a root reached in another case or another Unicode form (macOS) or
+    through a link keeps the spelling it was given."""
+    args = ("rev-parse", "--show-toplevel", "--absolute-git-dir")
+    got = gitops.run(mrepo, *args)
+    if got.returncode:
+        return NOT_ITS_OWN, _said(args, got.stderr, got.returncode, mrepo)
+    lines = got.stdout.removesuffix("\n").split("\n")  # splitlines() would also cut at U+2028 in a folder's name
+    if len(lines) != 2 or not _same_folder(lines[0], mrepo):
+        return NOT_ITS_OWN, ""
+    return (None if (Path(lines[1]) / "index").exists() else UNFINISHED), ""
+
+
+def _same_folder(a, b) -> bool:
+    """Whether paths a and b name one folder; one that cannot be reached is not the same."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _refuse_unfinished(m: str, mrepo: Path, done: str | None) -> None:
+    """Refuses, rc 3, member m's checkout when _unfinished names it, so no verb reads it as work: `done` names what
+    was not done ("committed"); status, which writes nothing, passes None. When git failed to answer, its words are
+    in the refusal."""
+    state, said = _member_state(mrepo)
+    if state is None:
+        return
+    nothing = f"; nothing was {done}" if done else ""
+    if state == UNFINISHED:
+        raise GriplinkRefusal(f"{m}: its checkout in {m}.griplink/{PIN} did not finish (it has no index){nothing}. "
+                              "next: move aside anything of yours in it, remove it, then gr2 checkout again", 3)
+    if said:
+        raise GriplinkRefusal(f"{m}: {m}.griplink/{PIN} is not read by git as a repository of its own ({said})"
+                              f"{nothing}. next: fix what git names, or move aside anything of yours in it and remove "
+                              "it, then gr2 checkout again", 3)
+    raise GriplinkRefusal(f"{m}: {m}.griplink/{PIN} is not read by git as a repository of its own (its .git is damaged "
+                          f"or cannot be read){nothing}. next: repair its .git, or move aside anything of yours in it "
+                          "and remove it, then gr2 checkout again", 3)
+
+
 def _pins_held(root: Path, done: str, verb: str) -> None:
-    """Refuses, rc 3, the first checked-out member whose checkout does not hold its recorded pin (a diff against a pin
-    it lacks is git's raw error). A member with no checkout is skipped."""
+    """Refuses, rc 3, the first checked-out member whose checkout did not finish or is not its own (_unfinished), or
+    does not hold its recorded pin (a diff against a pin it lacks is git's raw error). A member with no checkout is
+    skipped."""
     for m, s in _links(root, _git(root, "write-tree")).items():
         pin = _ls_tree(root, s)[PIN][2]
+        if (member_dir(root, m) / ".git").exists():
+            _refuse_unfinished(m, member_dir(root, m), done)
         if (member_dir(root, m) / ".git").exists() and not _has(member_dir(root, m), pin + "^{commit}"):
             raise GriplinkRefusal(f"{m}: its checkout does not hold its recorded pin {pin[:12]}; nothing was {done}. "
                                   f"next: fetch {pin[:12]} into {m} from where it was made, or move the pin, then "
@@ -538,7 +601,11 @@ def status(root: Path) -> dict:
     than the shadow holds ("api", or "api/r1" for a record), "unstaged": {member: tracked paths not staged},
     "staged": [members with a staged change no GripCommit holds], "pinless": {member: pin it lacks, 12 chars},
     "unreadable": [members git could not be read for], "branch": the root branch, "upstream": its upstream
-    ("origin/main"), or "none" when it has none}."""
+    ("origin/main"), or "none" when it has none}. A checkout that did not finish or is not its own refuses
+    (_refuse_unfinished): its staged deletions are no change of the person's."""
+    for m in _links(root, _git(root, "write-tree")):
+        if (member_dir(root, m) / ".git").exists():
+            _refuse_unfinished(m, member_dir(root, m), None)
     now = {p: _follow(root, v) for p, v in _stook_fields(root).items()}
     then = _fields(root, _tree_of(root, "HEAD"))
     moved = sorted(_show(p) for p in set(now) | set(then) if now.get(p) != then.get(p))
@@ -720,7 +787,8 @@ def carried(root: Path, m: str, checkout: Path, head: str) -> bool:
 def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple]:
     """Read and check what a checkout of shadow `rev` would write, writing nothing: each name, each url, each path and
     mode of each workspace change (the root's remote wrote them), and each member checkout that already exists, which
-    must hold no uncommitted work, hold the pin, and have no untracked file in the way. Returns the checkout's plan,
+    must have finished and be its own (_unfinished), hold no uncommitted work, hold the pin, and have no untracked file
+    in the way; a member's place with no checkout must be empty. Returns the checkout's plan,
     [(member, url, pin, overlay, deleted)]. A pull runs it on the remote shadow before it moves any ref."""
     gm = ["-f", str(root / ".gitmodules")] if rev == "HEAD" else ["--blob", f"{rev}:.gitmodules"]
     plan = []
@@ -739,7 +807,27 @@ def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple
         for p in deleted:
             _check_path(m, p)
         mrepo = member_dir(root, m)
+        if not (mrepo / ".git").exists() and os.path.lexists(mrepo) and (
+                mrepo.is_symlink() or not mrepo.is_dir() or any(mrepo.iterdir())):
+            # checkout moves a finished clone into this place; whatever is here is the person's, never cloned over,
+            # except a git dir a copy into place (_carry_over) held under a hidden name when it was killed: a folder
+            # named as _carry_over names it (_HELD) that holds only names git keeps in a git
+            # dir is that, never a person's files, so the text says to remove it
+            held = sorted(p.name for p in mrepo.iterdir() if _HELD.fullmatch(p.name) and not p.is_symlink()
+                          and p.is_dir() and _only_git_names(p)) \
+                if mrepo.is_dir() and not mrepo.is_symlink() else []
+            where = f"{m}.griplink/{PIN}"
+            if held and len(held) == len(os.listdir(mrepo)):
+                raise GriplinkRefusal(f"{m}: {where} holds no checkout, only the hidden folder "
+                                      f"{', '.join(f'{where}/{h}' for h in held)}, the git dir of a copy into place "
+                                      "that was stopped; nothing was checked out. next: remove that folder, then gr2 "
+                                      "checkout again", 3)
+            hidden = (f", among them the hidden folder {', '.join(f'{where}/{h}' for h in held)}, the git dir of a "
+                      "copy into place that was stopped (remove that folder)") if held else ""
+            raise GriplinkRefusal(f"{m}: {where} holds files but no checkout; nothing was checked out. "
+                                  f"next: move them aside{hidden}, then gr2 checkout again", 3)
         if (mrepo / ".git").exists():
+            _refuse_unfinished(m, mrepo, "checked out")
             raw = gitops.out_bytes(mrepo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
             entries = [e for e in raw.decode("utf-8", "surrogateescape").split("\0") if len(e) > 3 and e[2] == " "]
             dirty = [e[3:] for e in entries if not e.startswith("??") and not _is_the_change(mrepo, e[3:], overlay, deleted)
@@ -761,6 +849,22 @@ def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple
     return plan
 
 
+# the hidden name _carry_over's mkdtemp gives the .git it copies, and the names a git dir it copied can hold
+_HELD_PREFIX = ".git-gr2-copy-"  # gr2's own, so no folder a person names (.git-template) reads as it
+_HELD = re.compile(re.escape(_HELD_PREFIX) + r"[a-z0-9_]{8}")
+_GIT_DIR_NAMES = frozenset({"HEAD", "config", "description", "hooks", "info", "objects", "refs", "packed-refs", "logs",
+                            "index", "FETCH_HEAD", "ORIG_HEAD", "shallow", "branches", "modules", "worktrees",
+                            "COMMIT_EDITMSG", "lfs"})
+
+
+def _only_git_names(p: Path) -> bool:
+    """Whether folder p holds only names git keeps in a git dir; one that cannot be listed is not said to."""
+    try:
+        return set(os.listdir(p)) <= _GIT_DIR_NAMES
+    except OSError:
+        return False
+
+
 def checkout(root: Path, committed_from: str | None = None) -> dict[str, int]:
     """Each member at its pin, its workspace change applied and staged, not committed. Returns {member: paths}.
 
@@ -769,47 +873,188 @@ def checkout(root: Path, committed_from: str | None = None) -> dict[str, int]:
     writes inside a member.
 
     `committed_from` (a pull) is the shadow the members were checked out from: its change is committed, so a member
-    holding exactly it is not uncommitted work."""
+    holding exactly it is not uncommitted work.
+
+    A member with no checkout is built in its scratch (_scratch) and moved into place only when it is done: cloned,
+    its pin fetched by its id when the clone lacks it (as pull does), checked out, its change applied. Any failure
+    removes the scratch, so a checkout stopped half way (a pin its remote does not serve, a failing filter, a full disk)
+    leaves nothing in the member's place for a later verb to read as work; one killed leaves the scratch, which the
+    next checkout or pull removes."""
     plan = _plan(root, "HEAD", committed_from)
     applied = {}
     for m, url, pin, overlay, deleted in plan:
         mrepo = member_dir(root, m)
-        if not (mrepo / ".git").exists():
-            mrepo.parent.mkdir(parents=True, exist_ok=True)
+        # one member is finished before the next starts, so a refusal here names those already checked out
+        left = _not_checked_out(m, list(applied))
+        if (mrepo / ".git").exists():
+            try:
+                _git(mrepo, "checkout", "-q", "--detach", "-f", pin)
+            except gitops.GitError as e:
+                raise GriplinkRefusal(f"{m}: cannot check out its pin {pin[:12]}: {e}; {left}. next: fetch the pin "
+                                      f"into {m}, or push it from the desk that made it, then gr2 checkout again",
+                                      3) from e
+            _apply_change(root, m, mrepo, overlay, deleted,
+                          f"; {m} is at its pin {pin[:12]} without all of its change{_already(list(applied))}")
+        else:
             st = _scratch(root, m)
-            # A pull's scratch is used only when it holds this pin and came from this url; anything else is removed.
-            if (st / ".git").exists() and _has(st, f"{pin}^{{commit}}") and _try(
-                    st, "config", "--get", "remote.origin.url") == url and not (mrepo.exists() and any(mrepo.iterdir())):
-                if mrepo.exists():
-                    mrepo.rmdir()
-                st.rename(mrepo)
-            else:
-                _remove_scratch(root, m)
+            try:
+                _scratch_at_pin(root, m, url, pin, left)
+                _apply_change(root, m, st, overlay, deleted, f"; {left}")
+                mrepo.parent.mkdir(parents=True, exist_ok=True)
+                was = mrepo.is_dir()
+                if was:
+                    mrepo.rmdir()  # empty: _plan refuses any other
                 try:
-                    gitops.out(root, "clone", "-q", "--no-checkout", "--", url, str(mrepo))
-                except gitops.GitError as e:
-                    raise GriplinkRefusal(f"{m}: cannot clone it from {url}: {e}; next: check the url in .gitmodules, "
-                                          "then gr2 checkout again", 3) from e
+                    st.rename(mrepo)
+                except OSError as e:  # Windows: a handle open in the scratch (an indexer); any OS: another disk
+                    if was:
+                        mrepo.mkdir(exist_ok=True)
+                    if not _other_disk(e):
+                        raise GriplinkRefusal(f"{m}: could not move its checkout into place: {e}; {left}. next: "
+                                              "gr2 checkout again", 3) from e
+                    _carry_over(m, st, mrepo, was, left, list(applied))
+            except BaseException as exc:
+                _drop_scratch(root, [m], exc, "checked out")
+                raise
         link = root / m
         if not link.is_symlink() and not link.exists():
             link.symlink_to(f"{m}.griplink/{PIN}")
-        try:
-            _git(mrepo, "checkout", "-q", "--detach", "-f", pin)
-        except gitops.GitError as e:
-            raise GriplinkRefusal(f"{m}: cannot check out its pin {pin[:12]}: {e}; next: fetch the pin into {m}, or push "
-                                  "it from the desk that made it, then gr2 checkout again", 3) from e
-        for p, mode, b in overlay:
-            _copy_blob(root, mrepo, b)
-            for args in (("update-index", "--add", "--cacheinfo", f"{mode},{b},{p}"), ("checkout-index", "-f", "--", p)):
-                done = gitops.run(mrepo, *args)
-                if done.returncode:
-                    raise GriplinkRefusal(f"{m}: the path {p!r} was refused: {(done.stderr or '').strip()}", 3)
-        for p in deleted:
-            done = gitops.run(mrepo, "rm", "-q", "-f", "--ignore-unmatch", "--", f":(literal){p}")
-            if done.returncode:
-                raise GriplinkRefusal(f"{m}: the path {p!r} was refused: {(done.stderr or '').strip()}", 3)
         applied[m] = len(overlay) + len(deleted)
     return applied
+
+
+def _already(done: list[str]) -> str:
+    """" (already checked out: a, b)" for the members checkout finished before the one it stopped at; "" for none."""
+    return f" (already checked out: {', '.join(done)})" if done else ""
+
+
+def _not_checked_out(m: str, done: list[str]) -> str:
+    """What a refusal inside checkout's loop says it leaves: member m not checked out, and the members before it
+    checked out (they stand), when there are any."""
+    return f"{m} was not checked out{_already(done)}"
+
+
+def _other_disk(e: OSError) -> bool:
+    """Whether a rename failed because its two ends lie on different disks: EXDEV, or on Windows ERROR_NOT_SAME_DEVICE
+    (17). Asked by number, never by the message's text."""
+    return e.errno == errno.EXDEV or getattr(e, "winerror", None) == 17
+
+
+def _carry_over(m: str, st: Path, mrepo: Path, was: bool, left: str, done: list[str]) -> None:
+    """Member m's finished scratch `st` copied into its place `mrepo`, for a root whose git dir lies on another disk
+    than its files (git clone --separate-git-dir), where no rename can move it. Nothing half is ever read as work: the
+    files go first (links kept as links, modes kept), then the .git under another name inside the place, then that is
+    renamed to .git as the last act. Until then the place holds files and no .git, which _plan refuses and names.
+
+    The index is refreshed before that rename, with the git dir named: the copies have new inodes and times, and a .git
+    that appeared holding the old ones would show git's plumbing (git diff-files) every file as changed until something
+    refreshed it. After the rename nothing is left to write.
+
+    On any failure, an interrupt too, the place is emptied back to how it was (absent, or an empty folder); a place
+    that cannot be emptied is named in the refusal. Then the scratch is removed; one that cannot be is named in a
+    refusal, and the member stands at its pin."""
+    mrepo.mkdir(exist_ok=True)
+    try:
+        shutil.copytree(st, mrepo, symlinks=True, dirs_exist_ok=True,
+                        ignore=lambda d, names: [".git"] if Path(d) == st else [])
+        held = Path(tempfile.mkdtemp(prefix=_HELD_PREFIX, dir=mrepo))
+        shutil.copytree(st / ".git", held, symlinks=True, dirs_exist_ok=True)
+        gitops.run(mrepo, f"--git-dir={held}", f"--work-tree={mrepo}", "update-index", "-q", "--refresh")
+        held.rename(mrepo / ".git")
+    except BaseException as exc:
+        try:
+            rmtree_or_refuse(mrepo)
+            if was:
+                mrepo.mkdir()
+            stays = ""
+        except (IncompleteRemoval, OSError) as e:
+            stays = f"; and its place could not be emptied: {e}"
+        if not isinstance(exc, Exception):
+            raise
+        # copytree goes on past a file it cannot copy and raises once at the end, every failure in a list
+        said = exc.args[0][0][2] if isinstance(exc, shutil.Error) and exc.args and exc.args[0] else exc
+        raise GriplinkRefusal(f"{m}: could not copy its checkout into place from the disk of the root's git dir: "
+                              f"{said}{stays}; {left}. next: fix what the system names"
+                              f"{', remove what is left in its place' if stays else ''}, then gr2 checkout again",
+                              3) from exc
+    try:  # as the rename would have moved it away
+        rmtree_or_refuse(st)
+    except IncompleteRemoval as e:  # the member stands; only the copy it was made from is left
+        raise GriplinkRefusal(f"{m}: checked out at its pin{_already(done)}, but its scratch could not be removed: "
+                              f"{e}. next: remove it, then gr2 checkout again", 3) from e
+
+
+def _scratch_at_pin(root: Path, m: str, url: str, pin: str, left: str) -> None:
+    """Member m's scratch, cloned from `url` with its pin checked out. A pull's scratch is taken as it is only when it
+    is a clone with no files written yet (no index, no index.lock, nothing beside its .git) that holds this pin and
+    came from this url; anything else is removed and cloned again. git's words in a refusal go through
+    gitops.shown_git_text, since a member's url can carry a credential; `left` says what the refusal leaves
+    (_not_checked_out). The remote does not serve the pin only when git's words for the fetch by its id say so
+    (_refused); any other failed fetch is that the remote could not be asked."""
+    st = _scratch(root, m)
+    if not (st.is_dir() and os.listdir(st) == [".git"] and _unfinished(st) == UNFINISHED
+            and not (st / ".git" / "index.lock").exists() and _has(st, f"{pin}^{{commit}}")
+            and _try(st, "config", "--get", "remote.origin.url") == url):
+        try:
+            rmtree_or_refuse(st)
+        except IncompleteRemoval as e:
+            raise GriplinkRefusal(f"{m}: its scratch could not be removed: {e}; {left}", 3) from e
+        st.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            gitops.out(root, "clone", "-q", "--no-checkout", "--", url, str(st))
+        except gitops.GitError as e:
+            raise GriplinkRefusal(f"{m}: cannot clone it from {gitops._shown_arg(url)}: {e}; {left}. next: check the "
+                                  "url in .gitmodules, then gr2 checkout again", 3) from e
+        if not _has(st, f"{pin}^{{commit}}"):
+            args = ("fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", url, pin)
+            done = gitops.run(st, *args, env={**os.environ, "LC_ALL": "C"})
+            if not _has(st, f"{pin}^{{commit}}"):
+                said = _said(args, done.stderr, done.returncode, st)
+                if _refused(done.stderr):
+                    raise GriplinkRefusal(f"{m}: cannot check out its pin {pin[:12]}: its remote does not serve it "
+                                          f"({said}); {left}. next: push {pin[:12]} to {m}'s remote from the desk "
+                                          "that made it, then gr2 checkout again", 3)
+                raise GriplinkRefusal(f"{m}: cannot check out its pin {pin[:12]}: its remote could not be asked for "
+                                      f"it ({said}); {left}. next: fix what git names, then gr2 checkout again", 3)
+    try:
+        _git(st, "checkout", "-q", "--detach", "-f", pin)
+    except gitops.GitError as e:
+        raise GriplinkRefusal(f"{m}: cannot check out its pin {pin[:12]}: git could not write its files: "
+                              f"{_said(e.git_args, e.stderr, e.returncode, st)}; {left}. next: fix what git names, "
+                              "then gr2 checkout again", 3) from e
+
+
+# git's words when a remote refuses a fetch by id or does not have it: the server's (protocol 2, or 0 with any
+# uploadpack.allow*SHA1InWant), and the client's for protocol 0 when the remote allows only what it advertises.
+_REFUSED = ("not our ref", "request for unadvertised object")
+
+
+def _refused(stderr: str | None) -> bool:
+    """Whether git's words for a failed fetch by id (run under LC_ALL=C, since the client's words are translated) say
+    the remote refused the id or does not have it. Any other failure (the time limit, a cut connection, a remote gone)
+    is not a no."""
+    return any(w in (stderr or "") for w in _REFUSED)
+
+
+def _said(args, stderr: str | None, rc: int, repo: Path) -> str:
+    """git's words for a failed call, credentials masked; a git killed or stopped by the time limit says nothing, so
+    the exit status stands in for them."""
+    return gitops.shown_git_text(args, (stderr or "").strip(), repo) or f"no message from git (exit {rc})"
+
+
+def _apply_change(root: Path, m: str, mrepo: Path, overlay, deleted, left: str = "") -> None:
+    """Member m's workspace change, applied and staged in the checkout at `mrepo` (which is at its pin). `left` ends a
+    refusal with what it leaves."""
+    for p, mode, b in overlay:
+        _copy_blob(root, mrepo, b)
+        for args in (("update-index", "--add", "--cacheinfo", f"{mode},{b},{p}"), ("checkout-index", "-f", "--", p)):
+            done = gitops.run(mrepo, *args)
+            if done.returncode:
+                raise GriplinkRefusal(f"{m}: the path {p!r} was refused: {(done.stderr or '').strip()}{left}", 3)
+    for p in deleted:
+        done = gitops.run(mrepo, "rm", "-q", "-f", "--ignore-unmatch", "--", f":(literal){p}")
+        if done.returncode:
+            raise GriplinkRefusal(f"{m}: the path {p!r} was refused: {(done.stderr or '').strip()}{left}", 3)
 
 
 def size_sentence(found: tuple[str, str, tuple[str, ...], str]) -> str:
@@ -1138,28 +1383,29 @@ def _member_has(root: Path, m: str, *shas: str, mine=()) -> Path:
 
 
 def _scratch(root: Path, m: str) -> Path:
-    """The scratch clone a pull makes of a member that has no checkout yet, kept until the refs move: inside the
-    root's git dir, as git keeps submodule repositories, out of the member's path, where a clone with no files checked
-    out would read as uncommitted work."""
+    """The scratch clone a pull or a checkout makes of a member that has no checkout yet, kept until the refs move (a
+    pull) or the member is checked out in it (checkout moves it into place): inside the root's git dir, as git keeps
+    submodule repositories, out of the member's path, where a clone with no files checked out would read as
+    uncommitted work."""
     return _git_dir(root) / "gr2" / "pull-scratch" / m
 
 
-def _remove_scratch(root: Path, m: str) -> None:
+def _remove_scratch(root: Path, m: str, done: str = "pulled") -> None:
     """Remove member m's scratch, or refuse naming what is left (rmtree_or_refuse): a scratch that is still there
-    could be read later as this pull's."""
+    could be read later as this pull's. `done` is the verb's word for the refusal."""
     try:
         rmtree_or_refuse(_scratch(root, m))
     except IncompleteRemoval as e:
-        raise GriplinkRefusal(f"{m}: its scratch could not be removed: {e}; nothing was pulled", 3) from e
+        raise GriplinkRefusal(f"{m}: its scratch could not be removed: {e}; nothing was {done}", 3) from e
 
 
-def _drop_scratch(root: Path, members, exc: BaseException) -> None:
-    """After a refusal before the ref writes: remove each scratch this pull made. One that cannot be removed is named
-    in the refusal, never dropped; the caller re-raises `exc` when this returns."""
+def _drop_scratch(root: Path, members, exc: BaseException, done: str = "pulled") -> None:
+    """After a refusal before the ref writes: remove each scratch this pull (or checkout) made. One that cannot be
+    removed is named in the refusal, never dropped; the caller re-raises `exc` when this returns."""
     left = []
     for m in members:
         try:
-            _remove_scratch(root, m)
+            _remove_scratch(root, m, done)
         except GriplinkRefusal as e:
             left.append(str(e.__cause__))
     if left and isinstance(exc, GriplinkRefusal):
@@ -1532,11 +1778,14 @@ def promote(root: Path, m: str) -> dict:
     mrepo = member_dir(root, m)
     if not (mrepo / ".git").exists():
         raise GriplinkRefusal(f"{m}: not checked out; nothing was promoted. next: gr2 checkout, then promote again", 3)
+    if _unfinished(mrepo) == NOT_ITS_OWN:  # else git answers the pin check below from the root's repository
+        _refuse_unfinished(m, mrepo, "promoted")
     e = _ls_tree(root, links[m])
     pin = e[PIN][2]
     if not _has(mrepo, pin + "^{commit}"):  # before uncommitted(), which diffs against the pin
         raise GriplinkRefusal(f"{m}: its checkout does not hold the pin {pin[:12]}; nothing was promoted. next: fetch "
                               "in the member, then promote again", 3)
+    _refuse_unfinished(m, mrepo, "promoted")  # a clone that holds its pin and stopped before its files
     if m in status(root)["moved"] or m in uncommitted(root):
         raise GriplinkRefusal(f"{m}: its change is not all in a commit yet; nothing was promoted. next: gr2 commit -a, "
                               "then promote again", 3)

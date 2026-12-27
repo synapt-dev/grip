@@ -50,6 +50,7 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2` status on a root with a commit lists its shared rows from the members in grip.toml there, at their paths.**
 - **`gr2` checkout no longer leaves a half clone that `gr2 commit` records as deleting every file.** A member with no
   checkout that could not be checked out (its pin not served by its remote, a filter that fails, a full disk) was left
   as a clone with no files in the member's place; the next checkout called it uncommitted work, and `gr2 commit`

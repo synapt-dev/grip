@@ -3112,9 +3112,11 @@ def _same_repo_member_refs(root: Path, branch: str) -> list[tuple[str, str, str]
         if member["remote"] != origin:
             checkout = root / member.get("path", member["name"])
             if keys.may_be_same_repository(member["remote"], checkout, origin, root):
+                from .read_review import _redact
                 raise NativeStoreRefusal(
-                    f"{member['name']}'s origin {member['remote']!r} names the root's origin {origin!r} by another "
-                    f"string; --atomic includes only an exact match, so record one url for both and push again", 4)
+                    f"{member['name']}'s origin {_redact(member['remote'])!r} names the root's origin "
+                    f"{_redact(origin)!r} by another string; --atomic includes only an exact match, so record one url "
+                    f"for both and push again", 4)
             continue
         ref = f"refs/heads/{member['ref']}"
         if member["ref"] == branch:

@@ -2432,6 +2432,7 @@ def visibility_target_refusal(states: dict[str, dict[str, str]], destination: st
     None. An undeclared member never refuses here (it reads public, and public content in any target is no leak), so a
     caller that checks records already written, which can no longer be declared, uses this half and not the whole."""
     from .review import ReviewError, canonical_source_identity
+    from .read_review import _redact
 
     def identity(remote: str) -> str:
         try:
@@ -2442,12 +2443,12 @@ def visibility_target_refusal(states: dict[str, dict[str, str]], destination: st
     owners = [f for f in states.values() if identity(f["remote"]) == target]
     if owners:
         shown = "private" if all(f.get("visibility") == "private" for f in owners) else "public"
-        why = f"the target {destination!r} is {shown}"
+        why = f"the target {_redact(destination)!r} is {shown}"
     else:
         parts = urlsplit(destination)
         host_local = (parts.scheme == "file" and not parts.netloc) or Path(destination).is_absolute()
         shown = "private" if host_local else "public"
-        why = (f"the target {destination!r} matches no member; "
+        why = (f"the target {_redact(destination)!r} matches no member; "
                + ("host-local; read as private" if host_local else "not host-local; read as public"))
     if shown == "private":
         return None

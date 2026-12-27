@@ -184,6 +184,11 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
     private member, or when a record cannot be read. Returns None when the push may go."""
     from . import grip as grip_mod
     from .grip_cli import NativeStoreRefusal
+    from .read_review import _redact
+
+    shown = _redact(destination)
+    origin_line = f"origin = \"{shown}\"" + (" (its login left out as ***)"
+                                             if shown != destination else "")
 
     def judge(path: str, states: dict[str, dict[str, str]] | None, exc: Exception | None) -> None:
         if exc is not None:
@@ -194,7 +199,7 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
         if refusal:
             way_out = (f"push to a host-local target instead: gr2 store push --to <path>" if first_push else
                        "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
-                       f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
+                       f"and {origin_line} (gr2 does not check the host; the line is your claim)")
             raise NativeStoreRefusal(
                 f"visibility_mismatch: a record in this store ({path}) names {refusal[1]}. The record travels with "
                 f"every push of this branch. To go on: {way_out}", 2)
@@ -203,10 +208,10 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
     if undeclared:
         way_out = ("push to a host-local target instead: gr2 store push --to <path>" if first_push else
                    "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
-                   f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
+                   f"and {origin_line} (gr2 does not check the host; the line is your claim)")
         raise NativeStoreRefusal(
             f"visibility_mismatch: this store carries layers ({undeclared[0]}, {len(undeclared)} in all), the commits a "
-            f"member's own upstream lacks, for a member no review record declares, and the target {destination!r} is "
+            f"member's own upstream lacks, for a member no review record declares, and the target {shown!r} is "
             f"not host-local, so it reads public and no store visibility declaration covers it. The layers travel with "
             f"every push of this branch. To go on: {way_out}", 2)
 

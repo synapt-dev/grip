@@ -741,12 +741,8 @@ def _register_submodules(root: Path, paths: list[str]) -> None:
 
 
 def _existing_sets(root: Path) -> list[dict]:
-    """The `[[sets]]` tables of the grip.toml on disk, verbatim; none when there is no readable document."""
-    try:
-        document = tomllib.loads((root / "grip.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return []
-    sets = document.get("sets", [])
+    """The `[[sets]]` tables of the grip.toml on disk, verbatim; none when there is no document."""
+    sets = _existing_document(root).get("sets", [])
     # Every table, malformed ones included: carrying a bad entry through lets the reader refuse it by name, where
     # dropping it would turn a hand-edit mistake into a deleted declaration with no word.
     return [dict(s) for s in sets if isinstance(s, dict)] if isinstance(sets, list) else []
@@ -801,11 +797,13 @@ _WRITER_OWNS = frozenset({"schema_version", "workspace_name", "mode", "members",
 
 
 def _existing_document(root: Path) -> dict:
-    """The grip.toml on disk as a document; empty when there is none or it cannot be read."""
-    try:
-        return tomllib.loads((root / "grip.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    """The grip.toml on disk as a document; empty when there is none. One that cannot be read is refused through the
+    shared reader: the writer fills its new file from this one, and an empty answer there wrote a grip.toml without the
+    owner's mode, sets and tables."""
+    path = root / "grip.toml"
+    if not path.is_file():
         return {}
+    return _parsed_grip_toml(path.read_bytes(), next_steps._shown(str(path)))
 
 
 def _is_table_array(value: object) -> bool:
@@ -813,11 +811,8 @@ def _is_table_array(value: object) -> bool:
 
 
 def _existing_mode(root: Path) -> str:
-    """The workspace `mode` of the grip.toml on disk; compat when there is no readable document or it says nothing."""
-    try:
-        return _workspace_mode(tomllib.loads((root / "grip.toml").read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return "compat"
+    """The workspace `mode` of the grip.toml on disk; compat when there is no document or it says nothing."""
+    return _workspace_mode(_existing_document(root))
 
 
 def _write_native_members(root: Path, members: list[dict[str, str]], mode: str | None = None) -> None:
@@ -1653,6 +1648,9 @@ def _native_store_init(root: Path, member_paths: list[str] | None = None,
     `.git` and a grip.toml) in another mode, where no mode line means compat. A grip.toml alone with no mode line
     declares nothing, so it takes the mode asked for.
     """
+    # A grip.toml the owner wrote before init and left unreadable is refused here, before the clones and `git init`:
+    # the writer below would otherwise replace it with one that has lost its mode, sets and tables.
+    _existing_document(root)
     current = _init_current_mode(root) if mode is not None else None
     if current is not None and current != mode:
         raise NativeStoreRefusal(

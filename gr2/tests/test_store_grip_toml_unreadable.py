@@ -10,6 +10,7 @@ Each row names what must make it go red:
   * the sentence leaves out the file                                -> U1, U2
   * the push reads HEAD's copy only on the shadow road               -> U5
   * the bytes are decoded outside the reader's refusal              -> U4
+  * the writer's readers of the disk copy take an unreadable one as empty, or init reads it after `git init` -> U6
 """
 from __future__ import annotations
 
@@ -139,3 +140,33 @@ def test_u5_store_push_without_a_shadow_reads_head_before_the_hook_does(tmp_path
     before = _state(tmp_path)
     _one_line(gr2(root, "store", "push"), "grip.toml at HEAD")
     assert _state(tmp_path) == before
+
+
+RICH = (
+    'schema_version = 1\nmode = "full"\nworkspace_name = "ws\n\n'
+    '[approvals]\nrequired = 2\n\n[[sets]]\nname = "pair"\nmembers = ["alpha", "beta"]\n'
+)
+ROADS = [("quote", ["store", "init"]), ("quote", ["store", "init", "--member", "alpha"]),
+         ("latin-1", ["store", "init"])]
+
+
+@pytest.mark.parametrize(("fault", "verb"), ROADS, ids=[f"{f} {' '.join(v)}" for f, v in ROADS])
+def test_u6_store_init_beside_a_hand_written_grip_toml_that_does_not_read_keeps_it(tmp_path, fault, verb):
+    """No root repository yet, a grip.toml written by hand: init must not replace it with one that forgot its mode,
+    sets and approvals."""
+    for name in ("alpha", "beta"):
+        seed = tmp_path / "ws" / name
+        git(tmp_path, "init", "-q", "-b", "main", str(seed))
+        (seed / "README").write_text(f"{name}\n")
+        git(seed, "add", "README")
+        git(seed, "commit", "-q", "-m", "seed")
+    root = tmp_path / "ws"
+    text = RICH if fault == "quote" else "# Gr\u00fc\u00dfe\n" + RICH.replace('"ws\n', '"ws"\n', 1)
+    (root / "grip.toml").write_bytes(text.encode("utf-8" if fault == "quote" else "latin-1"))
+    before = (root / "grip.toml").read_bytes()
+    result = gr2(root, *verb)
+    assert result.returncode == 2, f"{result.returncode}\n{result.stdout}\n{result.stderr}"
+    assert "Traceback" not in result.stderr + result.stdout, result.stderr
+    assert str(root / "grip.toml") in result.stderr and "nothing was done" in result.stderr, result.stderr
+    assert (root / "grip.toml").read_bytes() == before
+    assert not (root / ".git").exists()

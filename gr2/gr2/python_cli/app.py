@@ -6473,10 +6473,11 @@ def _publish_refused(ws: Path, commit: str, ref: str | None, exc: BaseException,
         except _RepinRowsUnread as why:
             declared, unread = {}, str(why)
         nxt = next_steps._publish_refused_next(str(ws), review_id, exc.refusal, exc.expected, clone,
-                                              hit[0]["remote"] if hit else "", exc.observed, declared, destination)
+                                              _pull_remote(clone, hit[0]["remote"]) if hit else "", exc.observed,
+                                              declared, destination)
         if nxt and unread is not None and "review pin" in nxt:
             nxt += f"; carries no --visibility: review pin could not read this workspace's rows ({unread})"
-        check = next_steps._publish_refused_check(exc.refusal, clone)
+        check = None if nxt else next_steps._publish_refused_check(exc.refusal, clone)
     typer.echo(json.dumps({"id": review_id, "ref": ref,
                            "complete": False, "exit": grip.PUBLISH_EXIT_REFUSED, "members": [], "remotes": [],
                            "refused": refused, "next": nxt, "check": check}))
@@ -6512,16 +6513,50 @@ def review_publish(
             _publish_refused(ws, commit, ref, exc, remote)
         except _REVIEW_REFUSALS as exc:
             _refuse_text(exc)
-        typer.echo(json.dumps(result))
+        typer.echo(json.dumps(_json_shown(result)))
         return
     try:
         code, receipt = grip.publish_review_all(ws, commit, ref)
     except (grip.GripReviewRefused, grip.GripCorruptError, grip.ReviewStoreAbsent, grip.GripInitError) as exc:
         _publish_refused(ws, commit, ref, exc)
-    typer.echo(json.dumps(receipt))
+    typer.echo(json.dumps(_json_shown(receipt)))
     _publish_lines(receipt)
     if code:
         raise typer.Exit(code)
+
+
+def _remote_named(clone: str, address: str) -> str:
+    """The name of the clone's remote whose configured address is `address`, or "" when none is: a printed pull names
+    the remote, so the address, and any login in it, stays out of the line."""
+    if not Path(clone).is_dir():
+        return ""
+    proc = gitops.run(Path(clone), "config", "--get-regexp", r"^remote\..*\.url$")
+    for line in proc.stdout.splitlines() if proc.returncode == 0 else []:
+        key, _, url = line.partition(" ")
+        if url == address:
+            return key[len("remote."):-len(".url")]
+    return ""
+
+
+def _pull_remote(clone: str, address: str) -> str:
+    """The remote a printed pull names: the clone's own name for `address`; with none, the address itself when it
+    carries no login (git pulls from an address as well as from a name); else "", and the check line stands."""
+    from .read_review import _redact
+
+    return _remote_named(clone, address) or (address if _redact(address) == address else "")
+
+
+def _json_shown(value):
+    """A publish or receive receipt as printed: every "remote" in it without its login. These receipts go to logs and
+    tickets and nothing reads their remote back; the review's own record keeps the address a push needs. Not for
+    `review show --json` or pin rows: their rows feed `review bind --rows-json`, so their remote must stay whole."""
+    from .read_review import _redact
+
+    if isinstance(value, dict):
+        return {k: _redact(v) if k == "remote" and isinstance(v, str) else _json_shown(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_shown(v) for v in value]
+    return value
 
 
 def _publish_lines(receipt: dict) -> None:
@@ -6555,7 +6590,7 @@ def review_receive(
     with --all, every member's head is fetched from its own recorded remote, one row per member on stderr, and the
     exit is 4 when the review is received but any member's head is not (rerun the same command)."""
     result = _review_call(grip.receive_review_commit, workspace_root.resolve(), commit, remote, ref, all_members)
-    typer.echo(json.dumps(result))
+    typer.echo(json.dumps(_json_shown(result)))
     if all_members:
         missed = 0
         for h in result["heads"]:
@@ -6621,11 +6656,13 @@ def review_show(
     if json_output:
         typer.echo(json.dumps(result, indent=2, default=str))
         return
+    from .read_review import _redact
+
     merged_rows = {r["key"]: r for r in (result["merge"] or {}).get("members", [])}
     members = result["members"]
     typer.echo(f"{result['id']}  ({len(members)} member{'s' if len(members) != 1 else ''})")
     for m in members:
-        typer.echo(f"{m['key']}: {str(m['base'])[:12]}..{str(m['head'])[:12]}  {m['remote']}")
+        typer.echo(f"{m['key']}: {str(m['base'])[:12]}..{str(m['head'])[:12]}  {_redact(str(m['remote']))}")
         typer.echo(f"  visibility: {m['visibility']}")
         if str(m["title"]).strip():
             typer.echo(f"  title: {str(m['title']).strip()}")

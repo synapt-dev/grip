@@ -13,17 +13,33 @@ Rows:
   S5 SWEEP: a store root whose every remote carries a login; the read-only verbs `status`,
      `footprint`, `store status`, `store status --json`, `store log`, `sync status` and `review list` print the
      login nowhere
+  S6 the bare `review publish` receipt on stdout, whole form: no member or remote row holds the login
+  S7 the bare `review publish` receipt on stdout, refused form: holds no login
+  S8 a bare publish leaves the review's own record (its commit and every blob) byte for byte as it was
+  S9 `review publish --remote` and `review receive`: the receipt holds the typed address without its login, and one
+     with no login prints to the byte
+  S10 the human line of `review show` names each member's remote without its login
+  S11 `review show --json` keeps the recorded remote whole: its rows feed `review bind --rows-json`, which reads it back
+  S12 a refused publish whose branch moved: the printed pull names the clone's remote whose address is the recorded
+      one, and runs; with no such remote it names the address when that carries no login, and runs; with a login
+      there is no command, only the check line, and the login is nowhere in the output
 Each S1 row goes red when `_redact` is taken out of its own site.
 """
 from __future__ import annotations
 
+import json
+import re
+import shlex
 import subprocess
 import types
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from gr2.python_cli import app, clone_exec, gitops, grip, grip_cli, griplink, review, sync_wait
+from tests.review_ref_helper import REVIEW_REF_PREFIX
+from tests.test_review_publish_all import build
 from tests.test_store_git_native_smoke import configure_identity, git, gr2  # noqa: F401
 from tests.test_store_push_private_record import gr2_top
 from tests.test_store_shadow_s1 import _store
@@ -228,3 +244,148 @@ def test_s5_sweep_read_only_verbs_over_a_root_whose_every_remote_has_a_login(tmp
         for out in (result.stdout, result.stderr):
             assert SECRET not in out, f"gr2 {' '.join(verb)}:\n{out}"
     print(ran)
+
+
+SSH = "ssh://someone@host.example/x.git"  # the one login a review record may hold (url_has_credentials allows it)
+
+
+def test_s6_the_whole_publish_receipt_shows_each_remote_without_its_login(tmp_path, monkeypatch):
+    receipt = {"id": "gr:" + "a" * 40, "ref": "r", "complete": True, "exit": 0, "refused": None, "next": None,
+               "members": [{"key": "x", "remote": SSH, "branch": "b", "head": "a" * 40,
+                            "head_state": "pushed", "state": "published", "error": None}],
+               "remotes": [{"remote": SSH, "review": "pushed"}]}
+    monkeypatch.setattr(grip, "publish_review_all", lambda ws, commit, ref: (0, receipt))
+    result = CliRunner().invoke(app.app, ["review", "publish", str(tmp_path), receipt["id"]])
+    shown = json.loads(result.stdout)
+    assert result.exit_code == 0, result.output
+    assert "someone" not in result.output, result.output
+    assert [m["remote"] for m in shown["members"]] == [r["remote"] for r in shown["remotes"]] == [
+        "ssh://***@host.example/x.git"]
+    assert receipt["members"][0]["remote"] == SSH  # the receipt the publisher returned is not changed
+
+
+def test_s7_the_refused_publish_receipt_holds_no_login(tmp_path, monkeypatch):
+    def refuse(ws, commit, ref):
+        raise grip.GripReviewRefused("remote_unreadable", "x", "fatal: could not read from remote repository")
+    monkeypatch.setattr(grip, "publish_review_all", refuse)
+    monkeypatch.setattr(grip, "show_review_commit", lambda *a, **kw: {"members": [{"key": "x", "path": "x", "remote": SSH}]})
+    monkeypatch.setattr(app, "_repin_visibility", lambda ws, shown: {})
+    result = CliRunner().invoke(app.app, ["review", "publish", str(tmp_path), "gr:" + "a" * 40])
+    assert result.exit_code == grip.PUBLISH_EXIT_REFUSED, result.output
+    assert json.loads(result.stdout)["refused"].startswith("remote_unreadable")
+    assert "someone" not in result.stdout, result.stdout
+
+
+def _record(root: Path) -> list[str]:
+    refs = git(root, "for-each-ref", "--format=%(objectname) %(refname)", REVIEW_REF_PREFIX).stdout.split()
+    tree = git(root, "ls-tree", "-r", refs[0]).stdout
+    blobs = [git(root, "cat-file", "-p", line.split()[2]).stdout for line in tree.splitlines()]
+    return [*refs, git(root, "cat-file", "-p", refs[0]).stdout, tree, *blobs]
+
+
+def test_s8_a_bare_publish_leaves_the_review_record_as_it_was(tmp_path, monkeypatch):
+    w = build(tmp_path, monkeypatch)
+    before = _record(w["author"])
+    result = CliRunner().invoke(app.app, ["review", "publish", str(w["author"]), w["review"]])
+    assert result.exit_code == 0, result.output
+    assert _record(w["author"]) == before
+
+
+TYPED = "https://someone:not-a-real-secret@host.example.invalid/x.git"
+
+
+@pytest.mark.parametrize("address, shown", [(TYPED, "https://***@host.example.invalid/x.git"),
+                                            ("https://host.example.invalid/x.git", "https://host.example.invalid/x.git")])
+@pytest.mark.parametrize("verb", ["publish", "receive"])
+def test_s9_the_typed_remote_is_shown_without_its_login(verb, address, shown, tmp_path, monkeypatch):
+    landed = {"id": "gr:" + "a" * 40, "ref": "r", "remote": address}
+    monkeypatch.setattr(grip, "publish_review_commit", lambda ws, commit, remote, ref: dict(landed))
+    monkeypatch.setattr(grip, "receive_review_commit", lambda ws, commit, remote, ref, all_members: dict(landed))
+    result = CliRunner().invoke(app.app, ["review", verb, str(tmp_path), landed["id"], "--remote", address])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["remote"] == shown
+    assert SECRET not in result.output
+
+
+def _shown_review(monkeypatch, remote: str) -> list[str]:
+    """`review show` over a review whose one member records `remote`, the reads around it stood in."""
+    from gr2.python_cli import merge_receipts, review_diff
+
+    record = {"id": "gr:" + "a" * 40, "members": [{"key": "x", "remote": remote, "path": "x", "base": "b" * 40,
+                                                   "head": "c" * 40, "title": "", "body": "", "files": []}]}
+    monkeypatch.setattr(grip, "project_review_id", lambda *a, **k: None)
+    monkeypatch.setattr(grip, "show_review_commit", lambda *a, **k: json.loads(json.dumps(record)))
+    monkeypatch.setattr(app, "_bare_publish_visibility", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(review_diff, "change", lambda *a, **k: {"files": []})
+    monkeypatch.setattr(merge_receipts, "runs", lambda *a, **k: [])
+    return record["members"]
+
+
+def test_s10_the_review_show_line_names_the_remote_without_its_login(tmp_path, monkeypatch):
+    _shown_review(monkeypatch, SSH)
+    result = CliRunner().invoke(app.app, ["review", "show", str(tmp_path), "gr:" + "a" * 40])
+    assert result.exit_code == 0, result.output
+    assert "ssh://***@host.example/x.git" in result.output and "someone" not in result.output, result.output
+
+
+def test_s11_review_show_json_keeps_the_recorded_remote_whole(tmp_path, monkeypatch):
+    members = _shown_review(monkeypatch, SSH)
+    result = CliRunner().invoke(app.app, ["review", "show", str(tmp_path), "gr:" + "a" * 40, "--json"])
+    assert result.exit_code == 0, result.output
+    assert [m["remote"] for m in json.loads(result.stdout)["members"]] == [m["remote"] for m in members] == [SSH]
+
+
+def _moved(tmp_path, monkeypatch):
+    """A review whose member beta's branch moved on its remote after the pin; returns (w, beta, the remote's tip)."""
+    w = build(tmp_path, monkeypatch)
+    beta = w["members"]["beta"]
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", "--no-local", "--branch", "feat", str(beta["repo"]), str(other))
+    (other / "theirs.txt").write_text("theirs\n")
+    git(other, "add", "theirs.txt")
+    git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "theirs")
+    git(other, "push", "-q", str(beta["remote"]), "feat")
+    return w, beta, git(other, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_s12_the_moved_branch_pull_names_the_remote_by_its_name(tmp_path, monkeypatch):
+    w, beta, ahead = _moved(tmp_path, monkeypatch)
+    git(beta["repo"], "remote", "rename", "origin", "up")
+    result = CliRunner().invoke(app.app, ["review", "publish", str(w["author"]), w["review"]])
+    shown = json.loads(result.stdout)
+    assert result.exit_code == 2 and shown["refused"].startswith("feature_moved: beta"), result.output
+    assert "pull --no-rebase up feat;" in shown["next"] and str(beta["remote"]) not in shown["next"], shown["next"]
+    assert shown["check"] is None
+    git(beta["repo"], "pull", "-q", "--no-rebase", "up", "feat")
+    assert git(beta["repo"], "rev-parse", "HEAD").stdout.strip() == ahead
+
+
+def test_s12_with_no_remote_of_that_address_the_pull_names_the_address_and_runs(tmp_path, monkeypatch):
+    w, beta, ahead = _moved(tmp_path, monkeypatch)
+    git(beta["repo"], "remote", "set-url", "origin", str(tmp_path / "elsewhere.git"))
+    result = CliRunner().invoke(app.app, ["review", "publish", str(w["author"]), w["review"]])
+    shown = json.loads(result.stdout)
+    assert result.exit_code == 2 and shown["refused"].startswith("feature_moved: beta"), result.output
+    pull = shlex.split(re.search(r"# after (git .*?);", shown["next"] or "").group(1))
+    assert pull[3:] == ["pull", "--no-rebase", str(beta["remote"]), "feat"] and shown["check"] is None, shown
+    pulled = subprocess.run(pull, capture_output=True, text=True)
+    assert pulled.returncode == 0, pulled.stderr
+    assert git(beta["repo"], "rev-parse", "HEAD").stdout.strip() == ahead
+
+
+def test_s12_with_no_remote_of_an_address_with_a_login_there_is_no_command_only_the_check(tmp_path, monkeypatch):
+    recorded = "ssh://someone@host.example.invalid/x.git"
+    record = {"id": "gr:" + "a" * 40, "members": [{"key": "x", "remote": recorded, "path": "x"}]}
+
+    def refused(*a, **k):
+        raise grip.GripReviewRefused("feature_moved", "x", "remote feat at " + "c" * 40)
+
+    monkeypatch.setattr(grip, "publish_review_all", refused)
+    monkeypatch.setattr(grip, "show_review_commit", lambda *a, **k: json.loads(json.dumps(record)))
+    monkeypatch.setattr(app.commit_ops, "entered_member_roots", lambda ws: {})
+    monkeypatch.setattr(app, "_repin_visibility", lambda ws, shown: {})
+    result = CliRunner().invoke(app.app, ["review", "publish", str(tmp_path), record["id"]])
+    shown = json.loads(result.stdout)
+    assert result.exit_code == 2 and shown["refused"].startswith("feature_moved: x"), result.output
+    assert shown["next"] is None and shown["check"].startswith("check: the remote's branch has commits"), shown
+    assert "next:" not in result.output and "someone" not in result.output, result.output

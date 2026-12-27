@@ -576,6 +576,38 @@ def _native_members(root: Path, revision: str | None = None) -> list[dict[str, s
     return result
 
 
+def root_shared_repos(root: Path, verb: str, spec_path: Path) -> list[dict[str, object]] | None:
+    """The shared repositories of a native root with a root commit: the members grip.toml names at HEAD, as spec
+    `repos` rows (name, path, url, pin). The spec a gr1 migration wrote can still name a repository the root never took,
+    so every root verb that lists the shared repositories reads these. None for a root with only a spec or before its
+    first commit (the spec is the list), for a root with no spec file (its spec is already derived from grip.toml, edits
+    included), and for a grip.toml at HEAD that cannot be read, said in one sentence on stderr."""
+    if not grip_mod._is_native_workspace(root) or not spec_path.is_file():
+        return None
+    if gitops.run(root, "rev-parse", "-q", "--verify", "HEAD").returncode:
+        return None
+    try:
+        return [{"name": member["name"], "path": member["path"], "url": member["remote"], "pin": member.get("pin")}
+                for member in _native_members(root, "HEAD")]
+    except (RuntimeError, ValueError, KeyError) as exc:
+        typer.echo(f"gr2 {verb}: cannot read grip.toml at HEAD ({exc}); the shared rows come from {spec_path}",
+                   err=True)
+        return None
+
+
+def root_targets(root: Path, spec_doc, repos: list[dict[str, object]] | None) -> list:
+    """`derive_targets` with the shared rows from `repos`, the answer `root_shared_repos` already gave, when it has
+    them (asked once per command, so its one sentence is said once); unit rows from the spec."""
+    from gr2.prototypes import repo_maintenance_prototype as repo_proto
+
+    targets = repo_proto.derive_targets(root, spec_doc)
+    if repos is None:
+        return targets
+    shared = [repo_proto.RepoTarget(scope="shared", target_name=repo["name"], repo_name=repo["name"],
+                                    path=root / repo["path"], url=repo["url"], pin=repo["pin"]) for repo in repos]
+    return shared + [target for target in targets if target.scope != "shared"]
+
+
 def _member_pin(root: Path, revision: str | None, member: dict) -> str | None:
     """THE compat pin reader: the gitlink at the member's path in ``revision``, or in the index when ``revision`` is
     None; None when there is no gitlink there. Compat only: a full-mode gitlink is a field-commit before the sidecar."""

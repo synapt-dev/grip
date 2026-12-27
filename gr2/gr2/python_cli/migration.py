@@ -1277,9 +1277,11 @@ def workspace_status(workspace_root: Path) -> dict[str, object]:
 
     if has_gr2:
         import tomllib
+        from .grip_cli import root_shared_repos, root_targets
         with gr2_spec_path.open("rb") as fh:
             spec = tomllib.load(fh)
-        repos = spec.get("repos", [])
+        shared = root_shared_repos(workspace_root, "workspace status", gr2_spec_path)
+        repos = spec.get("repos", []) if shared is None else shared
         units = spec.get("units", [])
         result["gr2_repo_count"] = len(repos)
         result["gr2_unit_count"] = len(units)
@@ -1299,7 +1301,7 @@ def workspace_status(workspace_root: Path) -> dict[str, object]:
         parsed_spec = repo_proto.read_workspace_spec(gr2_spec_path)
         targets = [
             target
-            for target in repo_proto.derive_targets(workspace_root, parsed_spec)
+            for target in root_targets(workspace_root, parsed_spec, shared)
             if target.path.exists()
         ]
         result["linked_worktrees"] = [

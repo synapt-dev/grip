@@ -100,6 +100,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         'shown is built quoted: next_steps._shown(_shown_arg(arg)), gitops.py:158',
     ('gr2/python_cli/grip.py', '"next": None if complete else f"gr2 review publish {next_steps._shown(str(workspace))} gr:{full}" + ('):
         "placeholder-safe: full is the review commit's hex oid, resolved and pushed by gr2",
+    ('gr2/python_cli/grip_cli.py', 'typer.echo(f"gr2 {verb}: cannot read grip.toml at HEAD ({exc}); the shared rows come from {spec_path}",'):
+        'placeholder: verb is a literal verb name from the caller; exc and spec_path are prose, not a line to run',
     ('gr2/python_cli/grip_cli.py', 'advice = f"gr2 store {verb}"'):
         'placeholder: verb is a literal store verb name from the caller',
     ('gr2/python_cli/merge_gate.py', 'failed = {"command": f"git -C {next_steps._shown(repo)} fetch --no-tags <remote> {spec}",'):

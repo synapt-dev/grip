@@ -51,6 +51,7 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 ### Fixed
 
 - **`gr2` status on a root with a commit lists its shared rows from the members in grip.toml there, at their paths.**
+- **`gr2` workspace status and sync on a root with a commit read the same members as status: sync no longer clones a repository the old workspace spec names but the root never took.**
 - **`gr2` workspace retire-gr1 no longer says `gr` now resolves to gr2; it says where .gitgrip went and to use gr2.**
 - **`gr2` push at a root that keeps its own spec and has a shadow sends nothing and prints the `gr2 store push` call that sends both.**
   At any store root the printed call names the root with `-C` when you stand below it, and with `--remote` it says that

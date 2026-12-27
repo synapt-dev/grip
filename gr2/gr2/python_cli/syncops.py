@@ -89,6 +89,8 @@ class SyncPlan:
     dirty_targets: list[str]
     issues: list[SyncIssue]
     operations: list[SyncOperation]
+    # The spec the plan was built from (with a moved root's members), so sync run reads the root once; not reported.
+    spec: dict[str, object] | None = dataclasses.field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -237,6 +239,23 @@ def _sync_context(workspace_root: Path, *, actor: str = "system", owner_unit: st
     }
 
 
+def _root_repos(workspace_root: Path, spec: dict[str, object], spec_path: Path) -> tuple[dict[str, object], list]:
+    """(spec, shared repos). On a moved root the shared repositories are grip.toml's members at HEAD
+    (`grip_cli.root_shared_repos`); the spec's own rows stay after them in the returned spec, so a lane still finds
+    its source repository by name. Any other root: the spec and its own rows, unchanged."""
+    from .grip_cli import root_shared_repos
+
+    repos = root_shared_repos(workspace_root, "sync", spec_path)
+    if repos is None:
+        return spec, list(spec.get("repos", []))
+    # A member the spec also names keeps the spec's pin: record_pin takes the store's record and says when they differ.
+    own = {str(repo.get("name")): repo for repo in spec.get("repos", [])}
+    repos = [{**repo, "pin": own[repo["name"]].get("pin")} if repo["name"] in own else repo for repo in repos]
+    names = {repo["name"] for repo in repos}
+    rest = [repo for repo in spec.get("repos", []) if str(repo.get("name")) not in names]
+    return {**spec, "repos": repos + rest}, repos
+
+
 def _plan_repo_names(plan: SyncPlan) -> list[str]:
     repo_names: list[str] = []
     for op in plan.operations:
@@ -292,11 +311,11 @@ def build_sync_plan(
             operations=operations,
         )
 
-    spec = load_workspace_spec_doc(workspace_root)
+    spec, shared_repos = _root_repos(workspace_root, load_workspace_spec_doc(workspace_root), spec_path)
 
     if probe_remotes:
         repos_by_url: dict[str, list[str]] = {}
-        for repo in spec.get("repos", []):
+        for repo in shared_repos:
             repos_by_url.setdefault(str(repo["url"]), []).append(str(repo["name"]))
         for url, repo_names in repos_by_url.items():
             reachable, detail = probe_remote(url)
@@ -315,7 +334,7 @@ def build_sync_plan(
                     )
                 )
 
-    for repo in spec.get("repos", []):
+    for repo in shared_repos:
         repo_name = str(repo["name"])
         repo_root = workspace_root / str(repo["path"])
         cache_root = repo_cache_path(workspace_root, repo_name)
@@ -570,6 +589,7 @@ def build_sync_plan(
         dirty_targets=_dirty_targets(issues, operations),
         issues=issues,
         operations=operations,
+        spec=spec,
     )
 
 
@@ -883,19 +903,19 @@ def run_sync(workspace_root: Path, *, dirty_mode: str = "block") -> SyncResult:
         )
 
     try:
+        plan = build_sync_plan(workspace_root, dirty_mode=dirty_mode)
         _emit_sync_event(
             workspace_root,
             {
                 "type": "sync.started",
                 **_sync_context(workspace_root),
-                "repos": _plan_repo_names(build_sync_plan(workspace_root, dirty_mode=dirty_mode)),
+                "repos": _plan_repo_names(plan),
                 "strategy": SYNC_STRATEGY,
             },
         )
     except Exception:
         _release_sync_lock(lock_fh)
         raise
-    plan = build_sync_plan(workspace_root, dirty_mode=dirty_mode)
     blocked = [issue for issue in plan.issues if issue.blocks]
     if blocked:
         try:
@@ -960,7 +980,7 @@ def run_sync(workspace_root: Path, *, dirty_mode: str = "block") -> SyncResult:
             operation_id=operation_id,
         )
 
-    spec = load_workspace_spec_doc(workspace_root)
+    spec = plan.spec
     applied: list[str] = []
     failures: list[SyncIssue] = []
     try:

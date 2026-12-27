@@ -2882,8 +2882,12 @@ def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool,
     from . import root_verbs
 
     if root.shape == root_verbs.STORE:
-        hint = "; gr2 store push pushes this store" if root.shape == root_verbs.STORE else ""
-        typer.echo(f"gr2 push at a workspace root is not available yet{hint}", err=True)
+        from .grip_cli import _store_advice
+        from .read_review import _redact
+
+        elsewhere = "" if remote in (None, "origin") else f" to origin alone, not to {_redact(remote)}"
+        typer.echo(f"gr2 push at a workspace root is not available yet; {_store_advice(root.path, 'push')} pushes this "
+                   f"store{elsewhere}", err=True)
         raise typer.Exit(code=4)
     # Spec 13.2 push, amended for 13.8 q2: every root push first sends each member's pin its member remote
     # lacks, so the CLI always asks griplink for the member half.
@@ -3082,6 +3086,19 @@ def push_cmd(
             _root_push(root, root_push=root_push, remote=remote, allow_rewind=allow_rewind,
                        private_remote=private_remote)
             return
+        from . import root_verbs
+
+        left_behind = root_verbs.shadow_left_behind()
+        if left_behind is not None:
+            from .grip_cli import _store_advice
+            from .read_review import _redact
+
+            advice = f"`{_store_advice(left_behind, 'push')}`"
+            way_out = (f"run {advice}, which sends both to origin" if remote in (None, "origin") else
+                       f"no gr2 verb sends both to {_redact(remote)}: {advice} sends them to origin alone")
+            typer.echo("Error: nothing was pushed: this root keeps its own .grip/workspace_spec.toml and its branch has "
+                       f"a shadow, which gr2 push would leave behind; {way_out}", err=True)
+            raise typer.Exit(code=4)
     if root_push or allow_rewind or private_remote:
         typer.echo("Error: no full-mode workspace root at or above here", err=True)
         raise typer.Exit(code=2)

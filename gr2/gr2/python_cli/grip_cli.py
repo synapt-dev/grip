@@ -312,6 +312,10 @@ class NativeStoreRefusal(RuntimeError):
         self.code = code
 
 
+class GripTomlUnreadable(NativeStoreRefusal):
+    """grip.toml does not parse (exit 2). Its own type so a reader that takes a refusal as "no members" lets it through."""
+
+
 class PinRewindRefusal(NativeStoreRefusal):
     """A pin that would move backwards (exit 3). Its own type because full mode reads a coverage exit 3 as "carry a
     layer": a rewind is never a layer, so callers that catch coverage refusals must let this one through."""
@@ -367,7 +371,7 @@ def _grip_document(root: Path) -> dict:
     path = root / "grip.toml"
     if path.exists():
         with path.open("rb") as handle:
-            return tomllib.load(handle)
+            return _parsed_grip_toml(handle.read().decode(), next_steps._shown(str(path)))
     # A root remote need not carry member objects.  Read the canonical spec
     # directly so materialize can populate those members before checkout.
     # ⚠ AND A ROOT WITH NEITHER IS A REFUSAL, NOT AN EXIT 1 (measured 2026-09-28). Asking
@@ -378,7 +382,16 @@ def _grip_document(root: Path) -> dict:
     spec = _store_git(root, "show", "HEAD:grip.toml", check=False)
     if spec.returncode:
         raise NativeStoreRefusal(_no_spec_message(root), 5)
-    return tomllib.loads(spec.stdout)
+    return _parsed_grip_toml(spec.stdout, "grip.toml at HEAD")
+
+
+def _parsed_grip_toml(text: str, where: str) -> dict:
+    """A grip.toml TEXT read. A hand edit that does not parse (a quote left open) refuses at exit 2 with the place, the
+    reader's words and its line, before the verb writes anything, never as a traceback."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise GripTomlUnreadable(f"{where} is not valid TOML: {exc}; nothing was done", 2) from exc
 
 
 def _no_spec_message(root: Path) -> str:
@@ -3428,7 +3441,9 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         # recorded pins equal the shadow's pushes, and the shadow advances to it in the same atomic push (the implicit
         # --snapshot); one that edits a pin is refused before anything moves.
         # The fence checks the derived copy (HEAD's lines) against the gitlinks, so it reads the lines themselves.
-        pins = _recorded_pins(_recorded_text_at(root, "HEAD"), root)
+        recorded_text = _recorded_text_at(root, "HEAD")
+        _parsed_grip_toml(recorded_text, "grip.toml at HEAD")
+        pins = _recorded_pins(recorded_text, root)
         mode = _workspace_mode(tomllib.loads(_store_git(root, "show", "HEAD:grip.toml").stdout))
         _refuse_unrecorded_pins(root, pins, shadow, mode, _gitlinks_at(root, "HEAD", pins))
     recursed: list[dict[str, str]] = []

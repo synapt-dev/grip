@@ -2051,13 +2051,17 @@ def footprint_cmd(
     json_output: Annotated[bool, typer.Option("--json", help="Emit the rows as one JSON document.")] = False,
 ) -> None:
     """Lists part of the state gr2 writes for one workspace (not yet all of it). Read-only: writes nothing."""
-    from . import inventory
+    from . import grip_cli, inventory
 
     root = path.resolve()
     if not inventory.is_workspace(root):
         typer.echo(f"gr2 footprint: {root} is not a gr2 workspace", err=True)
         raise typer.Exit(2)
-    rows = inventory.footprint(root)
+    try:
+        rows = inventory.footprint(root)
+    except grip_cli.NativeStoreRefusal as exc:
+        typer.echo(f"gr2 footprint: {exc}", err=True)
+        raise typer.Exit(exc.code)
     typer.echo(json.dumps(inventory.as_json(root, rows)) if json_output else inventory.table(rows))
 
 

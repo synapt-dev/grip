@@ -1,0 +1,108 @@
+"""A grip.toml the owner edited by hand and left unreadable (a quote not closed) is refused in one line.
+
+The store verbs that read the document (`store status`, `check`, `push`, `materialize`, `init`) and `footprint` print
+which file, the reader's words with the line, and that nothing was done, at exit 2: never a traceback, and nothing is
+written first. A root whose grip.toml reads still runs each verb as before.
+
+Each row names what must make it go red:
+  * the shared reader raises the parse error as before            -> U1 (every verb), U2
+  * the HEAD check in `store push` comes after its first write     -> U2
+  * the sentence leaves out the file                                -> U1, U2
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ENV = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1]), "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+       "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+VERBS = [["store", "status"], ["store", "check"], ["store", "push"], ["store", "materialize"], ["store", "init"],
+         ["footprint"]]
+
+
+def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, cwd=cwd, text=True, capture_output=True, env=ENV, stdin=subprocess.DEVNULL)
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = run(cwd, "git", *args)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def gr2(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return run(cwd, sys.executable, "-m", "gr2.python_cli.app", *args)
+
+
+def _root(tmp_path: Path) -> Path:
+    """A native store root with two members, committed and pushed to a local bare origin."""
+    for name in ("alpha", "beta"):
+        git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / f"{name}.git"))
+        seed = tmp_path / f"seed-{name}"
+        git(tmp_path, "init", "-q", "-b", "main", str(seed))
+        (seed / "README").write_text(f"{name}\n")
+        git(seed, "add", "README")
+        git(seed, "commit", "-q", "-m", "seed")
+        git(seed, "push", "-q", str(tmp_path / f"{name}.git"), "main")
+    root = tmp_path / "ws"
+    (root / ".gitgrip").mkdir(parents=True)
+    for name in ("alpha", "beta"):
+        git(root, "clone", "-q", str(tmp_path / f"{name}.git"), name)
+    for args in (("store", "init"), ("store", "commit", "-m", "first")):
+        assert gr2(root, *args).returncode == 0
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "root.git"))
+    git(root, "remote", "add", "origin", str(tmp_path / "root.git"))
+    git(root, "push", "-q", "-u", "origin", "HEAD:main")
+    return root
+
+
+def _state(tmp_path: Path) -> list[str]:
+    root = tmp_path / "ws"
+    seen = [git(repo, "for-each-ref") for repo in (root, root / "alpha", root / "beta", tmp_path / "root.git")]
+    seen += [git(repo, "status", "--porcelain", "--ignored", "-uall") for repo in (root, root / "alpha", root / "beta")]
+    files = sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts)
+    return seen + [f"{p}:{p.read_bytes()!r}" for p in files]
+
+
+def _break(root: Path) -> None:
+    text = (root / "grip.toml").read_text()
+    (root / "grip.toml").write_text(text.replace('workspace_name = "ws"', 'workspace_name = "ws', 1))
+
+
+def _one_line(result, where: str) -> None:
+    assert result.returncode == 2, f"{result.returncode}\n{result.stdout}\n{result.stderr}"
+    out = result.stderr.strip()
+    assert "Traceback" not in result.stderr + result.stdout, out
+    assert len(out.splitlines()) == 1, out
+    assert where in out and "is not valid TOML" in out and "line 2" in out and "nothing was done" in out, out
+
+
+@pytest.mark.parametrize("verb", VERBS, ids=lambda v: " ".join(v))
+def test_u1_a_hand_edited_grip_toml_on_disk_is_refused_in_one_line_and_nothing_is_written(tmp_path, verb):
+    root = _root(tmp_path)
+    _break(root)
+    before = _state(tmp_path)
+    _one_line(gr2(root, *verb), str(root / "grip.toml"))
+    assert _state(tmp_path) == before
+
+
+def test_u2_store_push_of_a_commit_whose_grip_toml_does_not_read_names_head_and_pushes_nothing(tmp_path):
+    root = _root(tmp_path)
+    _break(root)
+    git(root, "commit", "-q", "--no-verify", "-am", "hand edit")  # the push reads HEAD's copy before the disk's
+    before = _state(tmp_path)
+    _one_line(gr2(root, "store", "push"), "grip.toml at HEAD")
+    assert _state(tmp_path) == before
+
+
+@pytest.mark.parametrize("verb", VERBS, ids=lambda v: " ".join(v))
+def test_u3_a_root_whose_grip_toml_reads_runs_each_verb(tmp_path, verb):
+    root = _root(tmp_path)
+    result = gr2(root, *verb)
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "not valid TOML" not in result.stderr

@@ -2184,7 +2184,7 @@ def workspace_retire_gr1(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
-    """End coexistence: move .gitgrip aside (never deleted) so `gr` resolves to gr2."""
+    """End coexistence: move .gitgrip aside (never deleted); in this folder, use gr2."""
     workspace_root = _resolve_workspace_root(workspace_root)
     try:
         payload = migration.retire_gr1_workspace(workspace_root, break_gr1_spawn=break_gr1_spawn)
@@ -2194,7 +2194,7 @@ def workspace_retire_gr1(
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
-        typer.echo(f"Moved {workspace_root / '.gitgrip'} to {payload['retired_to']}; `gr` now resolves to gr2 here.")
+        typer.echo(f"Moved {workspace_root / '.gitgrip'} to {payload['retired_to']}. In this folder, use gr2.")
         typer.echo(f"To undo: {payload['undo']}")
 
 
@@ -3395,6 +3395,37 @@ def exec_run(
         raise typer.Exit(code=1)
 
 
+def _repo_status_targets(workspace_root: Path, spec_doc, spec_path: Path, *, spec_given: bool) -> list:
+    """The rows `repo status` reads. On a native root with a root commit (and no --spec), the shared rows are the
+    members grip.toml names at HEAD, at their paths: the spec a gr1 migration wrote can still name a repository the
+    root never took. Unit rows come from the spec as before."""
+    from . import grip_cli
+
+    targets = repo_proto.derive_targets(workspace_root, spec_doc)
+    if spec_given or not grip._is_native_workspace(workspace_root):
+        return targets
+    if gitops.run(workspace_root, "rev-parse", "-q", "--verify", "HEAD").returncode:
+        return targets
+    try:
+        members = grip_cli._native_members(workspace_root, "HEAD")
+        shared = [
+            repo_proto.RepoTarget(
+                scope="shared",
+                target_name=member["name"],
+                repo_name=member["name"],
+                path=workspace_root / member["path"],
+                url=member["remote"],
+                pin=member.get("pin"),
+            )
+            for member in members
+        ]
+    except (RuntimeError, ValueError, KeyError) as exc:
+        typer.echo(f"gr2: cannot read grip.toml at HEAD ({exc}); the shared rows come from {spec_path}",
+                   err=True)
+        return targets
+    return shared + [target for target in targets if target.scope != "shared"]
+
+
 @repo_app.command("status")
 def repo_status(
     workspace_root: Optional[Path] = typer.Argument(None),
@@ -3421,9 +3452,10 @@ def repo_status(
         )
     spec_doc = repo_proto.read_workspace_spec(spec_path)
     policy_doc = repo_proto.read_policy(policy.resolve() if policy else None)
+    targets = _repo_status_targets(workspace_root, spec_doc, spec_path, spec_given=spec is not None)
 
     actions = []
-    for target in repo_proto.derive_targets(workspace_root, spec_doc):
+    for target in targets:
         status = repo_proto.inspect_repo(target.path)
         repo_policy = repo_proto.policy_for(target, policy_doc)
         actions.append(repo_proto.classify(target, status, repo_policy))
@@ -3432,7 +3464,7 @@ def repo_status(
     # and clean never print the same nothing. Members with no hooks table
     # print nothing (nothing is being consented to).
     hook_lines: list[str] = []
-    for target in repo_proto.derive_targets(workspace_root, spec_doc):
+    for target in targets:
         if not load_repo_hooks(target.path):
             continue
         key = consent_member_key(workspace_root, target.path, getattr(target, "name", target.path.name))

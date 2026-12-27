@@ -141,7 +141,7 @@ _SPAWN_BREAKS = "gr1 spawn, status and every gr1 verb here stop working"
 def retire_gr1_workspace(
     workspace_root: Path, *, break_gr1_spawn: bool = False, stamp: str | None = None
 ) -> dict[str, object]:
-    """End coexistence: move .gitgrip aside (never delete) so `gr` resolves to gr2.
+    """End coexistence: move .gitgrip aside (never delete); gr1 then finds no workspace here, and gr2 is used.
 
     Refuses unless migrate-gr1 has run (phase coexistence), when gr1 spawn state
     (.gitgrip/agents.toml or .gitgrip/spawn) is present and break_gr1_spawn is False,

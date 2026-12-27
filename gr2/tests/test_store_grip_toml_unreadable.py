@@ -8,6 +8,8 @@ Each row names what must make it go red:
   * the shared reader raises the parse error as before            -> U1 (every verb), U2
   * the HEAD check in `store push` comes after its first write     -> U2
   * the sentence leaves out the file                                -> U1, U2
+  * the push reads HEAD's copy only on the shadow road               -> U5
+  * the bytes are decoded outside the reader's refusal              -> U4
 """
 from __future__ import annotations
 
@@ -106,3 +108,34 @@ def test_u3_a_root_whose_grip_toml_reads_runs_each_verb(tmp_path, verb):
     result = gr2(root, *verb)
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert "not valid TOML" not in result.stderr
+
+
+ENCODED = [("utf-16", ["store", "status"]), ("latin-1", ["store", "init"])]
+
+
+@pytest.mark.parametrize(("encoding", "verb"), ENCODED, ids=[e for e, _ in ENCODED])
+def test_u4_a_grip_toml_saved_in_another_encoding_is_refused_in_one_line_and_nothing_is_written(tmp_path, encoding, verb):
+    root = _root(tmp_path)
+    text = (root / "grip.toml").read_text()
+    (root / "grip.toml").write_bytes(("# Grüße\n" + text).encode(encoding))
+    before = _state(tmp_path)
+    result = gr2(root, *verb)
+    assert result.returncode == 2, f"{result.returncode}\n{result.stdout}\n{result.stderr}"
+    out = result.stderr.strip()
+    assert "Traceback" not in result.stderr + result.stdout, out
+    assert len(out.splitlines()) == 1, out
+    assert f"{root / 'grip.toml'} is not UTF-8 text" in out and "nothing was done" in out, out
+    assert _state(tmp_path) == before
+
+
+def test_u5_store_push_without_a_shadow_reads_head_before_the_hook_does(tmp_path):
+    root = _root(tmp_path)
+    good = (root / "grip.toml").read_text()
+    _break(root)
+    git(root, "commit", "-q", "--no-verify", "-am", "hand edit")
+    (root / "grip.toml").write_text(good)  # the disk copy reads; only HEAD's does not
+    for ref in git(root, "for-each-ref", "--format=%(refname)", "refs/dev.synapt.grip/__branches__/").split():
+        git(root, "update-ref", "-d", ref)
+    before = _state(tmp_path)
+    _one_line(gr2(root, "store", "push"), "grip.toml at HEAD")
+    assert _state(tmp_path) == before

@@ -371,7 +371,7 @@ def _grip_document(root: Path) -> dict:
     path = root / "grip.toml"
     if path.exists():
         with path.open("rb") as handle:
-            return _parsed_grip_toml(handle.read().decode(), next_steps._shown(str(path)))
+            return _parsed_grip_toml(handle.read(), next_steps._shown(str(path)))
     # A root remote need not carry member objects.  Read the canonical spec
     # directly so materialize can populate those members before checkout.
     # ⚠ AND A ROOT WITH NEITHER IS A REFUSAL, NOT AN EXIT 1 (measured 2026-09-28). Asking
@@ -385,9 +385,16 @@ def _grip_document(root: Path) -> dict:
     return _parsed_grip_toml(spec.stdout, "grip.toml at HEAD")
 
 
-def _parsed_grip_toml(text: str, where: str) -> dict:
-    """A grip.toml TEXT read. A hand edit that does not parse (a quote left open) refuses at exit 2 with the place, the
-    reader's words and its line, before the verb writes anything, never as a traceback."""
+def _parsed_grip_toml(text: str | bytes, where: str) -> dict:
+    """A grip.toml TEXT (or the file's BYTES) read. A hand edit that does not parse (a quote left open) refuses at exit 2
+    with the place, the reader's words and its line, before the verb writes anything, never as a traceback. So does a
+    file saved in another encoding (UTF-16, Latin-1): TOML is UTF-8, and the decode is part of the read."""
+    try:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GripTomlUnreadable(f"{where} is not UTF-8 text ({exc.reason} at byte {exc.start}); save it as UTF-8; "
+                                 f"nothing was done", 2) from exc
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -3435,6 +3442,10 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
                                     judged_elsewhere=[*judged, *([to] if to else [])])
     else:
         made = False
+    # HEAD's grip.toml is read here on every road, shadow or none: without a shadow the pre-push hook was its first
+    # reader, and the hook's traceback came back inside the push's refusal.
+    if not _store_git(root, "cat-file", "-e", "HEAD:grip.toml", check=False).returncode:
+        _parsed_grip_toml(_store_git(root, "show", "HEAD:grip.toml").stdout, "grip.toml at HEAD")
     shadow = _shadow_value(root)
     if shadow and shadow != _store_git(root, "rev-parse", "HEAD").stdout.strip():
         # THE FENCE first, so a hand-edited pin gets its own name and not a later reader's: a hand commit whose
@@ -3442,7 +3453,6 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         # --snapshot); one that edits a pin is refused before anything moves.
         # The fence checks the derived copy (HEAD's lines) against the gitlinks, so it reads the lines themselves.
         recorded_text = _recorded_text_at(root, "HEAD")
-        _parsed_grip_toml(recorded_text, "grip.toml at HEAD")
         pins = _recorded_pins(recorded_text, root)
         mode = _workspace_mode(tomllib.loads(_store_git(root, "show", "HEAD:grip.toml").stdout))
         _refuse_unrecorded_pins(root, pins, shadow, mode, _gitlinks_at(root, "HEAD", pins))

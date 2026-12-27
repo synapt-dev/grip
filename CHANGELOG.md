@@ -58,6 +58,19 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   `gr2 checkout` again finishes the rest. The remote is said not to serve the pin only when git's words say it refused
   or lacks it; any other failed fetch says the remote could not be asked, with git's words.
 
+- **`gr2 push` no longer sends a root that pins a member at a commit no remote holds.** After `gr2 promote`, the new
+  pin is only in the member's checkout until push sends it. When that checkout was removed,
+  push used to skip the member and send the root anyway, and nobody could check it out; a folder it could not read
+  was skipped the same way on Python 3.14 (on 3.13 push stopped with a traceback), and a clone an older
+  `gr2 checkout` left with no files was refused with a false reason ("the member remote moved"). A clone with no
+  index that still holds its pin is sent as before. Now such a member is skipped only when a remote of the root, as this clone last fetched it,
+  records that pin; otherwise push refuses at exit 3, names the member, says whether the member's own remote serves the
+  pin as `gr2 checkout` asks for it (a clone, then a fetch of the pin by its id; git's words when that fetch fails),
+  and sends nothing. It says the remote does not serve the pin only when git's words say the remote refused the id
+  or does not have it; a fetch cut short (the time limit, a lost connection) is said as could not be asked. A member whose `.git` git does not read as its own is treated the same way, rather than read
+  from the root's repository, where push used to say "the member remote moved". A root that already went out pinning
+  such a commit is not mended.
+
 - **`gr pr create` opens PRs for the branch you are on, not for every branch
   some repo happens to sit on.** It used to open one PR per branch group under
   the single `-t` title, so a repo (the manifest included) parked on an old

@@ -50,7 +50,7 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
-- **`gr2` store status, check, push, materialize, init and footprint refuse a grip.toml that does not parse in one line.** A hand edit that leaves a quote open used to end in a Python traceback; each verb now names the file (or `grip.toml at HEAD`), gives the reader's words with the line, says nothing was done, and exits 2 before it writes anything.
+- **`gr2` store status, check, push, materialize, init and footprint refuse a grip.toml they cannot read in one line.** A hand edit that leaves a quote open, or a file saved in another encoding than UTF-8 (Latin-1, UTF-16), used to end in a Python traceback; each verb now names the file (or `grip.toml at HEAD`), says what is wrong with it, says nothing was done, and exits 2 before it writes anything. `gr2 store status` and `gr2 store init` do the same for a grip.toml you may not read, and `gr2 status` for one saved in Latin-1. `gr2 store init` in a folder with such a grip.toml used to write a new one in its place, without your mode, sets and tables, and said nothing; it now leaves your file as it is.
 - **`gr2` status on a root with a commit lists its shared rows from the members in grip.toml there, at their paths.**
 - **`gr2` workspace status and sync on a root with a commit read the same members as status: sync no longer clones a repository the old workspace spec names but the root never took.**
 - **`gr2` plan and apply on a root with a commit read the same members as status: apply no longer clones a repository the old workspace spec names but the root never took.**

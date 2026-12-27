@@ -370,8 +370,7 @@ BETA_GRIP_KEYS = ("staged", "overlay", "nested", "files", "hooks", "target", "de
 def _grip_document(root: Path) -> dict:
     path = root / "grip.toml"
     if path.exists():
-        with path.open("rb") as handle:
-            return _parsed_grip_toml(handle.read(), next_steps._shown(str(path)))
+        return _parsed_grip_toml(_grip_toml_bytes(path), next_steps._shown(str(path)))
     # A root remote need not carry member objects.  Read the canonical spec
     # directly so materialize can populate those members before checkout.
     # ⚠ AND A ROOT WITH NEITHER IS A REFUSAL, NOT AN EXIT 1 (measured 2026-09-28). Asking
@@ -383,6 +382,16 @@ def _grip_document(root: Path) -> dict:
     if spec.returncode:
         raise NativeStoreRefusal(_no_spec_message(root), 5)
     return _parsed_grip_toml(spec.stdout, "grip.toml at HEAD")
+
+
+def _grip_toml_bytes(path: Path) -> bytes:
+    """The bytes of a grip.toml the shared reader then reads. A file this user may not read (mode 000) refuses at exit 2
+    with its reason, as a broken one does, rather than as a traceback."""
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise GripTomlUnreadable(f"{next_steps._shown(str(path))} cannot be read ({exc.strerror}); nothing was done",
+                                 2) from exc
 
 
 def _parsed_grip_toml(text: str | bytes, where: str) -> dict:
@@ -803,7 +812,7 @@ def _existing_document(root: Path) -> dict:
     path = root / "grip.toml"
     if not path.is_file():
         return {}
-    return _parsed_grip_toml(path.read_bytes(), next_steps._shown(str(path)))
+    return _parsed_grip_toml(_grip_toml_bytes(path), next_steps._shown(str(path)))
 
 
 def _is_table_array(value: object) -> bool:

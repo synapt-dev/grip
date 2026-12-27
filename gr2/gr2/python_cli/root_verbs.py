@@ -136,7 +136,7 @@ def inside_member(root: Path) -> str:
         return "refuse"
     try:
         value = tomllib.loads(doc_path.read_text(encoding="utf-8")).get("inside_member", "refuse")
-    except tomllib.TOMLDecodeError as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:  # a file saved in Latin-1 is unreadable too
         raise RootVerbRefusal(f"grip.toml at {root} cannot be read: {exc}", 2) from exc
     if value not in INSIDE_MEMBER_VALUES:
         raise RootVerbRefusal(

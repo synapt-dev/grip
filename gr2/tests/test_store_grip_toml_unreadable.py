@@ -11,6 +11,8 @@ Each row names what must make it go red:
   * the push reads HEAD's copy only on the shadow road               -> U5
   * the bytes are decoded outside the reader's refusal              -> U4
   * the writer's readers of the disk copy take an unreadable one as empty, or init reads it after `git init` -> U6
+  * the file is opened outside the reader's refusal (a mode-000 file, not as root) -> U7
+  * the root's `inside_member` read leaves the decode outside its refusal -> U8
 """
 from __future__ import annotations
 
@@ -170,3 +172,32 @@ def test_u6_store_init_beside_a_hand_written_grip_toml_that_does_not_read_keeps_
     assert str(root / "grip.toml") in result.stderr and "nothing was done" in result.stderr, result.stderr
     assert (root / "grip.toml").read_bytes() == before
     assert not (root / ".git").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+@pytest.mark.parametrize("verb", [["store", "status"], ["store", "init"]], ids=lambda v: " ".join(v))
+def test_u7_a_grip_toml_this_user_may_not_read_is_refused_in_one_line_and_nothing_is_written(tmp_path, verb):
+    root = _root(tmp_path)
+    before = _state(tmp_path)
+    (root / "grip.toml").chmod(0)
+    try:
+        result = gr2(root, *verb)
+    finally:
+        (root / "grip.toml").chmod(0o644)
+    assert result.returncode == 2, f"{result.returncode}\n{result.stdout}\n{result.stderr}"
+    out = result.stderr.strip()
+    assert "Traceback" not in result.stderr + result.stdout, out
+    assert len(out.splitlines()) == 1, out
+    assert str(root / "grip.toml") in out and "cannot be read" in out and "nothing was done" in out, out
+    assert _state(tmp_path) == before
+
+
+def test_u8_a_root_verb_beside_a_grip_toml_saved_in_latin_1_is_refused_in_one_line(tmp_path):
+    root = _root(tmp_path)
+    (root / "grip.toml").write_bytes((root / "grip.toml").read_bytes() + "# caf\u00e9\n".encode("latin-1"))
+    before = _state(tmp_path)
+    result = gr2(root, "status")
+    assert result.returncode == 2, f"{result.returncode}\n{result.stdout}\n{result.stderr}"
+    assert "Traceback" not in result.stderr + result.stdout, result.stderr
+    assert f"grip.toml at {root} cannot be read" in result.stderr, result.stderr
+    assert _state(tmp_path) == before

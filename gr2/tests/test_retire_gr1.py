@@ -1,4 +1,4 @@
-"""`gr2 workspace retire-gr1` ends coexistence: it moves .gitgrip aside so `gr` resolves to gr2.
+"""`gr2 workspace retire-gr1` ends coexistence: it moves .gitgrip aside, and in this folder you use gr2.
 
 The verb moves, never deletes; prints the one command that undoes the move; and refuses
 when the move would break gr1 spawn (agents.toml or spawn dir present) unless told.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -135,3 +136,14 @@ def test_second_run_on_a_retired_workspace_says_so_not_run_migrate(coexisting: P
     assert result.exit_code == 1
     assert "already" in result.stderr and "gr2-only" in result.stderr
     assert "run `gr2 workspace migrate-gr1`" not in result.stderr
+
+
+def test_output_and_help_do_not_claim_gr_now_runs_gr2(coexisting: Path) -> None:
+    """Where `gr` is the gr1 program, `gr status` after the move answers that this is not a gitgrip workspace; the
+    verb says what it did and what to type, not that `gr` became gr2."""
+    result = _run(coexisting)
+    assert result.exit_code == 0, result.output
+    assert "In this folder, use gr2." in result.stdout
+    help_text = runner.invoke(app, ["workspace", "retire-gr1", "--help"]).stdout
+    for text in (" ".join(result.stdout.split()), " ".join(re.sub("[│╭╮╰╯─]", " ", help_text).split())):
+        assert "resolves to gr2" not in text and "`gr`" not in text, text

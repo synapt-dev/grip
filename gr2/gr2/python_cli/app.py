@@ -2184,7 +2184,7 @@ def workspace_retire_gr1(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
-    """End coexistence: move .gitgrip aside (never deleted) so `gr` resolves to gr2."""
+    """End coexistence: move .gitgrip aside (never deleted); in this folder, use gr2."""
     workspace_root = _resolve_workspace_root(workspace_root)
     try:
         payload = migration.retire_gr1_workspace(workspace_root, break_gr1_spawn=break_gr1_spawn)
@@ -2194,7 +2194,7 @@ def workspace_retire_gr1(
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
-        typer.echo(f"Moved {workspace_root / '.gitgrip'} to {payload['retired_to']}; `gr` now resolves to gr2 here.")
+        typer.echo(f"Moved {workspace_root / '.gitgrip'} to {payload['retired_to']}. In this folder, use gr2.")
         typer.echo(f"To undo: {payload['undo']}")
 
 

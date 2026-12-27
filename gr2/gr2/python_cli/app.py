@@ -1984,7 +1984,8 @@ def workspace_materialize(
 ) -> None:
     """Read workspace_spec.toml and apply the current workspace materialization plan."""
     workspace_root = _resolve_workspace_root(workspace_root)
-    payload = spec_apply.apply_plan(workspace_root, yes=yes, manual_hooks=manual_hooks)
+    payload = spec_apply.apply_plan(workspace_root, yes=yes, manual_hooks=manual_hooks,
+                                   verb="workspace materialize")
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:

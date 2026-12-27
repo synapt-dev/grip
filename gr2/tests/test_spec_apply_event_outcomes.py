@@ -23,7 +23,7 @@ def test_sink_failure_cannot_replace_materialization_outcome(
         reason="missing",
         details={},
     )
-    monkeypatch.setattr(spec_apply, "build_plan", lambda _root: (spec, [operation]))
+    monkeypatch.setattr(spec_apply, "build_plan", lambda _root, _verb: (spec, [operation]))
     # apply_plan routes both clone sites through clone_exec.clone_and_pin,
     # imported function-locally because clone_exec imports spec_apply at module
     # scope -- so the seam to patch is the DEFINING module, not this one.

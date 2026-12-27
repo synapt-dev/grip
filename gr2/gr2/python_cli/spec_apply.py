@@ -485,7 +485,7 @@ def render_validation(issues: list[ValidationIssue]) -> str:
     return "\n".join(lines)
 
 
-def build_plan(workspace_root: Path) -> tuple[dict[str, object], list[PlanOperation]]:
+def build_plan(workspace_root: Path, verb: str = "plan") -> tuple[dict[str, object], list[PlanOperation]]:
     issues = validate_spec(workspace_root)
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
@@ -501,10 +501,17 @@ def build_plan(workspace_root: Path) -> tuple[dict[str, object], list[PlanOperat
         print(message, file=sys.stderr)
         raise SystemExit(1)
 
-    spec = load_workspace_spec_doc(workspace_root)
+    # On a moved root the shared repositories are grip.toml's members at HEAD, asked once per command; the spec's own
+    # rows stay after them in `spec`, so a unit still finds its repository by name.
+    from .syncops import _root_repos
+
+    own = load_workspace_spec_doc(workspace_root)
+    spec, shared_repos = _root_repos(workspace_root, own, workspace_spec_path(workspace_root), verb)
+    if spec is not own:
+        spec["own_repos"] = own.get("repos", [])  # for the pending pass in `apply_plan`, from this one read
     operations: list[PlanOperation] = []
 
-    for repo in spec.get("repos", []):
+    for repo in shared_repos:
         repo_name = str(repo["name"])
         repo_path = workspace_root / str(repo["path"])
         cache_path = repo_cache_path(workspace_root, repo_name)
@@ -619,8 +626,8 @@ def _emit_projected(workspace_root: Path, repo: str, projection: dict[str, objec
     )
 
 
-def apply_plan(workspace_root: Path, *, yes: bool, manual_hooks: bool = False) -> dict[str, object]:
-    spec, operations = build_plan(workspace_root)
+def apply_plan(workspace_root: Path, *, yes: bool, manual_hooks: bool = False, verb: str = "apply") -> dict[str, object]:
+    spec, operations = build_plan(workspace_root, verb)
     if len(operations) > 3 and not yes:
         # The refusal carries the plan it is refusing: a stranger without
         # --yes saw only the operation count and had to guess what would run.
@@ -740,11 +747,13 @@ def apply_plan(workspace_root: Path, *, yes: bool, manual_hooks: bool = False) -
     # once here — first-materialize semantics preserved, never rm -rf. A
     # clone op in THIS run already consumed its marker (the gate consumes it
     # on the bound hook pass), so only still-pending members are served.
+    # The spec's own rows, not a moved root's members: a marker this pass skips today stays skipped, no hook starts.
+    own_repos = spec.get("own_repos", spec.get("repos", []))
     for member_key in pending_members(workspace_root):
         # the pending key is the member's declared PATH; the spec names repos
         # by name — resolve path -> spec row, then use the row's own name.
         repo_spec = next(
-            (r for r in spec.get("repos", []) if keys.member_path_key(r.get("path", "")) == keys.member_path_key(member_key)),
+            (r for r in own_repos if keys.member_path_key(r.get("path", "")) == keys.member_path_key(member_key)),
             None,
         )
         if repo_spec is None:

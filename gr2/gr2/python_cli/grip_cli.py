@@ -2590,7 +2590,8 @@ def _refuse_unrecorded_pins(root: Path, pins: dict[str, str], base: str, mode: s
 
 @_refuses_moved_workspace
 def _native_store_commit(
-    root: Path, message: str, layered: list[str] | None = None, allow_rewind: bool = False
+    root: Path, message: str, layered: list[str] | None = None, allow_rewind: bool = False,
+    notes: list[str] | None = None, judged_elsewhere: list[str] | None = None,
 ) -> bool:
     """Record the pins; True when a root commit was made, False when there was nothing to record.
 
@@ -2598,6 +2599,9 @@ def _native_store_commit(
     layer in the record a commit made: STATE, not this commit's delta. A layer an earlier commit wrote and this one
     keeps is named again, because the operator's question is "is my work recorded?" (the verb must say so, or an
     operator reads it as origin-only).
+
+    `notes`, when given, receives the lines of `_public_work_note` once the commit is made: they are about this
+    commit's NEW layers only, and the commit is the same with or without them.
     """
     _refuse_beta(root)
     full = _workspace_mode(_grip_document(root)) == "full"
@@ -2715,6 +2719,15 @@ def _native_store_commit(
         raise RuntimeError(staged.stderr.strip() or "git diff --cached failed")
     if layered is not None:
         layered.extend(m["name"] for m in changed if m["name"] in layers_by_member)
+    # A NEW layer is one whose blob HEAD does not hold at its path: a layer an earlier commit wrote and this one keeps
+    # was judged when it was written, so the note below speaks only of what this commit adds.
+    new_layers = {}
+    for m in changed:
+        if m["name"] in layers_by_member:
+            path = f"{FIELDS_DIR}/{m['name']}/layers/{m['pin']}"
+            staged_blob = _store_git(root, "rev-parse", f":{path}").stdout.strip()
+            if _store_git(root, "rev-parse", "--verify", "-q", f"HEAD:{path}", check=False).stdout.strip() != staged_blob:
+                new_layers[m["name"]] = path
     # `--no-verify`: this verb has just run the same checks the pre-commit hook runs (coverage and the
     # pin write above), so the hook would repeat a network fetch per member for no new answer.
     # A detached root (`store checkout <rev>` leaves one) names no branch, so it has no shadow to read or move: the
@@ -2725,7 +2738,117 @@ def _native_store_commit(
     _store_git(root, *_commit_identity_args(root), "commit", "--no-verify", "-m", message)
     if branch:
         _name_shadow(root, shadow_was)
+    if notes is not None and new_layers:
+        carried = [m for m in changed if m["name"] in layers_by_member]
+        notes.extend(_public_work_note(root, new_layers, carried, members,
+                                       None if judged_elsewhere is None else set(judged_elsewhere)))
     return True
+
+
+def _public_work_note(root: Path, new_layers: dict[str, str], carried: list[dict[str, str]],
+                      members: list[dict[str, str]], judged_elsewhere: set[str] | None) -> list[str]:
+    """The lines store commit prints (stderr, after the commit) when the commit it just made added a member's unpushed
+    work (a layer) that a remote of the workspace would receive undeclared: judged by the push's own rule
+    (`store_visibility.undeclared_work`), for every remote and every push URL. The commit is never refused for it
+    (the design: no default-path step for security). `judged_elsewhere` holds addresses a caller judges itself (store
+    push --snapshot refuses at its own target), so the same fault is not told twice; given, the commit is on its way to
+    origin, so taking it back is not offered."""
+    from .read_review import _redact
+
+    could_not = ["note: this commit carries a member's unpushed work, and whether a remote of this workspace reads "
+                 "public could not be checked"]
+    listed = _store_git(root, "remote", check=False)
+    if listed.returncode:
+        return could_not
+    flagged: list[tuple[str, str]] = []
+    try:
+        for remote in listed.stdout.split():
+            urls = _store_git(root, "remote", "get-url", "--push", "--all", remote, check=False)
+            if urls.returncode:
+                return could_not
+            for url in urls.stdout.splitlines():
+                if url in (judged_elsewhere or ()):
+                    continue
+                undeclared = store_visibility.undeclared_work(root, ["HEAD"], url, "HEAD")
+                if any(path in undeclared for path in new_layers.values()):
+                    flagged.append((remote, url))
+        taken_back = (_commits_to_take_back(root, [url for _remote, url in flagged])
+                      if flagged and judged_elsewhere is None else None)
+    except (RuntimeError, grip_mod.GripCorruptError):
+        return could_not
+    if not flagged:
+        return []
+    who = " and ".join(new_layers)
+    where = ", ".join(f"{remote} ({_redact(url)})" for remote, url in flagged)
+    store_push = any(remote == "origin" for remote, _url in flagged)
+    lines = [f"note: {who}'s unpushed work now lies in this workspace's history, and the remote {where} reads "
+             f"public: no declaration in grip.toml names it. A plain git push would send that work there"
+             + (", and gr2 store push will refuse it." if store_push else ".")]
+    addresses = {store_visibility.identity(url): url for _remote, url in flagged}
+    store_table = _grip_document(root).get("store")
+    if len(addresses) > 1:
+        lines.append("A declaration names one address, and more than one of these reads public, so declaring cannot "
+                     "cover them all.")
+    elif isinstance(store_table, dict) and "origin" in store_table:
+        lines.append(f"grip.toml already declares {_redact(str(store_table['origin']))}; a declaration names one "
+                     f"address, so this one cannot be declared beside it.")
+    else:
+        url = next(iter(addresses.values()))
+        plain = _without_userinfo(url)
+        if store_visibility.identity(plain) != store_visibility.identity(url):
+            lines.append("This address carries a credential, and a declaration would write it into grip.toml, which "
+                         "this workspace commits; take the credential out of the remote's address first.")
+        else:
+            lines.append(f"If everyone who can read {plain} may read {who}, declare it in grip.toml (gr2 does not "
+                         f"check the host; the lines are your claim):")
+            if not isinstance(store_table, dict):
+                lines.append("  [store]")
+            lines += ['  visibility = "private"', f'  origin = "{plain}"']
+    pushes = [_member_push_advice(root, member, members) for member in carried]
+    pushed = " and ".join(m["name"] for m in carried)
+    if judged_elsewhere is not None:
+        lines.append(f"If not, keep this branch away from {', '.join(dict.fromkeys(r for r, _u in flagged))}: store push "
+                     f"--snapshot sends this commit on to origin, so taking it back is not offered here.")
+    elif taken_back:
+        what = "this commit is" if taken_back == 1 else f"these {taken_back} commits are"
+        lines.append(f"If not, while {what} pushed nowhere: take {'it' if taken_back == 1 else 'them'} back and keep "
+                     f"the files (git -C {shlex.quote(str(root))} reset --soft {shlex.quote(f'HEAD~{taken_back}')}); "
+                     f"push {pushed} ({'; '.join(pushes)}); then commit again.")
+    else:
+        lines.append("If not, this commit stays unpushable by gr2 until the workspace is declared.")
+    lines.append(f"To keep such work out of the next commit, push {pushed} before you commit.")
+    return lines
+
+
+def _without_userinfo(url: str) -> str:
+    scheme, sep, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    return f"{scheme}{sep}{authority.rpartition('@')[2]}{slash}{path}" if sep and "@" in authority else url
+
+
+def _member_push_advice(root: Path, member: dict[str, str], members: list[dict[str, str]]) -> str:
+    """How to push a member to the upstream its record names, which is what the next store commit checks: the remote
+    and branch spelled out, so no git upstream or same-name branch is needed. A record that names no remote and
+    branch gets words, not a command."""
+    remote, separator, branch = member["upstream"].partition("/")
+    if not separator or not remote or not branch:
+        return f"{member['name']}'s record names no remote and branch to push to"
+    path = _native_member_working_root(root, member, _claimed_member_paths(root, members, exclude=member))
+    return f"git -C {shlex.quote(str(path))} push {shlex.quote(remote)} HEAD:{shlex.quote(branch)}"
+
+
+def _commits_to_take_back(root: Path, addresses: list[str]) -> int | None:
+    """How many commits, counted back from HEAD along single-parent commits, must be taken back so that what is left
+    holds no undeclared work for any of `addresses`; None when no such commit is reached (a merge or the first
+    commit is met first), in which case there is no way on short of a declaration."""
+    revision, count = "HEAD", 0
+    while True:
+        parents = _store_git(root, "rev-list", "--parents", "-n", "1", revision).stdout.split()[1:]
+        if len(parents) != 1:
+            return None
+        revision, count = parents[0], count + 1
+        if not any(store_visibility.undeclared_work(root, [revision], url, "HEAD") for url in addresses):
+            return count
 
 
 @_refuses_moved_workspace
@@ -3210,7 +3333,7 @@ def _empty_root_head(root: Path, branch: str, notes: list[str]) -> str | None:
 
 def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, recurse: str = "check",
                        snapshot: bool = False, allow_rewind: list[str] | None = None,
-                       notes: list[str] | None = None) -> dict[str, object]:
+                       notes: list[str] | None = None, commit_notes: list[str] | None = None) -> dict[str, object]:
     """Push only the checked root record. Member publication is a prior verb, or `recurse="on-demand"`.
 
     `recurse` names what the push does with a member pin its upstream does not cover: `check` refuses (exit 3),
@@ -3219,6 +3342,8 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
     `allow_rewind` names members whose pin may move backwards against origin's recorded pin (lease 2); each must be
     a member, and each one taken is named in the result's `rewound`. `notes` (the caller's list, so a refusal keeps
     what was already said) collects side effects worth a line, such as a fetch line added; the result carries them.
+    `commit_notes` receives the --snapshot commit's note (`_public_work_note`) for every address but the ones this push
+    judges itself: its own refusal says the same thing there.
 
     The branch and its shadow ref (section 9, S1) go in ONE `git push --atomic`, always, both naming the branch tip,
     so origin never holds a branch the shadow does not name. `atomic` adds the same-repo members' refs (members whose
@@ -3232,7 +3357,12 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
         if unknown:
             raise NativeStoreRefusal(f"--allow-rewind names {', '.join(unknown)}, which is not a member of this "
                                      f"workspace (members: {', '.join(sorted(known))})", 2)
-    made = _native_store_commit(root, "store push --snapshot") if snapshot else False
+    if snapshot:
+        judged = _store_git(root, "remote", "get-url", "--push", "--all", "origin", check=False).stdout.splitlines()
+        made = _native_store_commit(root, "store push --snapshot", notes=commit_notes,
+                                    judged_elsewhere=[*judged, *([to] if to else [])])
+    else:
+        made = False
     shadow = _shadow_value(root)
     if shadow and shadow != _store_git(root, "rev-parse", "HEAD").stdout.strip():
         # THE FENCE first, so a hand-edited pin gets its own name and not a later reader's: a hand commit whose
@@ -4298,8 +4428,9 @@ def grip_commit_cmd(
     """
     root = _store_root_upward(root, "commit", "git commit")
     layered: list[str] = []
+    notes: list[str] = []
     try:
-        committed = _native_store_commit(root, message, layered, allow_rewind=allow_rewind)
+        committed = _native_store_commit(root, message, layered, allow_rewind=allow_rewind, notes=notes)
     except NativeStoreRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=exc.code)
@@ -4318,6 +4449,8 @@ def grip_commit_cmd(
         typer.echo(STORE_COMMIT_UNCHANGED)
     else:
         _echo_layered(root, layered)
+    for line in notes:
+        typer.echo(line, err=True)
 
 
 @grip_app.command("check")
@@ -4365,17 +4498,20 @@ def grip_push_cmd(
     """Check, then push the root branch and its shadow in one atomic push; --atomic adds same-repo member refs."""
     root = _store_root(root)
     notes: list[str] = []
+    commit_notes: list[str] = []
 
     def say_notes(refused: bool = False) -> None:
         # Under --json a success carries its notes in the payload, so stderr stays empty for a reader that takes stdout
         # and stderr together. A refusal prints no payload, and its own text is already on stderr, so its notes go
         # there too: what the push changed before it was refused (a fetch line added) is never silent.
         if not json_output or refused:
+            for line in commit_notes:
+                typer.echo(line, err=True)
             for note in notes:
                 typer.echo(f"gr2: {note}", err=True)
 
     try:
-        payload = _native_store_push(root, to, atomic, recurse, snapshot, allow_rewind, notes)
+        payload = _native_store_push(root, to, atomic, recurse, snapshot, allow_rewind, notes, commit_notes)
     except NativeStoreRefusal as exc:
         say_notes(refused=True)
         typer.echo(str(exc), err=True)
@@ -4391,6 +4527,9 @@ def grip_push_cmd(
         raise typer.Exit(code=5)
     say_notes()
     if json_output:
+        if commit_notes:
+            # The --snapshot commit's note is one text, its lines kept, ahead of the push's own notes.
+            payload["notes"] = ["\n".join(commit_notes), *payload["notes"]]
         typer.echo(json.dumps(payload))
     else:
         if payload["snapshot"]:
@@ -4639,8 +4778,9 @@ def grip_snapshot_cmd(
     """
     root = _store_root(root)
     layered: list[str] = []
+    notes: list[str] = []
     try:
-        committed = _native_store_commit(root, message, layered, allow_rewind=allow_rewind)
+        committed = _native_store_commit(root, message, layered, allow_rewind=allow_rewind, notes=notes)
     except NativeStoreRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=exc.code)
@@ -4655,6 +4795,8 @@ def grip_snapshot_cmd(
     else:
         typer.echo(f"grip snapshot {root_commit[:12]}")
         _echo_layered(root, layered)
+    for line in notes:
+        typer.echo(line, err=True)
 
 
 @grip_app.command("log", hidden=True)

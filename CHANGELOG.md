@@ -47,8 +47,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   disk than its files (`git clone --separate-git-dir`), so no rename can move the checkout, it is copied into place:
   the files first, links kept as links and modes kept, then its `.git`, which appears last with its index already
   refreshed; a copy that fails or is interrupted leaves the place as it was. A half clone an older gr2 left behind is
-  named by checkout, status, commit, pull and promote ("did not finish (it has no index)") and is not removed: move
-  aside anything of yours in it, remove it, then `gr2 checkout`. A member whose `.git` git cannot read is refused by
+  named by checkout, status, commit, pull and promote and is not removed; the entry below says what to type. A member
+  whose `.git` git cannot read is refused by
   the same verbs, with git's words when it says why ("detected dubious ownership"), rather than answered from the
   root's repository. A member url with a name and a token is shown
   without them when the clone fails. Not covered: a deletion already recorded or pushed is not undone; a member's
@@ -57,6 +57,17 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   staged: the refusal says the member that failed was not checked out and names those already checked out, and
   `gr2 checkout` again finishes the rest. The remote is said not to serve the pin only when git's words say it refused
   or lacks it; any other failed fetch says the remote could not be asked, with git's words.
+
+- **No step `gr2` prints asks a person to remove a member checkout that may hold the only copy of a commit.** A
+  member checkout with no index (a clone that stopped, or an index removed by hand) was refused by checkout, status,
+  commit, pull and promote with "move aside anything of yours in it, remove it, then gr2 checkout again"; after a
+  `gr2 promote` the folder holds the only copy of the new pin, and removing it lost it. The refusal now names the two
+  commands that mend it in place, with the folder's full path: `git -C <folder> reset -q` writes the index and changes
+  no file, then `git -C <folder> checkout-index -a -q` writes back only the files that are missing (it exits 1 when a
+  file there holds a change, which is fine); then the same verb again. A member whose `.git` git cannot read is told
+  to repair it, or to move the folder aside and keep it, never to remove it. `gr2 store materialize` over a folder of
+  files says to move them aside rather than "move or remove". The texts of `gr2 review close`, `gr2 review adopt` and
+  lane materialize are unchanged.
 
 - **`gr2 push` no longer sends a root that pins a member at a commit no remote holds.** After `gr2 promote`, the new
   pin is only in the member's checkout until push sends it. When that checkout was removed,

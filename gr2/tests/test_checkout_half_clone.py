@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -200,18 +201,22 @@ def test_ae5_a_half_clone_left_in_place_is_named_by_every_verb_and_never_committ
     pin = git(d, "rev-parse", f"HEAD:api.griplink/{griplink.PIN}")
     assert griplink._has(api, pin)  # the precondition: it holds the pin, so commit would take its deletions
     head = git(d, "rev-parse", "HEAD")
-    said = "api: its checkout in api.griplink/001.2_pin did not finish (it has no index)"
-    nxt = ". next: move aside anything of yours in it, remove it, then gr2 checkout again"
+    said = ("api: its checkout in api.griplink/001.2_pin has no index (a clone that stopped, or an index removed by "
+            "hand)")
+    cure = (f". next: rebuild it with git -C {shlex.quote(str(api))} reset -q, then put back any missing file with "
+            f"git -C {shlex.quote(str(api))} checkout-index -a -q (neither changes a file that is there; the second "
+            "exits 1 when a file there holds a change of yours, which is fine), then gr2 {} again")
     for verb, call, done in (("checkout", lambda: griplink.checkout(d), "checked out"),
                              ("status", lambda: griplink.status(d), None),
                              ("commit", lambda: griplink.commit(d, "m", stage_all=True), "committed"),
                              ("pull", lambda: griplink.pull(d), "pulled")):
         with pytest.raises(GriplinkRefusal) as exc:
             call()
-        want = said + (f"; nothing was {done}" if done else "") + nxt
+        want = said + (f"; nothing was {done}" if done else "") + cure.replace("{}", verb)
         assert exc.value.code == 3 and str(exc.value) == want, (verb, str(exc.value))
     assert git(d, "rev-parse", "HEAD") == head and not (api / "src").exists()
-    shutil.rmtree(api)  # the step the text names
+    git(api, "reset", "-q")  # the steps the text names
+    git(api, "checkout-index", "-a", "-q")
     griplink.checkout(d)
     assert git(api, "rev-parse", "HEAD") == pin and git(api, "status", "--porcelain") == ""
 
@@ -308,7 +313,8 @@ def test_a_member_git_cannot_read_is_refused_never_answered_from_the_root(world)
     head = git(ws, "rev-parse", "HEAD")
     said = ("api: api.griplink/001.2_pin is not read by git as a repository of its own (its .git is damaged or cannot "
             "be read)")
-    nxt = ". next: repair its .git, or move aside anything of yours in it and remove it, then gr2 checkout again"
+    nxt = (". next: repair its .git, then gr2 {} again; if it cannot be repaired, move "
+           f"{shlex.quote(str(api))} aside and keep it, since it may hold commits no remote has")
     for verb, call, done in (("checkout", lambda: griplink.checkout(ws), "checked out"),
                              ("status", lambda: griplink.status(ws), None),
                              ("commit", lambda: griplink.commit(ws, "m", stage_all=True), "committed"),
@@ -316,7 +322,7 @@ def test_a_member_git_cannot_read_is_refused_never_answered_from_the_root(world)
                              ("promote", lambda: griplink.promote(ws, "api"), "promoted")):
         with pytest.raises(GriplinkRefusal) as exc:
             call()
-        want = said + (f"; nothing was {done}" if done else "") + nxt
+        want = said + (f"; nothing was {done}" if done else "") + nxt.replace("{}", verb)
         assert exc.value.code == 3 and str(exc.value) == want, (verb, str(exc.value))
     assert git(ws, "rev-parse", "HEAD") == head
 
@@ -410,8 +416,9 @@ def test_git_words_for_a_member_git_will_not_read_are_in_the_refusal(world, monk
             "api: api.griplink/001.2_pin is not read by git as a repository of its own (fatal: detected dubious "
             "ownership in repository at "), (verb, said)
         assert "safe.directory" in said and "damaged" not in said, (verb, said)
-        assert said.endswith((f"; nothing was {done}" if done else "") + ". next: fix what git names, or move aside "
-                             "anything of yours in it and remove it, then gr2 checkout again"), (verb, said)
+        assert said.endswith((f"; nothing was {done}" if done else "") + f". next: fix what git names, then gr2 {verb} "
+                             f"again; if it cannot be repaired, move {shlex.quote(str(api))} aside and keep it, since "
+                             "it may hold commits no remote has"), (verb, said)
     assert git(ws, "rev-parse", "HEAD") == head
 
 

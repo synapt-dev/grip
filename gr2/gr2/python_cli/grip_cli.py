@@ -3786,7 +3786,7 @@ def _native_store_materialize(root: Path) -> list[dict[str, str]]:
                 except OSError as exc:
                     raise NativeStoreRefusal(
                         f"{member['name']} path {path} is not an empty checkout placeholder; "
-                        f"materialize will not clear it -- move or remove what is there",
+                        f"materialize will not clear it; move what is there aside, then run materialize again",
                         3,
                     ) from exc
             result = gitops.clone("--", member["remote"], str(path))

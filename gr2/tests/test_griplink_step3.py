@@ -573,7 +573,8 @@ def test_checkout_of_a_member_its_url_cannot_clone_refuses_naming_the_member(wor
     with pytest.raises(GriplinkRefusal) as exc:
         griplink.checkout(d)
     said = str(exc.value)
-    head, tail = f"api: cannot clone it from {url}: ", "; next: check the url in .gitmodules, then gr2 checkout again"
+    head, tail = f"api: cannot clone it from {url}: ", "; api was not checked out. next: check the url in .gitmodules, " \
+        "then gr2 checkout again"
     assert exc.value.code == 3 and said.startswith(head) and said.endswith(tail), said
     # git's own reason sits between them; its wording varies by git version, so only its presence is asserted
     assert said[len(head):-len(tail)].strip(), said

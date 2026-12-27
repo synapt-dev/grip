@@ -147,6 +147,23 @@ def inside_member(root: Path) -> str:
 REFUSE_IN_MEMBER = ("add", "commit", "push")  # the verbs git also has inside a member (cut 2, issue A)
 
 
+def shadow_left_behind(start: Path | None = None) -> Path | None:
+    """The store root `gr2 push` would leave a shadow behind at, or None: the git checkout holding `start` is a store
+    root that keeps its own .grip/workspace_spec.toml, and its branch has a shadow. find() gives None there, so the
+    one-repository push would send the branch alone; `gr2 store push` sends both."""
+    from .grip_cli import _shadow_value
+    from .layout import grip_dir
+
+    start = (start or Path.cwd()).resolve()
+    top = gitops.run(start, "rev-parse", "--show-toplevel")
+    if top.returncode:
+        return None
+    here = Path(top.stdout.strip()).resolve()
+    if not (_is_store_root(here) and (grip_dir(here) / "workspace_spec.toml").is_file()):
+        return None
+    return here if _shadow_value(here) else None
+
+
 def resolve(verb: str, git_word: str, start: Path | None = None) -> Root | None:
     """The root a top-level verb acts on, or None when no root is above (the caller keeps its one-repo form). Inside
     a member checkout, add, commit and push refuse unless the store says inside_member = "root"; every other root

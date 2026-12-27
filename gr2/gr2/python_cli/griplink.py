@@ -33,7 +33,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from . import declared_sets, gitops
+from . import declared_sets, gitops, next_steps
 from .clone_exec import IncompleteRemoval, rmtree_or_refuse
 
 NS = "refs/dev.synapt.grip"
@@ -523,24 +523,26 @@ def _same_folder(a, b) -> bool:
         return False
 
 
-def _refuse_unfinished(m: str, mrepo: Path, done: str | None) -> None:
+def _refuse_unfinished(m: str, mrepo: Path, done: str | None, verb: str) -> None:
     """Refuses, rc 3, member m's checkout when _unfinished names it, so no verb reads it as work: `done` names what
     was not done ("committed"); status, which writes nothing, passes None. When git failed to answer, its words are
-    in the refusal."""
+    in the refusal. No step it names removes the folder: it may hold the only copy of a commit (a pin promoted there
+    and not pushed). An index is rebuilt in place, and files that are there are left as they are."""
     state, said = _member_state(mrepo)
     if state is None:
         return
     nothing = f"; nothing was {done}" if done else ""
     if state == UNFINISHED:
-        raise GriplinkRefusal(f"{m}: its checkout in {m}.griplink/{PIN} did not finish (it has no index){nothing}. "
-                              "next: move aside anything of yours in it, remove it, then gr2 checkout again", 3)
-    if said:
-        raise GriplinkRefusal(f"{m}: {m}.griplink/{PIN} is not read by git as a repository of its own ({said})"
-                              f"{nothing}. next: fix what git names, or move aside anything of yours in it and remove "
-                              "it, then gr2 checkout again", 3)
-    raise GriplinkRefusal(f"{m}: {m}.griplink/{PIN} is not read by git as a repository of its own (its .git is damaged "
-                          f"or cannot be read){nothing}. next: repair its .git, or move aside anything of yours in it "
-                          "and remove it, then gr2 checkout again", 3)
+        raise GriplinkRefusal(f"{m}: its checkout in {m}.griplink/{PIN} has no index (a clone that stopped, or an index "
+                              f"removed by hand){nothing}. next: rebuild it with git -C {next_steps._shown(str(mrepo))} "
+                              f"reset -q, then put back any missing file with git -C {next_steps._shown(str(mrepo))} "
+                              "checkout-index -a -q (neither changes a file that is there; the second exits 1 when a "
+                              f"file there holds a change of yours, which is fine), then gr2 {shlex.quote(verb)} again", 3)
+    fix = "fix what git names" if said else "repair its .git"
+    why = said or "its .git is damaged or cannot be read"
+    raise GriplinkRefusal(f"{m}: {m}.griplink/{PIN} is not read by git as a repository of its own ({why}){nothing}. "
+                          f"next: {fix}, then gr2 {shlex.quote(verb)} again; if it cannot be repaired, move "
+                          f"{next_steps._shown(str(mrepo))} aside and keep it, since it may hold commits no remote has", 3)
 
 
 def _pins_held(root: Path, done: str, verb: str) -> None:
@@ -550,7 +552,7 @@ def _pins_held(root: Path, done: str, verb: str) -> None:
     for m, s in _links(root, _git(root, "write-tree")).items():
         pin = _ls_tree(root, s)[PIN][2]
         if (member_dir(root, m) / ".git").exists():
-            _refuse_unfinished(m, member_dir(root, m), done)
+            _refuse_unfinished(m, member_dir(root, m), done, verb)
         if (member_dir(root, m) / ".git").exists() and not _has(member_dir(root, m), pin + "^{commit}"):
             raise GriplinkRefusal(f"{m}: its checkout does not hold its recorded pin {pin[:12]}; nothing was {done}. "
                                   f"next: fetch {pin[:12]} into {m} from where it was made, or move the pin, then "
@@ -605,7 +607,7 @@ def status(root: Path) -> dict:
     (_refuse_unfinished): its staged deletions are no change of the person's."""
     for m in _links(root, _git(root, "write-tree")):
         if (member_dir(root, m) / ".git").exists():
-            _refuse_unfinished(m, member_dir(root, m), None)
+            _refuse_unfinished(m, member_dir(root, m), None, "status")
     now = {p: _follow(root, v) for p, v in _stook_fields(root).items()}
     then = _fields(root, _tree_of(root, "HEAD"))
     moved = sorted(_show(p) for p in set(now) | set(then) if now.get(p) != then.get(p))
@@ -827,7 +829,7 @@ def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple
             raise GriplinkRefusal(f"{m}: {where} holds files but no checkout; nothing was checked out. "
                                   f"next: move them aside{hidden}, then gr2 checkout again", 3)
         if (mrepo / ".git").exists():
-            _refuse_unfinished(m, mrepo, "checked out")
+            _refuse_unfinished(m, mrepo, "checked out", "checkout")
             raw = gitops.out_bytes(mrepo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
             entries = [e for e in raw.decode("utf-8", "surrogateescape").split("\0") if len(e) > 3 and e[2] == " "]
             dirty = [e[3:] for e in entries if not e.startswith("??") and not _is_the_change(mrepo, e[3:], overlay, deleted)
@@ -1867,13 +1869,13 @@ def promote(root: Path, m: str) -> dict:
     if not (mrepo / ".git").exists():
         raise GriplinkRefusal(f"{m}: not checked out; nothing was promoted. next: gr2 checkout, then promote again", 3)
     if _unfinished(mrepo) == NOT_ITS_OWN:  # else git answers the pin check below from the root's repository
-        _refuse_unfinished(m, mrepo, "promoted")
+        _refuse_unfinished(m, mrepo, "promoted", "promote")
     e = _ls_tree(root, links[m])
     pin = e[PIN][2]
     if not _has(mrepo, pin + "^{commit}"):  # before uncommitted(), which diffs against the pin
         raise GriplinkRefusal(f"{m}: its checkout does not hold the pin {pin[:12]}; nothing was promoted. next: fetch "
                               "in the member, then promote again", 3)
-    _refuse_unfinished(m, mrepo, "promoted")  # a clone that holds its pin and stopped before its files
+    _refuse_unfinished(m, mrepo, "promoted", "promote")  # a clone that holds its pin and stopped before its files
     if m in status(root)["moved"] or m in uncommitted(root):
         raise GriplinkRefusal(f"{m}: its change is not all in a commit yet; nothing was promoted. next: gr2 commit -a, "
                               "then promote again", 3)

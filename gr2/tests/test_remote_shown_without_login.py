@@ -37,7 +37,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from gr2.python_cli import app, clone_exec, gitops, grip, grip_cli, griplink, review, sync_wait
+from gr2.python_cli import (app, clone_exec, gitops, grip, grip_cli, griplink, review, review_rebind, root_verbs,
+                            spec_apply, sync_wait)
 from tests.review_ref_helper import REVIEW_REF_PREFIX
 from tests.test_review_publish_all import build
 from tests.test_store_git_native_smoke import configure_identity, git, gr2  # noqa: F401
@@ -163,7 +164,95 @@ def _publish_line(tmp_path):
     return lambda: app._publish_lines(receipt)
 
 
+def _rebind(tmp_path, monkeypatch, *, listed: str | None):
+    """A rebind of a frozen range whose origin carries a login. ls-remote is stood in: `listed` is what it answers."""
+    clone, frozen = tmp_path / "clone", tmp_path / "frozen"
+    subprocess.run(["git", "init", "-q", "-b", "feat", str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", ADDRESS], check=True)
+    monkeypatch.setattr(review_rebind.gitops, "ls_remote_oid", lambda out, ref: listed)
+    real = review_rebind._git
+    monkeypatch.setattr(review_rebind, "_git", lambda repo, *a, **kw: types.SimpleNamespace(
+        stdout="", stderr="", returncode=0) if a[0] == "ls-remote" else real(repo, *a, **kw))
+    monkeypatch.setattr(review_rebind, "_frozen_intended_ref", lambda d: "refs/heads/feat" if listed else None)
+    monkeypatch.setattr(review_rebind, "_require_frozen_dir", lambda d: None)
+    monkeypatch.setattr(review_rebind, "_frozen_base", lambda d: "a" * 40)
+    frozen.mkdir()
+    return lambda: review_rebind.rebind(frozen, clone, "dev", tmp_path / "out")
+
+
+def _rebind_listing(tmp_path, monkeypatch, rows: str):
+    monkeypatch.setattr(review_rebind, "_git", lambda repo, *a, **kw: types.SimpleNamespace(stdout=rows))
+    return lambda: review_rebind._remote_oid(tmp_path, ADDRESS, "refs/heads/dev")
+
+
+def _staged_on_another_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr(clone_exec, "_git_clone", lambda *a, **kw: None)
+    monkeypatch.setattr(clone_exec, "verify_clone_isolation", lambda *a, **kw: None)
+    monkeypatch.setattr(gitops, "current_branch", lambda repo: "other")
+    return lambda: clone_exec._stage_and_publish(tmp_path / "ws" / "x", workspace_root=tmp_path / "ws",
+                                                 repo_url=ADDRESS, branch="main", reference_base=None)
+
+
+def _init_lists_a_checkout(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path / "x")], check=True)
+    subprocess.run(["git", "-C", str(tmp_path / "x"), "remote", "add", "origin", ADDRESS], check=True)
+    return lambda: print(CliRunner().invoke(app.app, ["workspace", "init", str(tmp_path)]).output)
+
+
+def _init_lists_a_declared_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "_declared_workspace_topology",
+                        lambda root: ("ws", [{"name": "x", "path": "x", "url": ADDRESS}]))
+    return lambda: app.workspace_init_from_topology(tmp_path, default_unit="default", json_output=False)
+
+
+def _root_repo(tmp_path) -> Path:
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path / "root")], check=True)
+    return tmp_path / "root"
+
+
+def _names_fetched_from_an_address(tmp_path):
+    root = root_verbs.Root(_root_repo(tmp_path), root_verbs.GRIPLINK, False, None)
+    return lambda: root_verbs.fetch_names(root, "pull", ADDRESS)
+
+
+def _pin_member_cannot_be_cloned(tmp_path, monkeypatch):
+    root = _root_repo(tmp_path)
+    monkeypatch.setattr(griplink, "_git", lambda root, *a: _missing(tmp_path))
+    return lambda: griplink._pins_readable(root, {"x": ("a" * 40, "HEAD")})
+
+
+def _file_origin_no_path(tmp_path, monkeypatch):
+    def refuse(path):  # url2pathname raises for some addresses on some versions; stood in so the row runs on every one
+        raise OSError("bad")
+    monkeypatch.setattr("urllib.request.url2pathname", refuse)
+    return lambda: review.canonical_source_identity(f"file:///someone:{SECRET}@x/x.git", allow_local=True)
+
+
+def _grip_toml_option_url(tmp_path):
+    (tmp_path / "grip.toml").write_text(f'[[members]]\nname = "x"\npath = "x"\n[members.remotes]\norigin = "-u{ADDRESS}"\n')
+    return lambda: grip_cli._native_members(tmp_path)
+
+
 SITES = {
+    "rebind of a branch already on the origin": lambda t, m: _rebind(t, m, listed="b" * 40),
+    "rebind with no live base": lambda t, m: _rebind(t, m, listed=None),
+    "rebind listing malformed": lambda t, m: _rebind_listing(t, m, "not a row\n"),
+    "rebind listing names a ref twice":
+        lambda t, m: _rebind_listing(t, m, "".join(f"{c * 40}\trefs/heads/dev\n" for c in "ab")),
+    "clone lands on another branch": _staged_on_another_branch,
+    "workspace init lists a checkout": lambda t, m: _init_lists_a_checkout(t),
+    "workspace init lists a declared repo": _init_lists_a_declared_repo,
+    "pull or push from a typed address": lambda t, m: lambda: griplink._require_remote(_root_repo(t), ADDRESS, "pulled", "pull"),
+    "pull from an address with a control character":
+        lambda t, m: lambda: griplink.pull(_root_repo(t), ADDRESS + "\x01"),
+    "names fetched from a typed address": lambda t, m: _names_fetched_from_an_address(t),
+    "pull cannot clone a member": _pin_member_cannot_be_cloned,
+    "grip.toml url read as an option": lambda t, m: _grip_toml_option_url(t),
+    "spec url read as an option": lambda t, m: lambda: spec_apply._refuse_option_urls(
+        {"repos": [{"name": "x", "url": "-u" + ADDRESS}]}),
+    "review file origin that is no path": _file_origin_no_path,
+    "review file origin with an extra slash":
+        lambda t, m: lambda: review.canonical_source_identity(f"file:////someone:{SECRET}@localhost/x.git", allow_local=True),
     "cache seeded from another upstream": lambda t, m: _cache_from_another(t),
     "clone with another origin": lambda t, m: _clone_with_another_origin(t),
     "seed from the cache fails": _seed_fails,

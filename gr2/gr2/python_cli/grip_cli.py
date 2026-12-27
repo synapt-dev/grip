@@ -517,8 +517,9 @@ def _native_members(root: Path, revision: str | None = None) -> list[dict[str, s
         for remote_name, remote_url in remotes.items():
             # A url reaches `clone` and `ls-remote` as the repository, where one starting with '-' is read as an option.
             if isinstance(remote_url, str) and remote_url.startswith("-"):
+                from .read_review import _redact
                 raise NativeStoreRefusal(
-                    f"{item.get('name', 'member')} remote {remote_name} url {remote_url[:60]!r} starts with '-', "
+                    f"{item.get('name', 'member')} remote {remote_name} url {_redact(remote_url)[:60]!r} starts with '-', "
                     f"which git reads as an option",
                     4,
                 )

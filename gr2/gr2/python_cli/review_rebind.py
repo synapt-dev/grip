@@ -33,6 +33,7 @@ from pathlib import Path
 from .clone_exec import IncompleteRemoval, rmtree_or_refuse
 from . import gitops
 from .grip import _range_bytes, _range_text
+from .read_review import _redact
 
 _TARGET_RE = re.compile(r"^target:[^@]*@ ([0-9a-f]{40})", re.MULTILINE)
 _INTENDED_RE = re.compile(r"^repo:.*intended ref: (\S+)", re.MULTILINE)
@@ -171,9 +172,9 @@ def _remote_oid(repo: Path, url: str, ref: str) -> str | None:
     try:
         return gitops.ls_remote_oid(_git(repo, "ls-remote", url, ref).stdout, ref)
     except gitops.LsRemoteMalformed as exc:
-        raise RebindRefused("ls_remote_malformed", f"{url}: {exc}") from None
+        raise RebindRefused("ls_remote_malformed", f"{_redact(url)}: {exc}") from None
     except ValueError as exc:
-        raise RebindRefused("ls_remote_ambiguous", f"{url}: {exc}") from None
+        raise RebindRefused("ls_remote_ambiguous", f"{_redact(url)}: {exc}") from None
 
 
 def _require_frozen_dir(frozen_dir: Path) -> None:
@@ -247,13 +248,13 @@ def rebind(frozen_dir: Path, repo: Path, target_ref: str, out_dir: Path,
         if present:
             raise RebindRefused(
                 "intended_ref_public",
-                f"{intended} is already on {url} at {present[:12]}; a repin would "
+                f"{intended} is already on {_redact(url)} at {present[:12]}; a repin would "
                 "force-push it — pass allow_public_ref for a ratified fix-forward",
             )
 
     live_base = _remote_oid(repo, url, f"refs/heads/{branch}")
     if not live_base:
-        raise RebindRefused("no_live_base", f"cannot ls-remote refs/heads/{branch} from {url}")
+        raise RebindRefused("no_live_base", f"cannot ls-remote refs/heads/{branch} from {_redact(url)}")
 
     if frozen_base == live_base:
         return RebindResult(outcome="base_unchanged")

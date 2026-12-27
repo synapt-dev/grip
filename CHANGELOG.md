@@ -90,8 +90,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   advice line and the member/origin refusal now show `***` where a user or token was; the advice line says so.
 - **gr2 no longer prints the login of a remote address in its other messages.** The clone and lane clone failures,
   the cache and isolation checks, the `store init` disagreement, the review origin refusals, `sync wait`, `gr2 add` at a
-  root and the link url refusal show `***` where a user or token was. git still gets
-  the address whole.
+  root, the link url refusal, `gr2 review rebind`, the member list of `gr2 workspace init`, a pull or push given an
+  address in place of a remote's name, and a pull that cannot clone a member show `***` where a user or token was. git
+  still gets the address whole.
 - **`gr2 review publish --remote`, `review receive` and the `review show` member lines leave out the login too.**
   Their JSON receipts show `***` where a user or token was in the remote. `review show --json` and the pin rows keep
   the address whole, since `review bind --rows-json` reads it back. When a publish is refused because the branch

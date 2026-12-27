@@ -799,8 +799,9 @@ def _stage_and_publish(
         )
         actual_branch = gitops.current_branch(staging)
         if actual_branch != branch:
+            from .read_review import _redact
             raise CloneExecutionError(
-                f"clone of {repo_url} is on branch {actual_branch!r}, not the declared {branch!r}"
+                f"clone of {_redact(repo_url)} is on branch {actual_branch!r}, not the declared {branch!r}"
             )
         # Publication is INSIDE the cleanup boundary. It was outside, so an
         # OSError from the rename kept dest correctly absent but left a fully

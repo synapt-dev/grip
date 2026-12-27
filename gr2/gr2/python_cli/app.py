@@ -1908,6 +1908,8 @@ def workspace_init(
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
+        from .read_review import _redact
+
         lines = [
             "WorkspaceInit",
             f"workspace_root = {workspace_root}",
@@ -1918,7 +1920,7 @@ def workspace_init(
         if superproject is not None:
             lines.append(_superproject_line(superproject))
         lines.append("REPOS")
-        lines.extend(f"- {repo['name']}\t{repo['path']}\t{repo['url'] or '-'}" for repo in repos)
+        lines.extend(f"- {repo['name']}\t{repo['path']}\t{_redact(repo['url'] or '-')}" for repo in repos)
         lines.extend(_bare_note_lines(workspace_root, bare))
         without_url = [repo for repo in repos if not repo["url"]]
         if without_url:
@@ -1958,6 +1960,8 @@ def workspace_init_from_topology(
     if json_output:
         typer.echo(json.dumps(payload, indent=2))
     else:
+        from .read_review import _redact
+
         lines = [
             "WorkspaceInitFromTopology",
             f"workspace_root = {workspace_root}",
@@ -1967,7 +1971,7 @@ def workspace_init_from_topology(
             "source = workspace.toml",
             "REPOS",
         ]
-        lines.extend(f"- {repo['name']}\t{repo['path']}\t{repo['url']}" for repo in repos)
+        lines.extend(f"- {repo['name']}\t{repo['path']}\t{_redact(str(repo['url']))}" for repo in repos)
         typer.echo("\n".join(lines))
 
 

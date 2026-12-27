@@ -154,7 +154,8 @@ def _refuse_option_urls(spec: dict[str, object]) -> dict[str, object]:
     for row in spec.get("repos", []) if isinstance(spec.get("repos"), list) else []:
         url = row.get("url") if isinstance(row, dict) else None
         if isinstance(url, str) and url.lstrip().startswith("-"):
-            raise SystemExit(f"workspace spec repo {row.get('name')!r}: url {url!r} starts with '-', which git reads as an option")
+            from .read_review import _redact
+            raise SystemExit(f"workspace spec repo {row.get('name')!r}: url {_redact(url)!r} starts with '-', which git reads as an option")
         pin = row.get("pin") if isinstance(row, dict) else None
         if isinstance(pin, str) and pin and (not _PIN_SHAPE.fullmatch(pin) or ".." in pin):
             raise SystemExit(f"workspace spec repo {row.get('name')!r}: pin {pin!r} is neither a commit sha nor a ref name")

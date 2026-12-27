@@ -138,7 +138,7 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
             # is refused here, the same on every version.
             if rest.startswith("/"):
                 raise ReviewError(
-                    f"origin {url!r} has an extra slash after file://; "
+                    f"origin {_redact(url)!r} has an extra slash after file://; "
                     "it does not read as a local path."
                 )
             # Imported here, not at module top: urllib.request is one of the slow modules the CLI
@@ -149,7 +149,7 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
                 path = url2pathname("/" + rest.replace("#", "%23").replace("?", "%3F"))
             except OSError as exc:
                 raise ReviewError(
-                    f"origin {url!r} does not read as a local path: {exc}"
+                    f"origin {_redact(url)!r} does not read as a local path: {exc}"
                 ) from exc
         return f"local:{Path(path).resolve()}"
     raise ReviewError(

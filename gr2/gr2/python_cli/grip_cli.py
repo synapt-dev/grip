@@ -2841,14 +2841,32 @@ def _commits_to_take_back(root: Path, addresses: list[str]) -> int | None:
     """How many commits, counted back from HEAD along single-parent commits, must be taken back so that what is left
     holds no undeclared work for any of `addresses`; None when no such commit is reached (a merge or the first
     commit is met first), in which case there is no way on short of a declaration."""
-    revision, count = "HEAD", 0
+    # The judge is asked once per step it makes, not once per commit: each asking reads the whole history below, so
+    # asking at every commit of a long row of layered commits grew with the square of the row.
+    revision = "HEAD"
     while True:
-        parents = _store_git(root, "rev-list", "--parents", "-n", "1", revision).stdout.split()[1:]
-        if len(parents) != 1:
+        held = {p for url in addresses for p in store_visibility.undeclared_work(root, [revision], url, "HEAD")}
+        if not held:
+            return int(_store_git(root, "rev-list", "--count", f"{revision}..HEAD").stdout)
+        # the oldest commit that wrote any of them, in one walk over their folders: the judge holds every layer of a
+        # member or none, so the folder says what the list of files says, and the command line stays one path per
+        # member. Literal: read as a pattern, the folder a[b]/layers names a path ab/layers too. A field-commit's
+        # (<commit>:<entry>) names no path: the commit it names is itself one that wrote. Below the oldest a member a
+        # record names only above it can be held again: ask again.
+        folders = sorted({p.rpartition("/")[0] for p in held if p.startswith(f"{FIELDS_DIR}/")})
+        fields = sorted({p.partition(":")[0] for p in held if not p.startswith(f"{FIELDS_DIR}/")})
+        wrote = _store_git(root, "--literal-pathspecs", "log", "--full-history", "--format=%H", revision, "--",
+                           *folders).stdout.split()[-1:] if folders else []
+        if fields:
+            # on one line the oldest is the common ancestor of them all; off one line a merge joins them, and the check
+            # below meets it
+            wrote = _store_git(root, "merge-base", "--octopus", *wrote, *fields, check=False).stdout.split()
+        if not wrote:
             return None
-        revision, count = parents[0], count + 1
-        if not any(store_visibility.undeclared_work(root, [revision], url, "HEAD") for url in addresses):
-            return count
+        below = _store_git(root, "rev-parse", "--verify", "-q", f"{wrote[-1]}^", check=False).stdout.strip()
+        if not below or _store_git(root, "rev-list", "--min-parents=2", "-n", "1", f"{below}..HEAD").stdout.strip():
+            return None
+        revision = below
 
 
 @_refuses_moved_workspace

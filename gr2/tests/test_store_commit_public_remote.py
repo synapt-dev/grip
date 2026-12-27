@@ -40,16 +40,20 @@ def _member(tmp_path: Path, name: str) -> Path:
     return bare
 
 
-def _store(tmp_path: Path, *remotes: tuple[str, str]) -> Path:
-    """A full-mode store of alpha and beta on branch `work`, one first commit, and the given (name, address) remotes."""
+def _store(tmp_path: Path, *remotes: tuple[str, str], paths: tuple[str, ...] = ("alpha", "beta"),
+           names: dict[str, str] | None = None) -> Path:
+    """A full-mode store of members at `paths`, each named as its path unless `names` names it otherwise, on branch
+    `work`, one first commit, and the given (name, address) remotes."""
     root = tmp_path / "workspace"
     root.mkdir()
-    for name in ("alpha", "beta"):
-        git(root, "clone", "-q", str(_member(tmp_path, name)), name)
-        configure_identity(root / name)
+    for path in paths:
+        git(root, "clone", "-q", str(_member(tmp_path, path)), path)
+        configure_identity(root / path)
     gr2(root, "init")
     configure_identity(root)
     text = (root / "grip.toml").read_text(encoding="utf-8")
+    for path, name in (names or {}).items():
+        text = text.replace(f'name = "{path}"', f'name = "{name}"', 1)
     (root / "grip.toml").write_text('mode = "full"\n' + text, encoding="utf-8")
     gr2(root, "commit", "-m", "first")
     git(root, "switch", "-q", "-c", "work")
@@ -367,7 +371,7 @@ def test_store_push_with_no_layer_to_an_address_urlsplit_cannot_read_reaches_git
     _clean(result)
     assert result.returncode != 0
     assert "visibility" not in result.stderr
-    assert "fatal: unable to access" in result.stderr and "URL rejected" in result.stderr, result.stderr
+    assert "fatal:" in result.stderr, result.stderr   # the rest is curl's own words, which differ by version
 
 
 def test_store_push_with_a_layer_to_an_address_urlsplit_cannot_read_refuses_it(tmp_path):
@@ -448,6 +452,113 @@ def test_an_older_layer_below_a_clean_commit_with_a_new_one_on_top_is_taken_back
     assert gr2(root, "commit", "-m", "clean").stderr == ""   # no new layer: nothing said
     _advance(root, "beta")
     note = gr2(root, "commit", "-m", "beta layered", check=False).stderr
+    assert "reset --soft 'HEAD~3'" in _printed(note, "If not, while")[0]
+
+
+def _layered_row(tmp_path: Path, commits: int) -> tuple[Path, str]:
+    """A store with a public origin whose last `commits` commits each add a layer of alpha."""
+    tmp_path.mkdir()
+    url = _public(_bare(tmp_path))
+    root = _store(tmp_path, ("origin", url))
+    for _ in range(commits):
+        _advance(root, "alpha")
+        gr2(root, "commit", "-m", "save")
+    return root, url
+
+
+def test_the_take_back_search_asks_the_judge_as_often_for_ten_layered_commits_as_for_three(tmp_path, monkeypatch):
+    """Each asking of the judge reads the whole history below, so asking once per commit stepped over grew with the
+    square of the row; the search steps below the oldest commit that wrote the held layers in one walk."""
+    from gr2.python_cli import grip_cli, store_visibility
+
+    real, calls = store_visibility.undeclared_work, []
+
+    def counted(*args, **kwargs):
+        calls.append(args[1])
+        return real(*args, **kwargs)
+    monkeypatch.setattr(store_visibility, "undeclared_work", counted)
+    asked = {}
+    for commits in (3, 10):
+        root, url = _layered_row(tmp_path / f"row-{commits}", commits)
+        calls.clear()
+        assert grip_cli._commits_to_take_back(root, [url]) == commits
+        asked[commits] = len(calls)
+    assert asked[3] == asked[10], asked
+
+
+def test_a_member_a_record_names_only_above_the_step_is_held_again_below_it_and_taken_back_too(tmp_path):
+    """alpha's layer, beta's, a record naming alpha, beta's again: at HEAD only beta is held, and below beta's oldest
+    layer alpha's layer has no record over it, so the search asks again and steps below alpha's as well."""
+    from tests.test_store_push_private_record import _add_legacy_record
+
+    root = _store(tmp_path, ("origin", _public(_bare(tmp_path))))
+    _advance(root, "alpha")
+    gr2(root, "commit", "-m", "alpha layered")
+    _advance(root, "beta")
+    gr2(root, "commit", "-m", "beta layered")
+    _add_legacy_record(root, "public")
+    _advance(root, "beta")
+    note = gr2(root, "commit", "-m", "beta layered again", check=False).stderr
+    assert note.startswith("note: beta's unpushed work"), note
+    assert "reset --soft 'HEAD~4'" in _printed(note, "If not, while")[0]
+
+
+def test_a_member_named_a_bracket_b_beside_a_member_ab_takes_back_only_its_own_commits(tmp_path):
+    """ab's layer with a record naming it, then a[b]'s layer: only a[b] is held. To git a[b] is a pattern that names ab
+    too; a walk over layer files read as patterns would find ab's first commit. The folder walk does not, and the row below
+    this one shows what it can still find."""
+    from tests.test_store_push_private_record import _add_legacy_record
+
+    # .gitinclude refuses a[b] as a path, so the member at ax is named a[b]
+    root = _store(tmp_path, ("origin", _public(_bare(tmp_path))), paths=("ab", "ax"), names={"ax": "a[b]"})
+    _advance(root, "ab")
+    gr2(root, "commit", "-m", "ab layered")
+    _add_legacy_record(root, "public", member="ab")
+    _advance(root, "ax")
+    note = gr2(root, "commit", "-m", "a[b] layered", check=False).stderr
+    assert note.startswith("note: a[b]'s unpushed work"), note
+    assert "reset --soft 'HEAD~1'" in _printed(note, "If not, while")[0]
+
+
+def test_a_blob_where_member_ab_keeps_its_layers_is_not_found_by_member_a_bracket_b(tmp_path):
+    """git matches a pattern pathspec against a whole path, so the folder a[b]/layers names only a path that ends where
+    that folder does: a blob at ab/layers, which gr2 never writes, put there by hand. Read as a pattern, the walk finds
+    that commit too and takes back one commit too many."""
+    root = _store(tmp_path, ("origin", _public(_bare(tmp_path))), paths=("ab", "ax"), names={"ax": "a[b]"})
+    blob = git(root, "hash-object", "-w", "--", "grip.toml").stdout.strip()
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},.grip/fields/ab/layers")
+    git(root, "commit", "-q", "--no-verify", "-m", "a blob in ab's folder")
+    _advance(root, "ax")
+    note = gr2(root, "commit", "-m", "a[b] layered", check=False).stderr
+    assert note.startswith("note: a[b]'s unpushed work"), note
+    assert "reset --soft 'HEAD~1'" in _printed(note, "If not, while")[0]
+
+
+def test_a_field_commit_in_a_straight_row_is_itself_a_commit_that_wrote_and_is_taken_back(tmp_path):
+    """A field-commit names its layer by commit, not by path, so no walk over paths finds it. gr2 writes one with no
+    parent and carries it as a parent of a merge; a field-commit with a parent of its own in a straight row is made
+    here by hand: the field-commit, a clean commit, then beta's layer. All three are taken back."""
+    from gr2.python_cli import grip_cli
+    from gr2.python_cli import member_field_tree as mft
+
+    root = _store(tmp_path, ("origin", _public(_bare(tmp_path))))
+    below = git(root, "rev-parse", "HEAD").stdout.strip()
+    _advance(root, "alpha")
+    gr2(root, "commit", "-m", "alpha layered")
+    got = grip_cli._field_record(root, {"name": "alpha", "path": "alpha", "upstream": "origin/trunk"}, "HEAD")
+    assert got["layers"], got   # the field-commit has a layer to hold
+    url = git(root / "alpha", "remote", "get-url", "origin").stdout.strip()
+    field = mft.commit(root, dict(kind=mft.KIND_REPO, pin=got["pin"], url=url, ref="trunk", covered_by="refs/heads/trunk",
+                                  covered_test=mft.COVER_REACHABLE, records=got["records"], layers=got["layers"]),
+                       "record")
+    field = git(root, "commit-tree", f"{field}^{{tree}}", "-p", below, "-m", "a field-commit in the row").stdout.strip()
+    clean = git(root, "commit-tree", f"{below}^{{tree}}", "-p", field, "-m", "clean").stdout.strip()
+    git(root, "update-ref", "HEAD", clean)
+    git(root, "reset", "-q")
+    git(root / "alpha", "reset", "-q", "--hard", "origin/trunk")
+    _advance(root, "beta")
+    note = gr2(root, "commit", "-m", "beta layered", check=False).stderr
+    assert note.startswith("note: beta's unpushed work"), note
     assert "reset --soft 'HEAD~3'" in _printed(note, "If not, while")[0]
 
 

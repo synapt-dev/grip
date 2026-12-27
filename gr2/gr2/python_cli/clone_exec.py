@@ -411,9 +411,10 @@ def verify_cache_provenance(cache_root: Path, *, workspace_root: Path, repo_url:
         )
     actual_url = gitops.remote_origin_url(cache_resolved)
     if not _same_upstream(actual_url, repo_url):
+        from .read_review import _redact
         raise CloneExecutionError(
-            f"declared object cache {cache_root} was seeded from {actual_url!r}, "
-            f"not from the declared upstream {repo_url!r}"
+            f"declared object cache {cache_root} was seeded from {actual_url and _redact(actual_url)!r}, "
+            f"not from the declared upstream {_redact(repo_url)!r}"
         )
 
     # Containment is only ONE HOP without this (Atlas, #803 review at bd7afe5).
@@ -506,8 +507,10 @@ def verify_clone_isolation(
 
     actual_url = gitops.remote_origin_url(clone_root)
     if actual_url != repo_url:
+        from .read_review import _redact
         raise CloneExecutionError(
-            f"clone at {clone_root} has origin {actual_url!r}, not the declared {repo_url!r}"
+            f"clone at {clone_root} has origin {actual_url and _redact(actual_url)!r}, not the declared "
+            f"{_redact(repo_url)!r}"
         )
 
     entries = _read_alternate_entries(clone_root)
@@ -567,6 +570,8 @@ def _cache_has_ref(cache: Path, name: str) -> bool:
 
 
 def _git_clone(repo_url: str, target: Path, *, branch: str, reference: Path | None) -> None:
+    from .read_review import _redact
+
     if reference is not None and not _cache_has_ref(reference, branch):
         # The cache is behind the remote for this branch (or tag): a seed would die with "Remote branch not
         # found", where a clone from the URL succeeds. Clone from the URL instead; it borrows nothing either.
@@ -579,20 +584,20 @@ def _git_clone(repo_url: str, target: Path, *, branch: str, reference: Path | No
             set_url = gitops.git(target, "remote", "set-url", "origin", repo_url)
             if set_url.returncode != 0:
                 raise CloneExecutionError(
-                    f"failed to point the seeded clone's origin at {repo_url!r}:\n"
+                    f"failed to point the seeded clone's origin at {_redact(repo_url)!r}:\n"
                     f"{set_url.stderr.strip() or set_url.stdout.strip()}"
                 )
             _keep_seeded_packs(target)
             _refresh_seeded_origin(target, repo_url, "clone")
             return
         raise CloneExecutionError(
-            f"failed to seed {repo_url} at branch {branch!r} from workspace cache {reference}:\n"
+            f"failed to seed {_redact(repo_url)} at branch {branch!r} from workspace cache {reference}:\n"
             f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
     proc = gitops.clone("--quiet", "--branch", branch, "--", repo_url, str(target))
     if proc.returncode != 0:
         raise CloneExecutionError(
-            f"failed to clone {repo_url} at branch {branch!r}:\n"
+            f"failed to clone {_redact(repo_url)} at branch {branch!r}:\n"
             f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
 
@@ -846,8 +851,9 @@ def _refresh_seeded_origin(target: Path, repo_url: str, what: str) -> None:
     remote no longer has."""
     fetch = gitops.git(target, "fetch", "--quiet", "--prune", "origin")
     if fetch.returncode != 0:
+        from .read_review import _redact
         raise CloneExecutionError(
-            f"failed to refresh the seeded {what}'s origin from {repo_url!r}:\n"
+            f"failed to refresh the seeded {what}'s origin from {_redact(repo_url)!r}:\n"
             f"{fetch.stderr.strip() or fetch.stdout.strip()}"
         )
 
@@ -865,6 +871,8 @@ def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
     branch (which may be unpushed) is seeded by a one-shot fetch from the source
     afterward, so cloning it from the URL would fail for a branch the URL has
     never seen."""
+    from .read_review import _redact
+
     if reference is not None:
         # Seed from the workspace cache by a LOCAL clone: git hardlinks the cache's object files into the lane
         # (copying them only where a hardlink cannot be made), so the lane owns every object it holds and writes
@@ -880,7 +888,7 @@ def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
         set_url = gitops.git(target, "remote", "set-url", "origin", repo_url)
         if set_url.returncode != 0:
             raise CloneExecutionError(
-                f"failed to point the seeded lane's origin at {repo_url!r}:\n"
+                f"failed to point the seeded lane's origin at {_redact(repo_url)!r}:\n"
                 f"{set_url.stderr.strip() or set_url.stdout.strip()}"
             )
         _keep_seeded_packs(target)
@@ -889,7 +897,7 @@ def _lane_clone(repo_url: str, target: Path, *, reference: Path | None) -> None:
     proc = gitops.clone("--quiet", "--", repo_url, str(target))
     if proc.returncode != 0:
         raise CloneExecutionError(
-            f"failed to clone lane source {repo_url!r}:\n"
+            f"failed to clone lane source {_redact(repo_url)!r}:\n"
             f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
 

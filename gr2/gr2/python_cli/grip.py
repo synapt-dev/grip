@@ -2277,7 +2277,8 @@ def _review_transport_identity(commit: str, ref: str | None) -> tuple[str, str]:
 def _review_transport_remote(remote: str) -> str:
     from .gitops import _effective_remote_url, unsafe_in_identifier
     if unsafe_in_identifier(remote or ""):
-        raise GripCorruptError(f"review_remote_control_character: {remote!r}")
+        from .read_review import _redact
+        raise GripCorruptError(f"review_remote_control_character: {_redact(remote)!r}")
     if not remote or remote.startswith("-") or not (
         remote.startswith("https://") or Path(remote).is_absolute()
     ):

@@ -88,6 +88,10 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 - **`gr2 store push` no longer prints the login of a remote address in its refusals.** The target, the `grip.toml`
   advice line and the member/origin refusal now show `***` where a user or token was; the advice line says so.
+- **gr2 no longer prints the login of a remote address in its other messages.** The clone and lane clone failures,
+  the cache and isolation checks, the `store init` disagreement, the review origin refusals, `sync wait`, `gr2 add` at a
+  root and the link url refusal show `***` where a user or token was. git still gets
+  the address whole.
 
 - **`gr2 push` no longer sends a root that pins a member at a commit no remote holds.** After `gr2 promote`, the new
   pin is only in the member's checkout until push sends it. When that checkout was removed,

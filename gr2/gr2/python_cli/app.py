@@ -2846,7 +2846,8 @@ def _root_add(root, args: list[str]) -> None:
         grip_add_cmd(value=f"{name}={url}", ref=None, root=root.path)
         return
     shadow = _griplink_call(root, "add", griplink_mod().add, name, url)
-    typer.echo(f"added {name} at {url}; shadow {shadow}")
+    from .read_review import _redact
+    typer.echo(f"added {name} at {_redact(url)}; shadow {shadow}")
 
 
 def _root_commit(root, message: str, *, stage_all: bool, amend: bool) -> None:
@@ -6525,10 +6526,12 @@ def review_publish(
 
 def _publish_lines(receipt: dict) -> None:
     """The bare publish form's human lines, on stderr: one per member, then the summary and the next command."""
+    from .read_review import _redact
+
     for m in receipt["members"]:
         head = f"{m['branch']}@{str(m['head'])[:7]} ({m['head_state']})" if m["head_state"] else "-"
         tail = f"  error: {m['error']}" if m["error"] else ""
-        typer.echo(f"{m['state']}: {m['key']}  {m['remote']}  head={head}{tail}", err=True)
+        typer.echo(f"{m['state']}: {m['key']}  {_redact(m['remote'])}  head={head}{tail}", err=True)
     done = sum(m["state"] in ("published", "already_published") for m in receipt["members"])
     if receipt["complete"]:
         typer.echo(f"published: {done} of {len(receipt['members'])} members, review {receipt['ref']}", err=True)

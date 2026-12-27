@@ -174,7 +174,9 @@ def _check_name(m: str) -> None:
 def _check_url(m: str, url: str) -> None:
     """A url read from .gitmodules never reaches git as an option."""
     if not url or url.startswith("-") or gitops.unsafe_in_identifier(url):
-        raise GriplinkRefusal(f"{m}: the url {url!r} in .gitmodules is not one gr2 passes to git; nothing was changed", 3)
+        from .read_review import _redact
+        raise GriplinkRefusal(f"{m}: the url {_redact(url)!r} in .gitmodules is not one gr2 passes to git; "
+                              "nothing was changed", 3)
 
 
 def _check_path(m: str, p: str) -> None:

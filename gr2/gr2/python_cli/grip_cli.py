@@ -1237,11 +1237,17 @@ def _refuse_init_disagreement(root: Path, members: list[dict[str, str]] | None =
     actual = {member["name"]: f"path={member['path']} origin={member['remote']}" for member in members}
     if recorded == actual:
         return
+    from .read_review import _redact
+
+    def shown(text: str) -> str:
+        place, sep, origin = text.partition(" origin=")
+        return f"{place}{sep}{_redact(origin)}"
+
     for name in sorted(set(recorded) | set(actual)):
         if recorded.get(name) != actual.get(name):
             raise NativeStoreRefusal(
                 f"grip.toml disagrees with this root: {name} is recorded as "
-                f"{recorded.get(name, '<absent>')} but the root has {actual.get(name, '<absent>')}",
+                f"{shown(recorded.get(name, '<absent>'))} but the root has {shown(actual.get(name, '<absent>'))}",
                 4,
             )
 

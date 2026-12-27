@@ -110,7 +110,8 @@ def wait(
             if clock() >= deadline:
                 err(f"timeout after {timeout:g}s reading {m.name} at the start: {why}")
                 return EXIT_TIMEOUT
-            err(f"refused: cannot read {_remote_ref(m)} of {m.name} at {m.url}: {why}")
+            from .read_review import _redact
+            err(f"refused: cannot read {_remote_ref(m)} of {m.name} at {_redact(m.url)}: {why}")
             return EXIT_REFUSED
         baseline[m.name] = first[m.name] = oid
     echo(f"waiting for {until} of {len(members)} members to move: {', '.join(m.name for m in members)}")

@@ -188,7 +188,7 @@ def test_r3_the_hook_lets_a_plain_push_to_a_host_local_target_through(tmp_path):
     assert "refs/heads/main" in _refs(origin)
 
 
-def _add_legacy_record(root: Path, visibility: str) -> None:
+def _add_legacy_record(root: Path, visibility: str, member: str = "alpha") -> None:
     """Commit, by hand, a record in the legacy shape (`.grip/schema` and `repos/<key>/<field>` blobs) beside the
     ones gr2 wrote, the way an older store carries it."""
     from gr2.python_cli import grip as grip_mod
@@ -196,10 +196,10 @@ def _add_legacy_record(root: Path, visibility: str) -> None:
     def blob(text: str) -> str:
         return subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"], input=text, text=True,
                               capture_output=True, check=True).stdout.strip()
-    base = f".grip/fields/alpha/records/{'1' * 40}/0000009"
-    files = {".grip/schema": grip_mod._REVIEW_BIND_SCHEMA + "\n", "repos/alpha/remote": "https://example.invalid/a.git",
-             "repos/alpha/path": "alpha", "repos/alpha/commit": "2" * 40, "repos/alpha/base": "3" * 40,
-             "repos/alpha/visibility": visibility}
+    base = f".grip/fields/{member}/records/{'1' * 40}/0000009"
+    files = {".grip/schema": grip_mod._REVIEW_BIND_SCHEMA + "\n", f"repos/{member}/remote": "https://example.invalid/a.git",
+             f"repos/{member}/path": member, f"repos/{member}/commit": "2" * 40, f"repos/{member}/base": "3" * 40,
+             f"repos/{member}/visibility": visibility}
     for name, text in files.items():
         git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob(text)},{base}/{name}")
     git(root, "commit", "-q", "--no-verify", "-m", "a legacy-shaped record")

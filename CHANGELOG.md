@@ -11,6 +11,18 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Added
 
+- **`gr2 store commit` says when unpushed work would reach a public remote.** In a
+  full-mode workspace, `store commit` carries a member's commits that its own upstream
+  lacks as a layer in the workspace's history. If a remote of the workspace reads public
+  and no `[store]` declaration in grip.toml names it, a plain `git push` to that remote
+  sends those commits, and `store push` refuses that history from then on. After a commit
+  that adds a new layer, `store commit`, `store snapshot` and `store push --snapshot` now
+  print one note on stderr when a remote of the workspace would receive it undeclared
+  (`store push --snapshot --json` puts it in the payload's `notes`). Every remote and every
+  push URL is judged. The commit, the exit code, stdout and `--json` output are unchanged
+  (save that one case), and a commit that adds no new layer prints nothing. If git cannot
+  read the remotes, the note says the check could not be made.
+
 - **`gr spawn up` interactive fallback.** When tmux is not installed (native
   Windows, a bare container) or `--interactive` is passed, one named agent runs
   in the foreground of the current terminal with the same command, cwd, env, and

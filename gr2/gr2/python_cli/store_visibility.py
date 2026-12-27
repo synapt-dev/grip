@@ -146,7 +146,10 @@ def _member_dir(path: str) -> str:
 
 def _host_local(destination: str) -> bool:
     from urllib.parse import urlsplit
-    parts = urlsplit(destination)
+    try:
+        parts = urlsplit(destination)
+    except ValueError:  # git takes ssh://git@[myhost]:22/x.git; unread, it is not host-local (the careful side)
+        return Path(destination).is_absolute()
     return (parts.scheme == "file" and not parts.netloc) or Path(destination).is_absolute()
 
 
@@ -182,9 +185,47 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
     from . import grip as grip_mod
     from .grip_cli import NativeStoreRefusal
 
-    declared = declared_private_origin(root, declaration_revision or tips[0])
+    def judge(path: str, states: dict[str, dict[str, str]] | None, exc: Exception | None) -> None:
+        if exc is not None:
+            raise NativeStoreRefusal(
+                f"visibility_unreadable_record: the record at {path} cannot be read ({exc}), so its visibility is "
+                f"unknown and the push is refused", 2) from exc
+        refusal = grip_mod.visibility_target_refusal(states, destination)
+        if refusal:
+            way_out = (f"push to a host-local target instead: gr2 store push --to <path>" if first_push else
+                       "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
+                       f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
+            raise NativeStoreRefusal(
+                f"visibility_mismatch: a record in this store ({path}) names {refusal[1]}. The record travels with "
+                f"every push of this branch. To go on: {way_out}", 2)
+
+    undeclared = undeclared_work(root, tips, destination, declaration_revision or tips[0], judge=judge)
+    if undeclared:
+        way_out = ("push to a host-local target instead: gr2 store push --to <path>" if first_push else
+                   "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
+                   f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
+        raise NativeStoreRefusal(
+            f"visibility_mismatch: this store carries layers ({undeclared[0]}, {len(undeclared)} in all), the commits a "
+            f"member's own upstream lacks, for a member no review record declares, and the target {destination!r} is "
+            f"not host-local, so it reads public and no store visibility declaration covers it. The layers travel with "
+            f"every push of this branch. To go on: {way_out}", 2)
+
+
+def undeclared_work(root: Path, tips: list[str], destination: str, declaration_revision: str, *,
+                    judge=None) -> list[str]:
+    """THE ONE ANSWER to "does the history of `tips` hold a member's unpushed work (a layer) that would travel to
+    `destination` undeclared", for the push (which refuses) and for store commit (which prints a note). The answer is
+    the layers in that history of members no review record names, by path (a field-commit's as `<commit>:<entry>`);
+    empty when `destination` is host-local or the declaration at `declaration_revision` names it.
+
+    `judge(path, states, exc)` is called for every review record on the way (`exc` set when it cannot be read); the
+    push refuses there. With no judge, an unreadable record raises GripCorruptError: it must never read as "nothing
+    undeclared"."""
+    from . import grip as grip_mod
+
+    declared = declared_private_origin(root, declaration_revision)
     if declared is not None and identity(destination) == identity(declared):
-        return
+        return []
     recorded: set[str] = set()
     remotes: set[str] = set()
     commits = field_commits(root, tips)
@@ -204,30 +245,17 @@ def refuse_private_records(root: Path, tips: list[str], destination: str, *, fir
         try:
             states = review_states(root, tree)
         except grip_mod.GripCorruptError as exc:
-            raise NativeStoreRefusal(
-                f"visibility_unreadable_record: the record at {path} cannot be read ({exc}), so its visibility is "
-                f"unknown and the push is refused", 2) from exc
+            if judge is None:
+                raise
+            judge(path, None, exc)
+            raise
         recorded.update(states)  # the members the record NAMES, not the directory it is filed under
         remotes.update(identity(state["remote"]) for state in states.values())
-        refusal = grip_mod.visibility_target_refusal(states, destination)
-        if refusal:
-            way_out = (f"push to a host-local target instead: gr2 store push --to <path>" if first_push else
-                       "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
-                       f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
-            raise NativeStoreRefusal(
-                f"visibility_mismatch: a record in this store ({path}) names {refusal[1]}. The record travels with "
-                f"every push of this branch. To go on: {way_out}", 2)
+        if judge is not None:
+            judge(path, states, None)
 
     undeclared = [p for p in layer_paths(root, tips) if _member_dir(p) not in recorded]
     # a field-commit names its member by address (entry 4)
     undeclared += [f"{commit[:12]}:{entries[7][0]}" for commit, entries in commits if 7 in entries
                    and (4 not in entries or identity(_text(root, entries[4][1])) not in remotes)]
-    if undeclared and not _host_local(destination):
-        way_out = ("push to a host-local target instead: gr2 store push --to <path>" if first_push else
-                   "declare the store private for this address in grip.toml: [store] visibility = \"private\" "
-                   f"and origin = \"{destination}\" (gr2 does not check the host; the line is your claim)")
-        raise NativeStoreRefusal(
-            f"visibility_mismatch: this store carries layers ({undeclared[0]}, {len(undeclared)} in all), the commits a "
-            f"member's own upstream lacks, for a member no review record declares, and the target {destination!r} is "
-            f"not host-local, so it reads public and no store visibility declaration covers it. The layers travel with "
-            f"every push of this branch. To go on: {way_out}", 2)
+    return undeclared if undeclared and not _host_local(destination) else []

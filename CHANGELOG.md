@@ -180,6 +180,9 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   regardless of branch, and `--repo manifest` now selects the manifest. A
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
+- **`gr2 checkout` no longer leaves behind a commit made with plain git inside a member.** In a full-mode workspace a
+  member stands on no branch, so the commit was dropped without a word. It now refuses, names the member and the
+  commit, and says how to keep the work.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

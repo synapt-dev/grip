@@ -1026,6 +1026,26 @@ def carried(root: Path, m: str, checkout: Path, head: str) -> bool:
     return False
 
 
+def _left_behind(mrepo: Path, pins, kept) -> str | None:
+    """The member's commit a move off its HEAD would leave on no branch, or None. Not one: a commit a branch, a remote
+    branch or a tag holds, one that a recorded pin of `pins` holds, and one whose files the workspace change already
+    holds (`kept`: (overlay, deleted) pairs), since then the work is in the workspace. Plain git warns when a checkout
+    leaves commits behind; `submodule update` and a checkout run by a tool do not."""
+    head = _try(mrepo, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    held = [p for p in dict.fromkeys(pins) if p and _has(mrepo, f"{p}^{{commit}}")]
+    if not head or not _try(mrepo, "rev-list", "-n1", head, "--not", "--branches", "--remotes", "--tags", *held):
+        return None
+    there = _ls_tree(mrepo, f"{head}^{{tree}}", recursive=True)
+    for overlay, deleted in kept:
+        want = _ls_tree(mrepo, f"{held[0]}^{{tree}}", recursive=True) if held else {}
+        for path in deleted:
+            want.pop(path, None)
+        want.update({path: (mode, "blob", sha) for path, mode, sha in overlay})
+        if want == there:
+            return None
+    return head
+
+
 def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple]:
     """Read and check what a checkout of shadow `rev` would write, writing nothing: each name, each url, each path and
     mode of each workspace change (the root's remote wrote them), and each member checkout that already exists, which
@@ -1077,6 +1097,13 @@ def _plan(root: Path, rev: str, committed_from: str | None = None) -> list[tuple
             if dirty:
                 raise GriplinkRefusal(f"{m}: uncommitted work in {', '.join(dirty)}; nothing was checked out. next: "
                                       "commit it into the workspace with gr2 commit, or discard it yourself", 3)
+            pins = [e[PIN][2]] + [_pins(root, r).get(m) for r in ("HEAD", committed_from) if r]
+            lone = _left_behind(mrepo, pins, [(overlay, deleted), (was_overlay, was_deleted)])
+            if lone:
+                raise GriplinkRefusal(f"{m}: your own commit {lone[:12]} there is on no branch, and this would leave it "
+                                      "behind; nothing was checked out. next: gr2 commit takes its files into the "
+                                      f"workspace; to keep the commit itself, git -C {shlex.quote(m)} branch <name>. "
+                                      "Then run this again", 3)
             listed = gitops.run(mrepo, "ls-tree", "-r", "-z", "--name-only", e[PIN][2], binary=True)
             if listed.returncode:
                 raise GriplinkRefusal(f"{m}: its checkout does not hold the pin {e[PIN][2][:12]}; nothing was checked "
@@ -1818,7 +1845,7 @@ def _decide_pins(root: Path, base: str | None, mine: str, theirs: str) -> dict[s
             out[m] = o[m]
         else:
             raise GriplinkRefusal(f"{m}: both sides moved its pin and neither contains the other ({o[m][:12]}, "
-                                  f"{t[m][:12]}); nothing was pulled. next: merge them in the member, promote, then pull "
+                                  f"{t[m][:12]}); nothing was pulled. next: merge them in the member, gr2 commit -a, promote, then pull "
                                   "again", 3)
     return out
 

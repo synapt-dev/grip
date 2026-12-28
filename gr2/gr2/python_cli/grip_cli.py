@@ -1469,7 +1469,8 @@ def _write_gitignore(root: Path, members: list[dict[str, str]]) -> None:
     _regenerate_workspace_gitignore(root)
 
 
-def _griplink_init(root: Path, *, member_paths, clone_values, ref_values, json_output: bool) -> None:
+def _griplink_init(root: Path, *, member_paths, clone_values, ref_values, json_output: bool,
+                   remote: str | None = None) -> None:
     """Full mode makes a griplink root (section 13): main and an empty STOOK, then each --clone added as a member.
     A repository that is there already, clean and on main, becomes the root with its history as it is. --member (adopt
     an existing checkout) is refused at 4; full mode has no adopt step."""
@@ -1491,7 +1492,12 @@ def _griplink_init(root: Path, *, member_paths, clone_values, ref_values, json_o
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=exc.code)
     try:
+        if remote is not None:
+            remote = griplink.remote_address(remote)  # before anything is made
+            griplink.refuse_another_origin(root, remote)  # a repository that is there may have one
         griplink.init(root)
+        if remote is not None:
+            griplink.set_remote(root, remote)
         for name, url in clones:
             griplink.add(root, name, url, refs.get(name))
         author = griplink.writes_as(root)
@@ -4462,6 +4468,10 @@ def grip_init_cmd(
             "another mode (no mode line is compat), is refused."
         ),
     ),
+    remote: Optional[str] = typer.Option(
+        None, "--remote", metavar="ADDRESS", help="With --mode full: the address of the root's own repository, named origin; "
+        "gr2 push sends the root there"
+    ),
     root: Optional[Path] = STORE_ROOT_OPTION,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON"),
 ) -> None:
@@ -4478,7 +4488,7 @@ def grip_init_cmd(
 
     if root_verbs._is_git_root(root) and (root_verbs._has_stook(root) or root_verbs._has_griplink_gitlink(root)):
         # An existing full-mode root: init does not switch a workspace's mode, and a second full init changes nothing.
-        if mode != "full" or member_paths or clone_values or ref_values:
+        if mode != "full" or member_paths or clone_values or ref_values or remote is not None:
             typer.echo(f"{root} is a full-mode workspace root; init does not switch a workspace's mode, and members "
                        "are added with gr2 add <url>", err=True)
             raise typer.Exit(code=4)
@@ -4490,8 +4500,11 @@ def grip_init_cmd(
         # A new full-mode root is a griplink root (section 13); an existing store keeps its own engine below, which
         # refuses a mode switch by name.
         _griplink_init(root, member_paths=member_paths, clone_values=clone_values, ref_values=ref_values,
-                       json_output=json_output)
+                       json_output=json_output, remote=remote)
         return
+    if remote is not None:
+        typer.echo("--remote goes with --mode full on a new root", err=True)
+        raise typer.Exit(code=2)
     try:
         clones = _parse_clone_values(clone_values) if clone_values else None
         hook_states = _native_store_init(root, member_paths=member_paths, clones=clones, mode=mode)

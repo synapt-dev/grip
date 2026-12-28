@@ -180,6 +180,7 @@ flag  grip init --json (hidden:grip)                                  stable
 flag  grip init --member <str> (hidden:grip)                          stable
 flag  grip init --mode <str> (hidden:grip)                            stable
 flag  grip init --ref <str> (hidden:grip)                             stable
+flag  grip init --remote <str> (hidden:grip)                          stable
 flag  grip init --root/-C <str> (hidden:grip)                         stable
 json  grip init .path                                                 stable
 json  grip init .status  enum(initialized)                            stable
@@ -512,11 +513,13 @@ verb  pull (hidden)                                                   stable
 # push
 flag  push --allow-rewind                                             stable
 flag  push --force-with-lease                                         stable
+flag  push --json                                                     stable
 flag  push --private-remote                                           stable
 flag  push --remote <str>                                             stable
 flag  push --repo-path <str>                                          stable
 flag  push --root                                                     stable
 flag  push --set-upstream/-u                                          stable
+flag  push --to <str>                                                 stable
 verb  push                                                            stable
 # record
 arg   record member <str> (hidden)                                    stable
@@ -886,6 +889,7 @@ flag  store init --json                                               may-change
 flag  store init --member <str>                                       may-change
 flag  store init --mode <str>                                         stable
 flag  store init --ref <str>                                          stable
+flag  store init --remote <str>                                       stable
 flag  store init --root/-C <str>                                      stable
 json  store init .path                                                stable
 json  store init .status  enum(initialized)                           stable

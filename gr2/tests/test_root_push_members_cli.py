@@ -56,7 +56,7 @@ def test_r1_push_sends_both_promoted_members_then_the_root_and_deletes_their_cha
     assert _remote_chain(world, "api") and _remote_chain(world, "web")
     griplink.promote(ws, "api")
     griplink.promote(ws, "web")
-    r = gr2(ws, monkeypatch, "push")
+    r = gr2(ws, monkeypatch, "push", "--json")
     no_trace(r)
     assert r.exit_code == 0, (r.stdout, r.stderr)
     assert json.loads(r.stdout)["member_remotes"] == ["api", "web"]
@@ -97,7 +97,7 @@ def test_r3_nothing_promoted_sends_no_member_and_says_so_by_an_empty_list(world,
     _write(ws, "api", "src/f1.py", "api change 1\n")
     griplink.commit(ws, "api only, not promoted", stage_all=True)
     before = (_remote_main(world, "api"), _remote_main(world, "web"))
-    r = gr2(ws, monkeypatch, "push")
+    r = gr2(ws, monkeypatch, "push", "--json")
     no_trace(r)
     assert r.exit_code == 0, (r.stdout, r.stderr)
     got = json.loads(r.stdout)

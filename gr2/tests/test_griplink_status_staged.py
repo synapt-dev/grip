@@ -17,7 +17,7 @@ from gr2.python_cli.griplink import GriplinkRefusal
 from tests.test_griplink_step1 import _stage, git, world  # noqa: F401  (api and web, pushed once)
 from tests.test_griplink_step3 import _desk, _peer, _pin_lost, _read, _state
 
-FIRST = "status: on main, upstream none; nothing to commit"
+FIRST = "status: on main, upstream origin/main; nothing to commit"
 STAGED = '{m}: changes staged for gr2 commit (use "gr2 commit")'
 UNSTAGED = '{m}: changes not staged for commit: {p} (use "git add" inside {m}, or "gr2 commit -a")'
 

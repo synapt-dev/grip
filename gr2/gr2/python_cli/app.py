@@ -2946,7 +2946,8 @@ def _root_commit(root, message: str, *, stage_all: bool, amend: bool) -> None:
         typer.echo(f"committed {done['shadow']} ({moved})")
 
 
-def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool, private_remote: bool = False) -> None:
+def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool, private_remote: bool = False,
+               to: str | None = None, json_output: bool = False) -> None:
     """gr2 push at a griplink root pushes the root (--root is accepted and changes nothing); an older-shape store
     refuses and keeps gr2 store push. A root found by its gitlink alone refuses in _griplink_call, naming the fetch."""
     from . import root_verbs
@@ -2959,11 +2960,30 @@ def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool,
         typer.echo(f"gr2 push at a workspace root is not available yet; {_store_advice(root.path, 'push')} pushes this "
                    f"store{elsewhere}", err=True)
         raise typer.Exit(code=4)
+    if to is not None:
+        if remote not in (None, "origin"):
+            typer.echo("Error: --to names origin; leave --remote out", err=True)
+            raise typer.Exit(code=2)
+        _griplink_call(root, "push", griplink_mod().set_remote, to, needs_stook=False, fetch_from="origin", fetch_lenient=True)
     # Spec 13.2 push, amended for 13.8 q2: every root push first sends each member's pin its member remote
     # lacks, so the CLI always asks griplink for the member half.
     done = _griplink_call(root, "push", griplink_mod().push, remote=remote or "origin", allow_rewind=allow_rewind,
                          private_remote=private_remote, push_members=True, fetch_from=remote or "origin", fetch_lenient=True)
-    typer.echo(json.dumps(done) if not isinstance(done, str) else done)
+    if json_output:
+        typer.echo(json.dumps(done))
+        return
+    name = remote or "origin"
+    if not (done["new"] or done["member_remotes"]):
+        typer.echo(f"nothing new to push: {name} already holds the root at {done['shadow'][:12]}")
+        return
+    typer.echo(f"pushed the root to {name}: main at {done['shadow'][:12]}")
+    if done["members"]:
+        typer.echo(f"{', '.join(done['members'])}: the change travels with the root, not in the member's own repository "
+                   "yet (gr2 promote, then gr2 push, puts it there)")
+    if done["taken_back"]:
+        typer.echo(f"{', '.join(done['taken_back'])}: the change was taken back")
+    if done["member_remotes"]:
+        typer.echo(f"{', '.join(done['member_remotes'])}: pushed to the member's own repository")
 
 
 @app.command("add")
@@ -3152,6 +3172,10 @@ def push_cmd(
         False, "--private-remote", help="At a full-mode workspace root: say that the root's remote is private. The root "
         "holds its members' files, so gr2 push refuses a remote on another host until this clone has said it once"
     ),
+    to: str | None = typer.Option(
+        None, "--to", metavar="ADDRESS", help="At a full-mode workspace root that has no origin: name it, then push there"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="At a full-mode workspace root: print the result as JSON"),
 ) -> None:
     """Push one branch and verify its immutable remote commit.
 
@@ -3164,7 +3188,7 @@ def push_cmd(
         root = _root_for("push", "git push")
         if root is not None:
             _root_push(root, root_push=root_push, remote=remote, allow_rewind=allow_rewind,
-                       private_remote=private_remote)
+                       private_remote=private_remote, to=to, json_output=json_output)
             return
         from . import root_verbs
 
@@ -3179,7 +3203,7 @@ def push_cmd(
             typer.echo("Error: nothing was pushed: this root keeps its own .grip/workspace_spec.toml and its branch has "
                        f"a shadow, which gr2 push would leave behind; {way_out}", err=True)
             raise typer.Exit(code=4)
-    if root_push or allow_rewind or private_remote:
+    if root_push or allow_rewind or private_remote or to is not None or json_output:
         typer.echo("Error: no full-mode workspace root at or above here", err=True)
         raise typer.Exit(code=2)
     target = (repo_path or Path.cwd()).resolve()

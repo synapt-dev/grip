@@ -102,12 +102,14 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
     portable committed-lock identity; it is refused unless ``allow_local`` is
     set, in which case it is marked ``local:<path>`` so it can never masquerade
     as a projectable identity."""
+    from .read_review import _redact
+
     # Checked raw, before any strip: str.strip() drops U+0085, U+001C..U+001F and \t, which would hide them. A caller
     # reading git output removes git's one trailing newline itself (gitops.remote_origin_url). Past the check every
     # control character is refused, so the full strip() only drops whitespace that prints as nothing (U+00A0, U+3000).
     if gitops.unsafe_in_identifier(remote_url or ""):
         # Never a repository identity, a display spoof where printed raw, and a NUL reaches the filesystem as a ValueError.
-        raise ReviewError(f"remote_control_character: origin {remote_url!r} carries a control character")
+        raise ReviewError(f"remote_control_character: origin {_redact(remote_url)!r} carries a control character")
     url = (remote_url or "").strip()
     for pattern in (_GITHUB_SSH_SCP, _GITHUB_SSH_URL, _GITHUB_HTTPS):
         match = pattern.match(url)
@@ -124,7 +126,7 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
             host, _, rest = url[len("file://"):].partition("/")
             if host.lower() not in ("", "localhost"):
                 raise ReviewError(
-                    f"origin {url!r} names host {host!r}; a local "
+                    f"origin {_redact(url)!r} names host {host.rpartition('@')[2]!r}; a local "
                     "identity must be a path on this machine."
                 )
             # url2pathname is the platform's own reading: /C:/p is C:\p on
@@ -136,7 +138,7 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
             # is refused here, the same on every version.
             if rest.startswith("/"):
                 raise ReviewError(
-                    f"origin {url!r} has an extra slash after file://; "
+                    f"origin {_redact(url)!r} has an extra slash after file://; "
                     "it does not read as a local path."
                 )
             # Imported here, not at module top: urllib.request is one of the slow modules the CLI
@@ -147,11 +149,11 @@ def canonical_source_identity(remote_url: str, *, allow_local: bool = False) -> 
                 path = url2pathname("/" + rest.replace("#", "%23").replace("?", "%3F"))
             except OSError as exc:
                 raise ReviewError(
-                    f"origin {url!r} does not read as a local path: {exc}"
+                    f"origin {_redact(url)!r} does not read as a local path: {exc}"
                 ) from exc
         return f"local:{Path(path).resolve()}"
     raise ReviewError(
-        f"origin {url!r} is not a canonical GitHub source; a review record's repo "
+        f"origin {_redact(url)!r} is not a canonical GitHub source; a review record's repo "
         "identity must be a portable https://github.com/<owner>/<repo> (no .git). "
         "A filesystem origin is clone transport, not a lock-projectable identity; "
         "pass allow_local only for a non-portable local test lane."
@@ -223,15 +225,17 @@ def host_pr_head_oid(source_repo_root: Path, pr_number: int, *, remote: str = "o
     authority ``expected_head_sha`` must be bound from, so that a wrong or
     tampered fetch (whose local ref would otherwise be compared against itself)
     is detectable."""
+    from .read_review import _redact
+
     ref = f"refs/pull/{pr_number}/head"
     result = gitops.git(Path(source_repo_root), "ls-remote", remote, ref)
     try:
         oid = gitops.ls_remote_oid(result.stdout, ref) if result.returncode == 0 else None
     except ValueError as exc:
-        raise ReviewError(f"cannot read the host OID for PR {pr_number} on {remote!r}: {exc}") from None
+        raise ReviewError(f"cannot read the host OID for PR {pr_number} on {_redact(remote)!r}: {exc}") from None
     if not oid:
         raise ReviewError(
-            f"cannot read the host OID for PR {pr_number} ({ref}) on {remote!r}: "
+            f"cannot read the host OID for PR {pr_number} ({ref}) on {_redact(remote)!r}: "
             f"{result.stderr.strip() or 'ref not advertised'}"
         )
     oid = oid.lower()

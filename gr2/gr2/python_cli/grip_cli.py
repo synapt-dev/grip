@@ -517,8 +517,9 @@ def _native_members(root: Path, revision: str | None = None) -> list[dict[str, s
         for remote_name, remote_url in remotes.items():
             # A url reaches `clone` and `ls-remote` as the repository, where one starting with '-' is read as an option.
             if isinstance(remote_url, str) and remote_url.startswith("-"):
+                from .read_review import _redact
                 raise NativeStoreRefusal(
-                    f"{item.get('name', 'member')} remote {remote_name} url {remote_url[:60]!r} starts with '-', "
+                    f"{item.get('name', 'member')} remote {remote_name} url {_redact(remote_url)[:60]!r} starts with '-', "
                     f"which git reads as an option",
                     4,
                 )
@@ -1237,11 +1238,17 @@ def _refuse_init_disagreement(root: Path, members: list[dict[str, str]] | None =
     actual = {member["name"]: f"path={member['path']} origin={member['remote']}" for member in members}
     if recorded == actual:
         return
+    from .read_review import _redact
+
+    def shown(text: str) -> str:
+        place, sep, origin = text.partition(" origin=")
+        return f"{place}{sep}{_redact(origin)}"
+
     for name in sorted(set(recorded) | set(actual)):
         if recorded.get(name) != actual.get(name):
             raise NativeStoreRefusal(
                 f"grip.toml disagrees with this root: {name} is recorded as "
-                f"{recorded.get(name, '<absent>')} but the root has {actual.get(name, '<absent>')}",
+                f"{shown(recorded.get(name, '<absent>'))} but the root has {shown(actual.get(name, '<absent>'))}",
                 4,
             )
 
@@ -3112,9 +3119,11 @@ def _same_repo_member_refs(root: Path, branch: str) -> list[tuple[str, str, str]
         if member["remote"] != origin:
             checkout = root / member.get("path", member["name"])
             if keys.may_be_same_repository(member["remote"], checkout, origin, root):
+                from .read_review import _redact
                 raise NativeStoreRefusal(
-                    f"{member['name']}'s origin {member['remote']!r} names the root's origin {origin!r} by another "
-                    f"string; --atomic includes only an exact match, so record one url for both and push again", 4)
+                    f"{member['name']}'s origin {_redact(member['remote'])!r} names the root's origin "
+                    f"{_redact(origin)!r} by another string; --atomic includes only an exact match, so record one url "
+                    f"for both and push again", 4)
             continue
         ref = f"refs/heads/{member['ref']}"
         if member["ref"] == branch:

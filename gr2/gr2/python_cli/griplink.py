@@ -174,7 +174,9 @@ def _check_name(m: str) -> None:
 def _check_url(m: str, url: str) -> None:
     """A url read from .gitmodules never reaches git as an option."""
     if not url or url.startswith("-") or gitops.unsafe_in_identifier(url):
-        raise GriplinkRefusal(f"{m}: the url {url!r} in .gitmodules is not one gr2 passes to git; nothing was changed", 3)
+        from .read_review import _redact
+        raise GriplinkRefusal(f"{m}: the url {_redact(url)!r} in .gitmodules is not one gr2 passes to git; "
+                              "nothing was changed", 3)
 
 
 def _check_path(m: str, p: str) -> None:
@@ -1067,6 +1069,8 @@ def size_sentence(found: tuple[str, str, tuple[str, ...], str]) -> str:
 def _require_remote(root: Path, remote: str, done: str, verb: str) -> None:
     """Refuse at exit 5, naming the step that adds it, when the root has no remote of that name."""
     if gitops.run(root, "remote", "get-url", remote).returncode:
+        from .read_review import _redact
+        remote = _redact(remote)  # an address may be typed where a name belongs
         raise GriplinkRefusal(f"{remote} is not a remote of this root; nothing was {done}. next: git remote add "
                               f"{shlex.quote(remote)} <url> at the root, then gr2 {shlex.quote(verb)} again", 5)
 
@@ -1543,7 +1547,8 @@ def _pins_readable(root: Path, pins: dict[str, tuple], mine: str | None = None, 
             scratched.append(m)
             done = gitops.run(root, "clone", "-q", "--no-checkout", "--", url, str(st))
             if done.returncode:
-                raise GriplinkRefusal(f"{m}: cannot clone it from {url}: {(done.stderr or '').strip()}; nothing was "
+                from .read_review import _redact
+                raise GriplinkRefusal(f"{m}: cannot clone it from {_redact(url)}: {(done.stderr or '').strip()}; nothing was "
                                       "pulled", 5)
             if not _has(st, f"{pin}^{{commit}}"):
                 gitops.run(st, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", url, pin)
@@ -1647,7 +1652,8 @@ def pull(root: Path, remote: str = "origin") -> dict:
     checked before any moves. Then each member is checked out at the new shadow."""
     _one_branch(root, "pull")
     if remote.startswith("-") or gitops.unsafe_in_identifier(remote):
-        raise GriplinkRefusal(f"{remote!r}: not a remote gr2 passes to git; nothing was pulled", 3)
+        from .read_review import _redact
+        raise GriplinkRefusal(f"{_redact(remote)!r}: not a remote gr2 passes to git; nothing was pulled", 3)
     _pins_held(root, "pulled", "pull")
     left = uncommitted(root)
     if left:

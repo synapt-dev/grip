@@ -200,6 +200,8 @@ def fetch_names(root: Root, verb: str, remote: str, lenient: bool = False) -> Ro
             root.path, "remote", "get-url", remote).returncode:
         if lenient:
             return root
+        from .read_review import _redact
+        remote = _redact(remote)  # an address may be typed where a name belongs
         raise RootVerbRefusal(
             f"gr2 {verb}: this workspace's names were not fetched and {shlex.quote(remote)} is not a remote of this root; "
             "run "

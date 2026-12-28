@@ -386,7 +386,8 @@ def test_a4h_head_moved_since_pin_runs_its_printed_repin_then_publishes_the_new_
 
 def test_a4f_feature_moved_next_runs_as_printed_pull_then_pin_then_publish_exit_0(w, tmp_path):
     # publish pushes head:refs/heads/<branch> without -u, so the clone has no upstream and a bare
-    # `git pull --no-rebase` fails "no tracking information"; the printed pull names the recorded remote and the branch.
+    # `git pull --no-rebase` fails "no tracking information"; the printed pull names the clone's remote whose address
+    # is the recorded one (here origin), and the branch.
     beta = w["members"]["beta"]
     other = tmp_path / "someone"
     git(tmp_path, "clone", "--no-local", beta["repo"], other)
@@ -402,7 +403,7 @@ def test_a4f_feature_moved_next_runs_as_printed_pull_then_pin_then_publish_exit_
     assert pull, receipt(out)["next"]
     argv = shlex.split(pull.group(1))
     assert argv[:4] == ["git", "-C", str(beta["repo"]), "pull"], argv
-    assert argv[4:7] == ["--no-rebase", str(beta["remote"]), "feat"], argv
+    assert argv[4:7] == ["--no-rebase", "origin", "feat"], argv
     pulled = subprocess.run(argv, capture_output=True, text=True)
     assert pulled.returncode == 0, (argv, pulled.stderr)
     assert git(beta["repo"], "rev-parse", "HEAD") == ahead

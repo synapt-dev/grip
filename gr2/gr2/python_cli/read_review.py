@@ -33,13 +33,17 @@ class ReadReview:
 
 
 def _redact(url: str) -> str:
-    """``url`` with any userinfo (``user:token@``) masked, so an error line does not echo a credential."""
+    """``url`` with any userinfo (``user:token@``) masked, so an error line does not echo a credential.
+    A ``user:token@`` that a raw ``/`` pushed out of the authority is masked too: in doubt, it is hidden."""
     scheme, sep, rest = url.partition("://")
     if not sep:
         return url
     authority, slash, path = rest.partition("/")
     if "@" not in authority:
-        return url
+        before, at, after = rest.rpartition("@")
+        if not at or ":" not in before:
+            return url
+        return f"{scheme}://***@{after}"
     return f"{scheme}://***@{authority.rpartition('@')[2]}{slash}{path}"
 
 

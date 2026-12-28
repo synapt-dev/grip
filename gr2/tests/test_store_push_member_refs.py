@@ -8,6 +8,7 @@ The fixture's member `gamma` lives in the root's own repository on branch `lib`,
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -193,7 +194,9 @@ def test_m8_a_network_alias_of_the_root_origin_is_refused_by_name(tmp_path, monk
     result = gr2(root, "push", "--atomic", check=False)
 
     assert result.returncode == 4, (result.returncode, result.stdout, result.stderr)
-    assert "gamma" in result.stderr and repr(member_url) in result.stderr and repr(root_url) in result.stderr, result.stderr
+    # Both addresses are named, the login of a URL as ***; an scp address has no login to hide.
+    member_shown, root_shown = (re.sub("://[^/@]*@", "://***@", url) for url in (member_url, root_url))
+    assert "gamma" in result.stderr and repr(member_shown) in result.stderr and repr(root_shown) in result.stderr, result.stderr
     assert _refs(origin) == before
 
 

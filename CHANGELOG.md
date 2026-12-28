@@ -86,6 +86,20 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   files says to move them aside rather than "move or remove". The texts of `gr2 review close`, `gr2 review adopt` and
   lane materialize are unchanged.
 
+- **`gr2 store push` no longer prints the login of a remote address in its refusals.** The target, the `grip.toml`
+  advice line and the member/origin refusal now show `***` where a user or token was; the advice line says so.
+- **gr2 no longer prints the login of a remote address in its other messages.** The clone and lane clone failures,
+  the cache and isolation checks, the `store init` disagreement, the review origin refusals, `sync wait`, `gr2 add` at a
+  root, the link url refusal, `gr2 review rebind`, the member list of `gr2 workspace init`, a pull or push given an
+  address in place of a remote's name, and a pull that cannot clone a member show `***` where a user or token was. git
+  still gets the address whole.
+- **`gr2 review publish --remote`, `review receive` and the `review show` member lines leave out the login too.**
+  Their JSON receipts show `***` where a user or token was in the remote. `review show --json` and the pin rows keep
+  the address whole, since `review bind --rows-json` reads it back. When a publish is refused because the branch
+  moved, the printed pull names the clone's own remote for that address (`git pull --no-rebase origin feat`); if no
+  remote of the clone has that address, the pull names the address as before, unless it carries a login: then gr2
+  prints what to check and no command.
+
 - **`gr2 push` no longer sends a root that pins a member at a commit no remote holds.** After `gr2 promote`, the new
   pin is only in the member's checkout until push sends it. When that checkout was removed,
   push used to skip the member and send the root anyway, and nobody could check it out; a folder it could not read

@@ -96,8 +96,10 @@ def _publish_unresolved_merge(workspace: str, review: str, clone: str) -> str:
 
 def _publish_feature_moved(workspace: str, clone: str, remote: str, observed: str) -> str | None:
     """feature_moved's `next`: pull the remote's commits, then pin again. publish pushes head:refs/heads/<branch>
-    without -u, so the clone usually has no upstream and a bare pull fails; the pull names the member's recorded
-    remote and the branch the refusal observed (`remote <branch> at <sha>`). Neither known: no command is safe."""
+    without -u, so the clone usually has no upstream and a bare pull fails; the pull names the clone's remote whose
+    address is the member's recorded one (with none, the address itself when it carries no login), and the branch the
+    refusal observed (`remote <branch> at <sha>`). Either unknown: no command is safe, and the check line says what to
+    do."""
     seen = re.fullmatch(r"remote (\S+) at (\S+)", observed)
     if not seen or not remote:
         return None
@@ -141,6 +143,10 @@ PUBLISH_REFUSED_CHECK = {
     "review_remote_required": ("check: pass --remote <https url of the review remote>; the member's recorded remote "
                                "is neither HTTPS nor an absolute path, and --remote sends the review ref only"),
     "remote_unreadable": "check: the member's recorded remote URL, the network, and your access to it; then rerun",
+    "feature_moved": lambda clone: (f"check: the remote's branch has commits the pinned head lacks, and no remote of "
+                                    f"{_shown(clone)} has the address the review recorded, which carries a login (gr2 "
+                                    "review show prints it without the login); pull those commits into the clone, "
+                                    "then gr2 review pin and publish the new gr: id"),
     "remote_credentials": "check: the recorded remote carries a credential; pin again from a clone whose remote has none",
     "visibility_mismatch": ("check: see each member's visibility with gr2 review show <workspace> <review>; a member with no declared visibility must declare one (gr2 review pin --visibility "
                             "<key>=public|private); a private member can go only to a private or host-local remote "

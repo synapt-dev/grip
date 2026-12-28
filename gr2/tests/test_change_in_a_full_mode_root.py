@@ -9,6 +9,7 @@ import subprocess
 import pytest
 
 from gr2.python_cli import griplink
+from gr2.python_cli.review_run import strip_ansi
 
 from tests.test_clone_workspace import MEMBERS, git, gr2, here, pushed  # noqa: F401
 
@@ -45,12 +46,12 @@ def test_the_road_status_names_ends_in_one_review_of_every_member(root):
     assert out.stdout.splitlines() == [f"{m}: topic {heads[m][:7]} (1 paths)" for m in MEMBERS]
     before = git(root, "for-each-ref")
     out = gr2("review", "pin")
-    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    said = " ".join(strip_ansi(out.output + out.stderr).replace("│", " ").split())
     assert out.exit_code == 2 and "base_not_live_head" in said and " rebase origin/main), then pin again" in said, said
     fetch = said.split("remote-tracking tip; ", 1)[1].split(", then ", 1)[0]
     assert subprocess.run(["sh", "-c", fetch], cwd=root).returncode == 0, fetch  # the step it names, as printed
     out = gr2("review", "pin")
-    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    said = " ".join(strip_ansi(out.output + out.stderr).replace("│", " ").split())
     assert out.exit_code == 2 and "no review id was minted" in said, said
     assert "cannot pin: api (" in said and "git -C api rebase origin/main, then pin" in said, said
     assert git(root, "for-each-ref") == before, "half of a change is never pinned"
@@ -64,7 +65,7 @@ def test_a_member_left_out_on_purpose_does_not_stop_the_pin_of_the_other(root):
     _edit(root, *MEMBERS)
     assert _change(*MEMBERS).exit_code == 0
     out = gr2("review", "pin", "--members", "web")
-    said = out.output + out.stderr
+    said = strip_ansi(out.output + out.stderr)
     assert out.exit_code == 0 and _heads(root)["web"][:12] in said and "api (excluded by --members)" in said, said
 
 
@@ -73,7 +74,7 @@ def test_a_member_with_nothing_of_its_own_is_left_alone_and_said(root):
     _edit(root, "web")
     assert _change("web").exit_code == 0
     out = gr2("review", "pin")
-    said = out.output + out.stderr
+    said = strip_ansi(out.output + out.stderr)
     assert out.exit_code == 0 and _heads(root)["web"][:12] in said and "not pinned: api (" in said, said
 
 
@@ -86,7 +87,7 @@ def test_a_member_whose_change_is_still_on_the_root_stops_the_pin_of_the_other(r
     assert out.exit_code == 0, out.output + out.stderr
     before = git(root, "for-each-ref")
     out = gr2("review", "pin")
-    said = " ".join((out.output + out.stderr).replace("│", " ").split())
+    said = " ".join(strip_ansi(out.output + out.stderr).replace("│", " ").split())
     assert out.exit_code == 2 and "cannot pin: api (carries a change on the root" in said and "gr2 promote api" in said, said
     assert git(root, "for-each-ref") == before
 

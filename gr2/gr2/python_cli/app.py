@@ -3423,29 +3423,10 @@ def _repo_status_targets(workspace_root: Path, spec_doc, spec_path: Path, *, spe
     root never took. Unit rows come from the spec as before."""
     from . import grip_cli
 
-    targets = repo_proto.derive_targets(workspace_root, spec_doc)
-    if spec_given or not grip._is_native_workspace(workspace_root):
-        return targets
-    if gitops.run(workspace_root, "rev-parse", "-q", "--verify", "HEAD").returncode:
-        return targets
-    try:
-        members = grip_cli._native_members(workspace_root, "HEAD")
-        shared = [
-            repo_proto.RepoTarget(
-                scope="shared",
-                target_name=member["name"],
-                repo_name=member["name"],
-                path=workspace_root / member["path"],
-                url=member["remote"],
-                pin=member.get("pin"),
-            )
-            for member in members
-        ]
-    except (RuntimeError, ValueError, KeyError) as exc:
-        typer.echo(f"gr2: cannot read grip.toml at HEAD ({exc}); the shared rows come from {spec_path}",
-                   err=True)
-        return targets
-    return shared + [target for target in targets if target.scope != "shared"]
+    if spec_given:
+        return repo_proto.derive_targets(workspace_root, spec_doc)
+    return grip_cli.root_targets(workspace_root, spec_doc,
+                                 grip_cli.root_shared_repos(workspace_root, "repo status", spec_path))
 
 
 @repo_app.command("status")

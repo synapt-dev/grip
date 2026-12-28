@@ -255,9 +255,10 @@ def test_a_hooks_trust_line_names_the_spec_member_quoted(tmp_path, monkeypatch, 
     (workspace / ".grip" / "workspace_spec.toml").write_text("")
     target = SimpleNamespace(name=name, path=tmp_path / "member")
     monkeypatch.setattr(app_mod, "repo_proto", SimpleNamespace(
-        read_workspace_spec=lambda *_a: {}, read_policy=lambda *_a: {}, derive_targets=lambda *_a: [target],
+        read_workspace_spec=lambda *_a: {}, read_policy=lambda *_a: {},
         inspect_repo=lambda *_a: None, policy_for=lambda *_a: None, classify=lambda *_a: None,
         render_table=lambda *_a: ""))
+    monkeypatch.setattr("gr2.python_cli.grip_cli.root_targets", lambda *_a: [target])
     monkeypatch.setattr(app_mod, "load_repo_hooks", lambda *_a: {"hook": 1})
     monkeypatch.setattr(app_mod, "consent_member_key", lambda *_a: "k")
     monkeypatch.setattr(app_mod, "consent_state", lambda *_a: (state, None))

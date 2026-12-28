@@ -305,6 +305,36 @@ def _one_branch(root: Path, *verb: str) -> None:
                               f"{shlex.join(verb)} again", 3)
 
 
+def _names(raw: str | None) -> list[str]:
+    return [p for p in (raw or "").split("\0") if p]
+
+
+def _of_the_root(path: str) -> bool:
+    """A file of the root itself, a README say: not one gr2 keeps for a member under <member>.griplink/."""
+    return not path.split("/")[0].endswith(".griplink")
+
+
+def root_changes(root: Path) -> tuple[list[str], list[str]]:
+    """The root's own tracked files with a change: (staged, not staged). Members' folders are not looked into."""
+    got = []
+    for args in (("diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", "HEAD"),
+                 ("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=all")):
+        r = gitops.run(root, *args)
+        if r.returncode:
+            raise GriplinkRefusal(f"git cannot tell what changed at the root: {(r.stderr or '').strip()}", 5)
+        got.append([p for p in _names(r.stdout) if _of_the_root(p)])
+    return got[0], got[1]
+
+
+def _write_out(root: Path) -> None:
+    """Write the root's index to its folder, save the root's own files a person changed or removed and did not stage:
+    those are theirs, and no commit takes them unasked."""
+    kept = set(root_changes(root)[1])
+    todo = [p for p in _names(_git(root, "ls-files", "-z")) if p not in kept]
+    if todo:
+        _git(root, "checkout-index", "-f", "-z", "--stdin", input="\0".join(todo) + "\0")
+
+
 def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None = None,
          extra_stook_parents: tuple[str, ...] = ()) -> tuple[str, str]:
     """Write the STOOK (the names, its own chain) and the SHADOW (every branch followed to its sha, the shas as
@@ -328,7 +358,7 @@ def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None 
     _git(root, "update-ref", SHADOW, shadow)
     _git(root, "reset", "-q", "--soft", shadow)
     _git(root, "read-tree", shadow)
-    _git(root, "checkout-index", "-a", "-f")
+    _write_out(root)
     for p, v in resolved.items():  # a branch with nothing behind it yet has no field in the shadow
         if v is None and (root / p).exists():
             (root / p).unlink()
@@ -729,6 +759,11 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
         for m in _links(root, _git(root, "write-tree")):
             if (member_dir(root, m) / ".git").exists():
                 _git(member_dir(root, m), "add", "-u")
+        own = root_changes(root)[1]
+        if own:
+            _git(root, "add", "-u", "--pathspec-from-file=-", "--pathspec-file-nul",
+                 input="".join(f":(top,literal){p}\0" for p in own))
+    own = root_changes(root)[0]
     moved, skipped, absent, taken_back, changes = [], [], [], [], []
     for m, s in _links(root, _git(root, "write-tree")).items():  # every member is read before any name moves
         if not (member_dir(root, m) / ".git").exists():
@@ -756,18 +791,22 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
         _git(root, "update-ref", member_ref(m), new)
         _note_held(root, member_dir(root, m), new)
         moved.append(m)
-    if not moved and not _pending(root):
+    if not moved and not own and not _pending(root):
         now = {p: _follow(root, v) for p, v in _stook_fields(root).items()}
         then = _fields(root, _tree_of(root, "HEAD"))
         if all(now.get(p) == then.get(p) for p in set(now) | set(then)):
             un = unstaged(root)
             lines = [f"{m}: changes not staged for commit: {' '.join(ps)}" for m, ps in un.items()]
-            lines.append('no changes added to commit (use "git add" inside a member, or "gr2 commit -a")' if un
+            mine = root_changes(root)[1]
+            if mine:
+                lines.append(f"the root's own files: changes not staged for commit: {' '.join(mine)}")
+            lines.append('no changes added to commit (use "git add" inside a member, or "gr2 commit -a")' if un or mine
                          else "nothing to commit, working tree clean")
             lines += [absent_line(m) for m in absent]
             raise GriplinkRefusal("\n".join(lines), 1)
     stook, shadow = _cut(root, message, [_git(root, "rev-parse", "HEAD")])
-    return {"moved": moved, "skipped": skipped, "absent": absent, "taken_back": taken_back, "stook": stook, "shadow": shadow}
+    return {"moved": moved, "skipped": skipped, "absent": absent, "taken_back": taken_back, "stook": stook, "shadow": shadow,
+            "root": own}
 
 
 def status(root: Path) -> dict:
@@ -794,8 +833,10 @@ def status(root: Path) -> dict:
     free = [m for m in edits if (m not in held or m in own)
             and _try(member_dir(root, m), "symbolic-ref", "--short", "-q", "HEAD")
             and gitops.run(member_dir(root, m), "diff", "--cached", "--quiet").returncode == 0]
+    mine = root_changes(root) if _cur(root, "HEAD") else ([], [])
     return {"moved": moved, "unstaged": edits, "staged": [m for m in held if m not in own], "pinless": pinless,
-            "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free}
+            "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free,
+            "root_staged": mine[0], "root_unstaged": mine[1]}
 
 
 def _own_commits(root: Path, m: str) -> tuple[str, str] | None:
@@ -818,6 +859,11 @@ def status_lines(found: dict) -> list[str]:
     own, free = found.get("own", {}), found.get("free", [])
     lines = [f"status: on {found['branch']}, upstream {found['upstream']}; " + (
         "changes to commit: " + ", ".join(found["moved"]) if found["moved"] else "nothing to commit")]
+    if found.get("root_staged"):
+        lines.append(f"the root's own files: changes to commit: {' '.join(found['root_staged'])}")
+    if found.get("root_unstaged"):
+        lines.append(f"the root's own files: changes not staged for commit: {' '.join(found['root_unstaged'])} "
+                     '(use "git add" at the root, or "gr2 commit -a")')
     lines += [f'{m}: changes not staged for commit: {" ".join(ps)} (use "git add" inside {m}, or "gr2 commit -a")'
               for m, ps in found["unstaged"].items()]
     if free:
@@ -1912,6 +1958,21 @@ def _pull_no_main(root: Path, remote: str) -> dict:
                           "again", 5)
 
 
+def _root_in_the_way(root: Path, mine: str, theirs: str) -> None:
+    """Refuse when a file the remote root adds stands at the root already, untracked and with other content."""
+    new = _names(_git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", mine, theirs))
+    hit = []
+    for p in new:
+        if not _of_the_root(p) or not os.path.lexists(root / p):
+            continue
+        here = gitops.run(root, "hash-object", "--no-filters", "--", p) if (root / p).is_file() else None
+        if here is None or here.returncode or here.stdout.strip() != _git(root, "rev-parse", f"{theirs}:{p}"):
+            hit.append(p)
+    if hit:
+        raise GriplinkRefusal(f"the pull would overwrite {', '.join(hit)} at the root (untracked there); nothing was "
+                              "pulled. next: move them aside, then pull again", 3)
+
+
 def pull(root: Path, remote: str = "origin") -> dict:
     """Fetch the remote root, then fast-forward or merge, as git pull does. Refused, with nothing changed: work not in
     a commit (a checkout would overwrite it); a record moved on both sides (a record merge is not built); a member
@@ -1928,6 +1989,10 @@ def pull(root: Path, remote: str = "origin") -> dict:
     if left:
         raise GriplinkRefusal(f"your changes in {', '.join(left)} are not committed and the checkout would overwrite "
                               "them; nothing was pulled. next: gr2 commit -a, then pull again", 3)
+    mine = sorted(set().union(*root_changes(root)))
+    if mine:
+        raise GriplinkRefusal(f"your changes in the root's own files {', '.join(mine)} are not committed and the pull "
+                              "could overwrite them; nothing was pulled. next: gr2 commit -a, then pull again", 3)
     rg = f"refs/remotes/{remote}/grip"
     _require_remote(root, remote, "pulled", "pull")
     listed = gitops.run(root, "ls-remote", remote, MAIN)
@@ -2006,6 +2071,7 @@ def pull(root: Path, remote: str = "origin") -> dict:
         scratched = _pins_readable(root, {m: (p, theirs) for m, p in _pins(root, theirs).items()})
         try:
             _plan(root, theirs, committed_from=mine)  # the remote's content, checked before any ref moves
+            _root_in_the_way(root, mine, theirs)
         except BaseException as exc:
             _drop_scratch(root, scratched, exc)
             raise

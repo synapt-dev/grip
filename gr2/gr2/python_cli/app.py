@@ -2938,7 +2938,7 @@ def _root_commit(root, message: str, *, stage_all: bool, amend: bool) -> None:
         typer.echo(griplink_mod().absent_line(m), err=True)
     for m in done["taken_back"]:
         typer.echo(f"{m}: its change is taken back; the workspace holds none for it now")
-    moved = ", ".join(done["moved"]) or "names only"
+    moved = ", ".join(done["moved"] + done["root"]) or "names only"
     if set(done["moved"]) - set(done["taken_back"]):
         typer.echo(f"committed {done['shadow']} at the root ({moved}); each member's change stays staged in "
                    "its own git, not committed there")

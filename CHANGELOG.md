@@ -183,6 +183,10 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - **`gr2 checkout` no longer leaves behind a commit made with plain git inside a member.** In a full-mode workspace a
   member stands on no branch, so the commit was dropped without a word. It now refuses, names the member and the
   commit, and says how to keep the work.
+- **An edit to a file of the workspace root itself, its README say, is no longer dropped.** `gr2 commit` and `gr2 pull`
+  wrote every root file afresh and took an unstaged edit with them, without a word. `gr2 commit` now leaves it alone,
+  `gr2 commit -a` takes it in, `gr2 status` names it, and `gr2 pull` refuses over it, as it does over an untracked file
+  that the other side adds.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

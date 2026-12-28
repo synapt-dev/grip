@@ -239,13 +239,14 @@ def _sync_context(workspace_root: Path, *, actor: str = "system", owner_unit: st
     }
 
 
-def _root_repos(workspace_root: Path, spec: dict[str, object], spec_path: Path) -> tuple[dict[str, object], list]:
+def _root_repos(workspace_root: Path, spec: dict[str, object], spec_path: Path,
+                verb: str = "sync") -> tuple[dict[str, object], list]:
     """(spec, shared repos). On a moved root the shared repositories are grip.toml's members at HEAD
     (`grip_cli.root_shared_repos`); the spec's own rows stay after them in the returned spec, so a lane still finds
     its source repository by name. Any other root: the spec and its own rows, unchanged."""
     from .grip_cli import root_shared_repos
 
-    repos = root_shared_repos(workspace_root, "sync", spec_path)
+    repos = root_shared_repos(workspace_root, verb, spec_path)
     if repos is None:
         return spec, list(spec.get("repos", []))
     # A member the spec also names keeps the spec's pin: record_pin takes the store's record and says when they differ.

@@ -165,12 +165,18 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
                 skipped.append(f"{m.name} (checkout is at its remote-tracking tip {track})")
                 continue
             ancestry = gitops.ancestry_proc(checkout, base, sha, via_cwd=True)
+            if ancestry.returncode == 1 and gitops.ancestry_proc(checkout, sha, base, via_cwd=True).returncode == 0:
+                skipped.append(f"{m.name} (checkout is behind its remote-tracking tip {track} and has no commit of its "
+                               "own to pin)")
+                continue
             if ancestry.returncode == 1:
-                # Neither behind nor "not ahead": the remote moved after promote; the step is the one push prints for
-                # the same state.
-                skipped.append(f"{m.name} (its remote-tracking tip {track} is not an ancestor of its checkout: if the "
+                # Neither behind nor "not ahead": the remote moved after promote, and the step is the one push prints
+                # for the same state; or it moved under commits made on a branch in the member (gr2 change, or git).
+                # The member holds commits of its own, so the others are not pinned without it.
+                refused.append(f"{m.name} (its remote-tracking tip {track} is not an ancestor of its checkout: if the "
                                f"member remote moved after a promote, gr2 promote {shlex.quote(m.name)} again onto the "
-                               "moved tip, then pin)")
+                               "moved tip, then pin; for commits of your own on a branch, git -C "
+                               f"{shlex.quote(m.name)} rebase {track.removeprefix('refs/remotes/')}, then pin)")
                 continue
             if ancestry.returncode != 0:
                 detail = (ancestry.stderr or ancestry.stdout or "").strip().splitlines()
@@ -184,8 +190,12 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
             skipped.append(f"{m.name} (checkout is at the workspace's pin)")
             continue
         ancestry = gitops.ancestry_proc(checkout, m.pin, sha, via_cwd=True)
+        if ancestry.returncode == 1 and gitops.ancestry_proc(checkout, sha, m.pin, via_cwd=True).returncode == 0:
+            skipped.append(f"{m.name} (checkout is behind the workspace's pin and has no commit of its own to pin)")
+            continue
         if ancestry.returncode == 1:
-            skipped.append(f"{m.name} (checkout does not descend from the workspace's pin)")
+            refused.append(f"{m.name} (checkout does not descend from the workspace's pin {m.pin[:12]} and has commits "
+                           f"of its own; git -C {shlex.quote(m.path)} rebase {m.pin[:12]}, then pin)")
             continue
         if ancestry.returncode != 0:
             detail = (ancestry.stderr or ancestry.stdout or "").strip().splitlines()
@@ -193,6 +203,9 @@ def changed_member_rows(workspace_root: Path, only: list[str] | None = None) -> 
                            + (f", git said: {detail[0]}" if detail else ""))
             continue
         rows.append(_row(m, ref, sha, m.pin, checkout))
+    if rows:
+        # A review of the others would say "one change" while these members' part of it stays on the root.
+        refused += [why for why in skipped if why.split(" ", 1)[0] in carried]
     if len(set(branches.values())) > 1:
         # One review is one change set; with no pin to say which commits belong to it, the branch is the only claim.
         refused.append("members on different branches and no workspace pin: "

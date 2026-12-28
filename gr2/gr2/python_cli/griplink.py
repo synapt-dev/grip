@@ -293,7 +293,7 @@ def _set_field(root: Path, path: str, value: str) -> None:
     _pending_file(root).write_text(json.dumps(p, indent=1, sort_keys=True))
 
 
-def _one_branch(root: Path, verb: str) -> None:
+def _one_branch(root: Path, *verb: str) -> None:
     """Full mode carries one root branch for now: any root branch but main is refused by name, with the next step."""
     branch = _try(root, "symbolic-ref", "--short", "-q", "HEAD")
     if branch != "main":
@@ -302,7 +302,7 @@ def _one_branch(root: Path, verb: str) -> None:
         else:
             step = "git switch main"
         raise GriplinkRefusal(f"{branch or 'a detached HEAD'}: {ONE_BRANCH}; next: {step}, then gr2 "
-                              f"{shlex.quote(verb)} again", 3)
+                              f"{shlex.join(verb)} again", 3)
 
 
 def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None = None,
@@ -338,21 +338,100 @@ def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None 
 
 
 # ---- the store ---------------------------------------------------------------------------------------------------
+INIT_AGAIN = "then gr2 store init --mode full again. Nothing was changed"
+#: What git leaves in its folder while a merge, a rebase or the like is not finished.
+_UNDER_WAY = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply",
+              "sequencer")
+
+
+def _step_to_a_branch(root: Path) -> str:
+    """The git command that puts HEAD on a branch with commits: main where there is one, then one that is here."""
+    seen = [line.split(" ") for line in _git(root, "for-each-ref", "--format=%(refname) %(refname:lstrip=2) %(symref)",
+                                             "refs/heads", "refs/remotes").splitlines()]
+    here = [short for ref, short, *sym in seen if ref.startswith("refs/heads/") and not any(sym)]
+    there = [short for ref, short, *sym in seen if ref.startswith("refs/remotes/") and not any(sym)]
+    if "main" in here:
+        return "git switch main"
+    for short in there:
+        if short.partition("/")[2] == "main":
+            return f"git switch --track {shlex.quote(short)}"
+    if here:
+        return f"git switch {shlex.quote(here[0])}"
+    if there:
+        return f"git switch --track {shlex.quote(there[0])}"
+    return "git switch -c main COMMIT, with the tag or commit it should start from"
+
+
+def _known_state(root: Path) -> str:
+    """Which of the three states that init knows this folder is in: "new" (no repository), "empty" (a repository without
+    a single ref) or "main" (on main, which has a commit, with nothing uncommitted). Any other state is refused with
+    nothing changed, one that nobody thought of too: init makes a commit and may move HEAD."""
+    if not os.path.lexists(root / ".git"):
+        if all((root / name).exists() for name in ("HEAD", "objects", "refs")) or \
+                _try(root, "rev-parse", "--is-inside-git-dir") == "true":
+            raise GriplinkRefusal(f"{root} is a bare repository or lies inside one; make the root in a new directory. "
+                                  "Nothing was changed", 3)
+        return "new"
+    if (root / ".git").is_symlink() or not (root / ".git").is_dir() or \
+            _git(root, "rev-parse", "--is-bare-repository") == "true" or \
+            not os.path.samefile(_git(root, "rev-parse", "--show-toplevel"), root):
+        raise GriplinkRefusal(f"{root} is a linked worktree, a submodule, or a repository whose files or .git folder lie "
+                              "elsewhere; make the root in a new directory. Nothing was changed", 3)
+    if any((root / ".git" / name).exists() for name in _UNDER_WAY):
+        raise GriplinkRefusal(f"{root}: a merge, a rebase or the like is not finished; git status says how to finish or "
+                              f"end it, {INIT_AGAIN}", 3)
+    # the option, since a user's status.showUntrackedFiles=no would hide a file that init then writes over
+    if _git(root, "status", "--porcelain", "--untracked-files=normal"):
+        raise GriplinkRefusal(f"{root} has files that are not committed; commit or remove them, {INIT_AGAIN}", 3)
+    if _cur(root, "HEAD") is None:
+        if not _git(root, "for-each-ref", "--count=1"):
+            return "empty"
+        raise GriplinkRefusal(f"{root} has commits, but the branch it is on has none; next: {_step_to_a_branch(root)}, "
+                              f"{INIT_AGAIN}", 3)
+    _one_branch(root, *"store init --mode full".split())
+    if any(line[0] != "H" for line in _git(root, "ls-files", "-v").splitlines()):
+        raise GriplinkRefusal(f"{root}: git is told to pass over some of its files (a sparse checkout, or files marked "
+                              "assume-unchanged or skip-worktree), so an edit in them would not be seen; undo that, "
+                              f"{INIT_AGAIN}", 3)
+    if any(mode == "160000" for mode, _, _ in _ls_tree(root, "HEAD", recursive=True).values()):
+        raise GriplinkRefusal(f"{root} holds submodules, which full mode does not take over; make the root in a new "
+                              "directory. Nothing was changed", 4)
+    return "main"
+
+
+def writes_as(root: Path) -> str:
+    """The name and address git writes this root's commits under: "Name <address>"."""
+    return _git(root, "var", "GIT_AUTHOR_IDENT").rsplit(">", 1)[0] + ">"
+
+
 def init(root: Path) -> str:
-    """A new full-mode root: main (the shadow) and an empty STOOK."""
+    """A full-mode root: main (the shadow) and an empty STOOK. A repository that is there already becomes the root
+    with its history as it is; one without a commit gets the first one, on main."""
     root.mkdir(parents=True, exist_ok=True)
-    _git(root, "init", "-q", "-b", "main", ".")
+    try:
+        state = _known_state(root)
+    except gitops.GitError as exc:
+        raise GriplinkRefusal(f"{root}: git cannot read the repository there: {exc}. Nothing was changed", 3)
+    if state != "main" and os.path.lexists(root / "README.md"):  # an ignored one, too
+        raise GriplinkRefusal(f"{root} has a README.md that is not committed, and a new root gets one of its own; commit "
+                              "yours first (git init -b main, git add -f README.md, git commit -m readme), then run it "
+                              "again. Nothing was changed", 3)
+    if state == "new":
+        _git(root, "init", "-q", "-b", "main", ".")
     _git(root, "config", "fetch.recurseSubmodules", "false")
-    (root / "README.md").write_text(f"# {root.name}\n")
-    _git(root, "add", "README.md")
-    _git(root, "commit", "-q", "--no-verify", "-m", "workspace")
+    if state != "main":
+        _git(root, "symbolic-ref", "HEAD", MAIN)
+        (root / "README.md").write_text(f"# {root.name}\n")
+        _git(root, "add", "README.md")
+        _git(root, "commit", "-q", "--no-verify", "-m", "workspace")
     _git(root, "update-ref", STOOK, _git(root, "commit-tree", _git(root, "rev-parse", "HEAD^{tree}"), input="stook\n"))
     return _git(root, "rev-parse", "HEAD")
 
 
-def add(root: Path, m: str, url: str) -> str:
-    """Add a member at its remote's HEAD: the gitlink pin, the symlink, .gitmodules (ignore = dirty), and a head that
-    follows the member's own STOOK. Returns the new shadow."""
+def add(root: Path, m: str, url: str, ref: str | None = None) -> str:
+    """Add a member at its remote's HEAD, or at the branch `ref` names: the gitlink pin, the symlink, .gitmodules
+    (ignore = dirty, and that branch when it is not main), and a head that follows the member's own STOOK. Returns the
+    new shadow."""
     _one_branch(root, "add")
     _check_name(m)
     _check_url(m, url)
@@ -360,22 +439,34 @@ def add(root: Path, m: str, url: str) -> str:
     if mrepo.parent.exists():
         raise GriplinkRefusal(f"{m}: {mrepo.parent.name} is already at this root (an existing member, or one left by an "
                               "earlier add); nothing was changed", 3)
+    own = f"{m}.griplink/{PIN}"
+    if os.path.lexists(root / m) and not ((root / m).is_symlink() and os.readlink(root / m) == own):
+        raise GriplinkRefusal(f"{m}: this root has a file, folder or link of that name; give the member another name. "
+                              "Nothing was changed", 3)
     mrepo.parent.mkdir(parents=True)
     try:
-        gitops.out(root, "clone", "-q", "--", url, str(mrepo))
+        gitops.out(root, "clone", "-q", *(["--branch", ref] if ref else []), "--", url, str(mrepo))
     except gitops.GitError:
         import shutil
 
         shutil.rmtree(mrepo.parent)  # this call made it, and the clone left it unusable
         raise
+    own_line = _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD")  # the branch asked for, or the remote's HEAD
+    if ref and own_line != ref:  # git clone --branch takes a tag too, and leaves the checkout on no branch
+        import shutil
+
+        shutil.rmtree(mrepo.parent)
+        raise GriplinkRefusal(f"{m}: {ref} is not a branch of its remote; nothing was added", 3)
     pin = _git(mrepo, "rev-parse", "HEAD")
     gm = str(root / ".gitmodules")
     _git(root, "config", "-f", gm, f"submodule.{m}.path", f"{m}.griplink/{PIN}")
     _git(root, "config", "-f", gm, f"submodule.{m}.url", url)
     _git(root, "config", "-f", gm, f"submodule.{m}.ignore", "dirty")
+    if own_line and own_line != "main":  # main is what an absent line means (member_branch)
+        _git(root, "config", "-f", gm, f"submodule.{m}.branch", own_line)
     link = root / m
     if not link.is_symlink() and not link.exists():
-        link.symlink_to(f"{m}.griplink/{PIN}")
+        link.symlink_to(own)
     _git(root, "add", ".gitmodules", m)
     _git(root, "update-index", "--add", "--cacheinfo", f"160000,{pin},{m}.griplink/{PIN}")
     _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))
@@ -605,8 +696,10 @@ def status(root: Path) -> dict:
     than the shadow holds ("api", or "api/r1" for a record), "unstaged": {member: tracked paths not staged},
     "staged": [members with a staged change no GripCommit holds], "pinless": {member: pin it lacks, 12 chars},
     "unreadable": [members git could not be read for], "branch": the root branch, "upstream": its upstream
-    ("origin/main"), or "none" when it has none}. A checkout that did not finish or is not its own refuses
-    (_refuse_unfinished): its staged deletions are no change of the person's."""
+    ("origin/main"), or "none" when it has none, "own": {member: (branch, commit)} for a member whose own commits are
+    past its pin with nothing else staged, "free": [members `gr2 change` can take: edits, nothing staged, on a branch]}.
+    A checkout that did not finish or is not its own refuses (_refuse_unfinished): its staged deletions are no change
+    of the person's."""
     for m in _links(root, _git(root, "write-tree")):
         if (member_dir(root, m) / ".git").exists():
             _refuse_unfinished(m, member_dir(root, m), None, "status")
@@ -617,8 +710,25 @@ def status(root: Path) -> dict:
     up = _try(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     upstream = up if up else "none"
     held, pinless, unreadable = staged(root)
-    return {"moved": moved, "unstaged": unstaged(root), "staged": held, "pinless": pinless,
-            "unreadable": unreadable, "branch": branch, "upstream": upstream}
+    edits = unstaged(root)
+    own = {m: at for m in held if (at := _own_commits(root, m))}
+    free = [m for m in edits if (m not in held or m in own)
+            and _try(member_dir(root, m), "symbolic-ref", "--short", "-q", "HEAD")
+            and gitops.run(member_dir(root, m), "diff", "--cached", "--quiet").returncode == 0]
+    return {"moved": moved, "unstaged": edits, "staged": [m for m in held if m not in own], "pinless": pinless,
+            "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free}
+
+
+def _own_commits(root: Path, m: str) -> tuple[str, str] | None:
+    """(branch, commit) when all that member m holds past its pin is its own commits: HEAD is past the pin and the index
+    is HEAD's. The staged check reads the index against the PIN, so such a member would else read as staged work."""
+    mrepo = member_dir(root, m)
+    pin = _ls_tree(root, _links(root, _git(root, "write-tree"))[m])[PIN][2]
+    head = _try(mrepo, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    if (not head or head == pin or gitops.is_ancestor(mrepo, pin, head) is not True
+            or gitops.run(mrepo, "diff", "--cached", "--quiet").returncode):
+        return None
+    return _try(mrepo, "symbolic-ref", "--short", "-q", "HEAD") or "a detached HEAD", head
 
 
 def status_lines(found: dict) -> list[str]:
@@ -626,14 +736,63 @@ def status_lines(found: dict) -> list[str]:
     commit: <entries>", then each member's unstaged tracked changes, as git status names them, then each member whose
     staged change `gr2 commit` would take (no paths; a member with both kinds gets both lines), then each member whose
     checkout lacks its pin, then each member git could not be read for."""
+    own, free = found.get("own", {}), found.get("free", [])
     lines = [f"status: on {found['branch']}, upstream {found['upstream']}; " + (
         "changes to commit: " + ", ".join(found["moved"]) if found["moved"] else "nothing to commit")]
     lines += [f'{m}: changes not staged for commit: {" ".join(ps)} (use "git add" inside {m}, or "gr2 commit -a")'
               for m, ps in found["unstaged"].items()]
+    if free:
+        lines.append("for a branch in each member, which gr2 review pin takes: gr2 change <branch> -m <message> "
+                     + " ".join(f"--repo-path {shlex.quote(m)}" for m in free) + ", at the root")
     lines += [f'{m}: changes staged for gr2 commit (use "gr2 commit")' for m in found.get("staged", [])]
+    lines += [f"{m}: its own commit {sha[:12]} on {branch} is past the pin (gr2 review pin takes it into a review)"
+              for m, (branch, sha) in own.items()]
     lines += [f"{m}: its checkout does not hold its recorded pin {pin}" for m, pin in found.get("pinless", {}).items()]
     lines += [f"{m}: git could not be read for its staged change (unreadable, not clean)" for m in found.get("unreadable", [])]
     return lines
+
+
+def member_lines(root: Path) -> list[str]:
+    """One line per member, clean or not, in the words and the order `gr2 status` gives at a store root: its state,
+    branch, head, pin, how far it is ahead of and behind its upstream, and how many entries are not committed."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .grip_cli import _store_status_line
+
+    pins = {m: _ls_tree(root, s)[PIN][2] for m, s in sorted(_links(root, _git(root, "write-tree")).items())}
+    with ThreadPoolExecutor(max_workers=8) as pool:  # each row asks its remote, as the store's status does
+        rows = list(pool.map(lambda m: _member_row(root, m, pins[m]), pins))
+    return [_store_status_line(row) + row["note"] for row in rows]
+
+
+def _member_row(root: Path, m: str, pin: str) -> dict:
+    """A member against its pin and its upstream: the upstream of the branch it is on, or the branch the root
+    records for it, or the remote's own HEAD."""
+    mrepo = member_dir(root, m)
+    from .grip_cli import _NOT_INSPECTED, STORE_STATUS_NOTES, _member_inspection
+
+    head = _try(mrepo, "rev-parse", "-q", "--verify", "HEAD^{commit}") if (mrepo / ".git").exists() else None
+    row = {"name": m, "pin": pin, "head": head}
+    if head is None:
+        return {**row, **_NOT_INSPECTED, "state": "cannot-measure", "note": "  (not checked out here; gr2 checkout brings it)"}
+    up = _try(mrepo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if not up and _try(root, "config", "--blob", "HEAD:.gitmodules", f"submodule.{m}.branch"):
+        try:  # after a clone a member stands on no branch, so the root's line says which one it was taken from
+            up = f"origin/{member_branch(root, m, 'read')}"
+        except GriplinkRefusal:
+            return {**row, **_NOT_INSPECTED, "state": "cannot-measure",
+                    "note": f"  (its .gitmodules branch line is no branch name; fix submodule.{m}.branch and commit)"}
+    up = up or _try(mrepo, "rev-parse", "--abbrev-ref", "origin/HEAD") or ""
+    remote, _, branch = up.partition("/")
+    tip, why = gitops.branch_now(mrepo, remote, branch) if branch else (None, "it has no upstream branch")
+    if tip is None:
+        return {**row, **_member_inspection(mrepo, None), "state": "cannot-measure", "note": f"  ({why})"}
+    if gitops.is_ancestor(mrepo, pin, tip) is not True:
+        state, note = "missing", "  (the upstream branch does not contain the pin)"
+    else:
+        state = "unpinned" if head != pin else "stale" if tip != pin else "upstream"
+        note = STORE_STATUS_NOTES.get(state, "")
+    return {**row, **_member_inspection(mrepo, tip), "state": state, "note": note}
 
 
 def record(root: Path, m: str, rid: str, text: str = "", kind: str = "review") -> str:
@@ -1792,6 +1951,18 @@ def pull(root: Path, remote: str = "origin") -> dict:
 
 
 # ---- promote (step 4) ------------------------------------------------------------------------------------------------
+def _move_member(mrepo: Path, pin: str, sha: str) -> None:
+    """The member's checkout moves from the pin to the promoted commit. A member on a branch that stands at the pin
+    stays on it and the branch moves forward with it, as a commit made there would; a branch that stands elsewhere, or
+    that the new commit does not descend from, is left where it is and the checkout is detached."""
+    branch = _try(mrepo, "symbolic-ref", "-q", "HEAD")
+    follows = branch and _cur(mrepo, branch) == pin and _anc(mrepo, pin, sha) is True
+    _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+    if follows:
+        _git(mrepo, "update-ref", branch, sha, pin)
+        _git(mrepo, "symbolic-ref", "HEAD", branch)
+
+
 def _reland_promoted(root: Path, m: str, mrepo: Path, pin: str) -> tuple[str, int] | None:
     """13.8 q1 for a change already promoted to a member commit (13.2 promote: "already a member commit the remote
     lacks"): when the member's branch, as push or pull last fetched it (no network here), has moved past the pin and
@@ -1895,7 +2066,7 @@ def promote(root: Path, m: str) -> dict:
             return {"member": m, "commit": None, "paths": 0, "shadow": shadow}
         sha, paths = relanded
         _refuse_overwrite(mrepo, m, sha)
-        _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+        _move_member(mrepo, pin, sha)
         _git(root, "update-index", "--cacheinfo", f"160000,{sha},{m}.griplink/{PIN}")
         _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))
         shadow = _cut(root, f"promote {m} -> {sha[:12]}", [shadow])[1]
@@ -1955,7 +2126,7 @@ def promote(root: Path, m: str) -> dict:
     _refuse_overwrite(mrepo, m, tree)
     sha = _git(mrepo, "commit-tree", tree, "-p", parent, input=rd(GC_MSG), env=env)
     # every check is behind us: now the refs move, the member's first
-    _git(mrepo, "checkout", "-q", "--detach", "-f", sha)
+    _move_member(mrepo, pin, sha)
     _git(root, "update-ref", "-d", member_ref(m))
     _git(root, "update-index", "--cacheinfo", f"160000,{sha},{m}.griplink/{PIN}")
     _set_field(root, f"{m}.griplink/{HEADF}", REFP + member_ref(m))

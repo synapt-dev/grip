@@ -21,6 +21,9 @@ FIRST = "status: on main, upstream none; nothing to commit"
 STAGED = '{m}: changes staged for gr2 commit (use "gr2 commit")'
 UNSTAGED = '{m}: changes not staged for commit: {p} (use "git add" inside {m}, or "gr2 commit -a")'
 
+CHANGE = ("for a branch in each member, which gr2 review pin takes: gr2 change <branch> -m <message> "
+          "--repo-path {m}, at the root")
+
 
 def _lines(ws) -> list[str]:
     return griplink.status_lines(griplink.status(ws))
@@ -33,7 +36,7 @@ def test_r1_a_clean_root_prints_only_the_first_line(world):
 def test_r2_an_unstaged_only_member_prints_the_unstaged_line_and_no_staged_line(world):
     ws = world["ws"]
     (ws / "web" / "src" / "f2.py").write_text("web edit\n")
-    assert _lines(ws) == [FIRST, UNSTAGED.format(m="web", p="src/f2.py")]
+    assert _lines(ws) == [FIRST, UNSTAGED.format(m="web", p="src/f2.py"), CHANGE.format(m="web")]
 
 
 def test_r3_a_staged_only_member_prints_the_staged_line_with_no_paths(world):  # M1: drop the staged loop -> red
@@ -55,7 +58,8 @@ def test_r4b_two_members_one_of_each_kind_print_each_once(world):
     ws = world["ws"]
     (ws / "web" / "src" / "f2.py").write_text("web unstaged\n")
     _stage(ws / "api", "src/f1.py", "api staged\n")
-    assert _lines(ws) == [FIRST, UNSTAGED.format(m="web", p="src/f2.py"), STAGED.format(m="api")]
+    assert _lines(ws) == [FIRST, UNSTAGED.format(m="web", p="src/f2.py"), CHANGE.format(m="web"),
+                          STAGED.format(m="api")]
 
 
 def test_r5_a_staged_change_already_in_a_gripcommit_is_not_named(world):  # M3: print any staged diff -> red

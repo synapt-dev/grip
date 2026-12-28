@@ -161,7 +161,10 @@ def test_non_descendant_refuses(two_member_ws: Path, kind: str) -> None:
     result = _invoke("review", "bind", str(ws))
     assert result.exit_code == 2, result.output
     message = _flat(result.stderr)
-    assert "nothing to pin" in message and "alpha (checkout does not descend from the workspace's pin)" in message
+    if kind == "orphan":  # commits of its own that cannot be pinned: a refusal, never "nothing to pin"
+        assert "cannot pin" in message and f"alpha (checkout does not descend from the workspace's pin {pin[:12]}" in message
+    else:
+        assert "nothing to pin" in message and "alpha (checkout is behind the workspace's pin" in message
     assert result.stdout == "" and _refs(ws) == before
 
 
@@ -182,16 +185,21 @@ def test_ancestry_error_not_selected(two_member_ws: Path, monkeypatch: pytest.Mo
     assert result.stdout == "" and _refs(ws) == before
 
 
-def test_mixed_names_orphan_on_stderr_and_stdout_only_id(two_member_ws: Path) -> None:
+def test_mixed_with_an_orphan_mints_no_id_until_it_is_left_out_by_name(two_member_ws: Path) -> None:
     ws = two_member_ws
     _init(ws)
     _, base, head = _unpushed_head(ws)
     beta_pin = _git_out(ws / "beta", "rev-parse", "HEAD")
     beta_head = _orphan(ws / "beta")
     assert _git(ws / "beta", "merge-base", "--is-ancestor", beta_pin, beta_head, check=False).returncode == 1
+    before = _refs(ws)
     result = _invoke("review", "bind", str(ws))
+    assert result.exit_code == 2 and result.stdout == "" and _refs(ws) == before, result.output
+    assert f"cannot pin: beta (checkout does not descend from the workspace's pin {beta_pin[:12]}" in _flat(result.stderr)
+    assert "leave a member out on purpose, name the others with --members" in _flat(result.stderr)
+    result = _invoke("review", "bind", str(ws), "--members", "alpha")
     gr_id = _assert_only_bind_stdout(result)
-    assert "beta (checkout does not descend from the workspace's pin)" in result.stderr
+    assert "beta (excluded by --members)" in result.stderr
     shown = _invoke("review", "show", str(ws), gr_id, "--json")
     [row] = json.loads(shown.stdout)["members"]
     assert (row["key"], row["base"], row["head"]) == ("alpha", base, head)

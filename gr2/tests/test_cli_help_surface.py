@@ -29,9 +29,11 @@ from gr2.python_cli.app import app
 PORCELAIN = frozenset({
     "add",
     "branch",
+    "change",
     "check run",
     "check set",
     "check show",
+    "clone",
     "commit",
     "exec run",
     "footprint",
@@ -126,7 +128,7 @@ def test_the_visible_commands_are_exactly_the_porcelain() -> None:
         f"porcelain but hidden or gone: {sorted(PORCELAIN - visible)}"
     )
     top = {name for name, cmd in _root().commands.items() if not getattr(cmd, "hidden", False)}
-    assert top == TOP_LEVEL and len(top) == 15, sorted(top)
+    assert top == TOP_LEVEL and len(top) == 17, sorted(top)
 
 
 def test_help_and_bare_gr2_list_the_porcelain_and_no_plumbing(colored: bool) -> None:

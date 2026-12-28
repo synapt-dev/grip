@@ -794,7 +794,8 @@ def _stale_tracking_step(source: str, branch: str, member: str) -> str:
     """The step a full-root pin prints when the member remote moved past the tracking tip it pinned from: every value
     from the member's checkout or .gitmodules is quoted, so pasting the step through sh runs only the fetch."""
     return (f"next: the member remote moved past {member}'s remote-tracking tip; git -C {shlex.quote(source)} fetch "
-            f"origin {shlex.quote(branch)}, then gr2 promote {shlex.quote(member)} again onto the moved tip, then pin "
+            f"origin {shlex.quote(branch)}, then gr2 promote {shlex.quote(member)} again onto the moved tip (for commits "
+            f"of your own on a branch: git -C {shlex.quote(source)} rebase {shlex.quote('origin/' + branch)}), then pin "
             "again")
 
 
@@ -2065,6 +2066,49 @@ def footprint_cmd(
     typer.echo(json.dumps(inventory.as_json(root, rows)) if json_output else inventory.table(rows))
 
 
+@app.command("clone")
+def clone_cmd(
+    address: Annotated[str, typer.Argument(help="Address of the workspace's root repository, as git clone takes it.")],
+    folder: Annotated[Optional[Path], typer.Argument(help="Where to put it; defaults to the repository's name.")] = None,
+) -> None:
+    """Clone a workspace: its root repository, then each member at the commit the root records."""
+    from . import grip, root_verbs
+
+    def refuse(text: str, code: int) -> None:
+        typer.echo(f"gr2 clone: {text}", err=True)
+        raise typer.Exit(code=code)
+
+    if not address or address.startswith("-"):
+        refuse("the address must not be empty or start with '-', which git reads as an option", 2)
+    if grip.url_has_credentials(address):
+        refuse("the address contains credentials or cannot be parsed; take them out and use a credential helper", 4)
+    name = _member_name_from_url(address)
+    if folder is None and (not name or name.startswith((".", "-"))):
+        refuse("the address gives no name for a folder; name one: gr2 clone ADDRESS FOLDER", 2)
+    path = (folder or Path(name)).expanduser().resolve()
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        refuse(f"{path} is already there and is not an empty folder; name another one", 4)
+    cloned = gitops.clone("-q", "--", address, str(path))
+    if cloned.returncode:
+        from .grip_cli import _git_detail
+
+        refuse(f"the root could not be cloned ({_git_detail(cloned)}); nothing else was done", 5)
+    root = root_verbs.find(path)
+    if root is None and root_verbs._is_store_root(path):
+        refuse(f"{path} is cloned, but it is inside the workspace of another root, where its members are not filled; "
+               "clone it somewhere outside", 4)
+    if root is None or root.path != path:
+        refuse(f"{path} is cloned, but it is no gr2 workspace: it has no grip.toml and records no member", 4)
+    try:
+        _checkout_root(root)
+    except typer.Exit as exc:
+        if exc.exit_code:
+            typer.echo(f"gr2 clone: the root is at {path}, but its members are not all in place; next: "
+                       f"cd {shlex.quote(str(path))}, then gr2 checkout", err=True)
+        raise
+    typer.echo(f"workspace at {path}")
+
+
 @app.command("status")
 def status_cmd() -> None:
     """Show branch, upstream, and working-tree status for this workspace.
@@ -2081,7 +2125,7 @@ def status_cmd() -> None:
             grip_status_cmd(root=root.path, json_output=False)
             return
         found = _griplink_call(root, "status", griplink_mod().status)
-        for line in griplink_mod().status_lines(found):
+        for line in griplink_mod().status_lines(found) + _griplink_call(root, "status", griplink_mod().member_lines):
             typer.echo(line)
         return
     # This is intentionally a route, not a second status implementation: the
@@ -2471,7 +2515,7 @@ def branch_cmd(
     typer.echo(f"Switched to branch '{name}'")
 
 
-@app.command("change", hidden=True)
+@app.command("change")
 def change_cmd(
     branch: str,
     message: str = typer.Option(..., "--message", "-m", help="Commit message for every member"),
@@ -2739,6 +2783,12 @@ def root_checkout_cmd() -> None:
     if root is None:
         typer.echo(f"gr2 checkout: no workspace root at or above {Path.cwd()}", err=True)
         raise typer.Exit(code=2)
+    _checkout_root(root)
+
+
+def _checkout_root(root) -> None:
+    from . import root_verbs
+
     if root.shape == root_verbs.STORE:
         from .grip_cli import grip_materialize_cmd
 
@@ -2838,7 +2888,7 @@ def _refuse_add_of_a_path_inside(root, arg: str) -> None:
     raise typer.Exit(code=2)
 
 
-def _root_add(root, args: list[str]) -> None:
+def _root_add(root, args: list[str], ref: str | None = None) -> None:
     """At a root, `gr2 add <url> [<name>]` clones a new member and records it."""
     from . import root_verbs
 
@@ -2852,9 +2902,15 @@ def _root_add(root, args: list[str]) -> None:
     if root.shape == root_verbs.STORE:
         from .grip_cli import grip_add_cmd
 
-        grip_add_cmd(value=f"{name}={url}", ref=None, root=root.path)
+        grip_add_cmd(value=f"{name}={url}", ref=ref, root=root.path)
         return
-    shadow = _griplink_call(root, "add", griplink_mod().add, name, url)
+    if ref is not None:
+        try:
+            name_rules.git_ref(ref, "--ref")
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+    shadow = _griplink_call(root, "add", griplink_mod().add, name, url, ref)
     from .read_review import _redact
     typer.echo(f"added {name} at {_redact(url)}; shadow {shadow}")
 
@@ -2924,6 +2980,11 @@ def add_cmd(
         "--include-bytecode",
         help="Also stage untracked Python bytecode (__pycache__/, *.pyc, *.pyo), which add skips by default",
     ),
+    ref: str | None = typer.Option(
+        None,
+        "--ref",
+        help="At a workspace root, with a url to add: the branch to bring the member in on",
+    ),
 ) -> None:
     """Stage paths in one repository, including tracked deletions.
 
@@ -2937,13 +2998,18 @@ def add_cmd(
     if lane and repo_path is not None:
         typer.echo("Error: --lane stages every repo of the lane; do not combine it with --repo-path", err=True)
         raise typer.Exit(code=2)
+    root = _root_for("add", "git add") if ref is not None and not lane and repo_path is None else None
+    if ref is not None and root is None:
+        typer.echo("Error: --ref names the branch of a new member; it goes with gr2 add <url> [<name>] at a workspace "
+                   "root", err=True)
+        raise typer.Exit(code=2)
     if lane:
         _add_in_lane(paths, include_bytecode)
         return
     if repo_path is None:
-        root = _root_for("add", "git add")
+        root = root or _root_for("add", "git add")
         if root is not None:
-            _root_add(root, paths)
+            _root_add(root, paths, ref)
             return
         _refuse_add_at_a_workspace_root_with_a_lane()
     target = (repo_path or Path.cwd()).resolve()
@@ -5935,7 +6001,8 @@ def review_bind(
                 "workspace pin, cannot take the live head as its base), and binding the other members "
                 "alone could review part of the change set; "
                 "no review id was minted. Make the pin readable in that checkout (gr2 store materialize, or fetch "
-                "the pin) and pin again, or name the rows with --repo/--remote/--base/--head or --rows-json"
+                "the pin) and pin again, or name the rows with --repo/--remote/--base/--head or --rows-json. To leave a "
+                "member out on purpose, name the others with --members"
             )
         if not choice.rows:
             if not choice.skipped:

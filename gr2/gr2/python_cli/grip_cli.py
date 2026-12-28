@@ -1469,29 +1469,32 @@ def _write_gitignore(root: Path, members: list[dict[str, str]]) -> None:
     _regenerate_workspace_gitignore(root)
 
 
-def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool) -> None:
+def _griplink_init(root: Path, *, member_paths, clone_values, ref_values, json_output: bool) -> None:
     """Full mode makes a griplink root (section 13): main and an empty STOOK, then each --clone added as a member.
-    It makes a NEW root: a directory that already holds a git repository, and --member (adopt an existing
-    checkout), are refused at 4; full mode has no adopt step."""
+    A repository that is there already, clean and on main, becomes the root with its history as it is. --member (adopt
+    an existing checkout) is refused at 4; full mode has no adopt step."""
     from . import griplink
 
     if member_paths:
         typer.echo("--member: full mode adds members by url (--clone NAME=URL, or gr2 add <url>); adopting an existing "
                    "checkout is not a full-mode step", err=True)
         raise typer.Exit(code=4)
-    if (root / ".git").exists():
-        typer.echo(f"{root} already holds a git repository; full mode makes a new workspace root", err=True)
-        raise typer.Exit(code=4)
     checkouts = sorted(p.name for p in root.iterdir() if (p / ".git").exists()) if root.is_dir() else []
     if checkouts:
         typer.echo(f"{root} already holds git checkouts ({', '.join(checkouts)}); full mode adds members by url, so "
                    "make the root in a new directory with --clone NAME=URL for each", err=True)
         raise typer.Exit(code=4)
-    clones = _parse_clone_values(clone_values) if clone_values else []
+    try:
+        clones = _parse_clone_values(clone_values) if clone_values else []
+        refs = _parse_ref_values(ref_values or [], [name for name, _ in clones])
+    except NativeStoreRefusal as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=exc.code)
     try:
         griplink.init(root)
         for name, url in clones:
-            griplink.add(root, name, url)
+            griplink.add(root, name, url, refs.get(name))
+        author = griplink.writes_as(root)
     except griplink.GriplinkRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=exc.code)
@@ -1499,9 +1502,10 @@ def _griplink_init(root: Path, *, member_paths, clone_values, json_output: bool)
         typer.echo(f"{STORE_INCOMPLETE_PREFIX}{exc}", err=True)
         raise typer.Exit(code=5)
     if json_output:
-        typer.echo(json.dumps({"status": "initialized", "path": str(root), "store": "griplink"}))
+        typer.echo(json.dumps({"status": "initialized", "path": str(root), "store": "griplink", "author": author}))
     else:
         typer.echo(f"Initialized full-mode workspace root at {root}")
+        typer.echo(f"Its commits are written as {author}")
 
 
 def _parse_clone_values(values: list[str], label: str = "--clone values") -> list[tuple[str, str]]:
@@ -1539,6 +1543,28 @@ def _parse_clone_values(values: list[str], label: str = "--clone values") -> lis
     if problems:
         raise NativeStoreRefusal(f"cannot use these {label}: " + "; ".join(problems), 2)
     return parsed
+
+
+def _parse_ref_values(values: list[str], members: list[str]) -> dict[str, str]:
+    """{member: branch} for each `--ref NAME=BRANCH`, or a usage error naming every bad value, before any write."""
+    refs: dict[str, str] = {}
+    problems: list[str] = []
+    for value in values:
+        name, sep, branch = value.partition("=")
+        if not sep or not name or not branch:
+            problems.append(f"{value!r} is not NAME=BRANCH")
+        elif name not in members:
+            problems.append(f"{name!r} is not a member given with --clone")
+        elif name in refs:
+            problems.append(f"{name!r} is given twice")
+        else:
+            try:
+                refs[name] = name_rules.git_ref(branch, "--ref")
+            except ValueError as exc:
+                problems.append(str(exc))
+    if problems:
+        raise NativeStoreRefusal("cannot use these --ref values: " + "; ".join(problems), 2)
+    return refs
 
 
 def _clone_url(url: str) -> str:
@@ -2753,11 +2779,6 @@ def _native_store_commit(
         # grip.toml entry does, or the record would say feat/x in one file and dev in the other
         (root / ".gitmodules").write_text(render_gitmodules(changed), encoding="utf-8")
         _store_git(root, "add", "-f", ".gitmodules")   # -f: the generated .gitignore ignores everything not declared
-    elif full and not has_foreign_gitmodules(root):
-        # A compat store that flips to full carries the .gitmodules gr2 wrote; a recursive clone would try to init
-        # submodules at field-commit ids. gr2's own file is dropped; an adopted superproject's is left alone.
-        _store_git(root, "rm", "-q", "-f", "--cached", "--ignore-unmatch", ".gitmodules")
-        (root / ".gitmodules").unlink(missing_ok=True)
     if has_declaration:
         _store_git(root, "add", ".gitinclude")
     sidecar: list[str] = []   # the field sidecar paths staged (full mode)
@@ -2765,6 +2786,14 @@ def _native_store_commit(
         if full:
             sidecar += _stage_field_sidecar(root, member, layers_by_member.get(member["name"], []))
         _store_git(root, "update-index", "--add", "--cacheinfo", f"160000,{member['pin']},{member['path']}")
+    if full and not has_foreign_gitmodules(root) and (
+            (root / ".gitmodules").exists() or _store_git(root, "ls-files", "--", ".gitmodules").stdout):
+        # A compat store that flips to full carries the .gitmodules gr2 wrote; a recursive clone would try to init
+        # submodules at field-commit ids. gr2's own file is dropped; an adopted superproject's is left alone. After
+        # the loop above, which can still refuse: a commit that is not made takes nothing away.
+        _store_git(root, "rm", "-q", "-f", "--cached", "--ignore-unmatch", ".gitmodules")
+        (root / ".gitmodules").unlink(missing_ok=True)
+        typer.echo(FULL_DROPS_GITMODULES, err=True)
     if full:
         _keep_fields_sparse(root, sidecar)
     if full and changed:
@@ -3792,6 +3821,9 @@ def _native_store_checkout(root: Path, revision: str) -> tuple[str, list[dict[st
 
 # What each state means, said once beside the word in the human table (two operators
 # met `missing` beside pin == head and neither could tell what it referred to). JSON is unchanged.
+FULL_DROPS_GITMODULES = (
+    '.gitmodules is taken out: grip.toml says mode = "full", so a plain git clone --recurse-submodules of this root no '
+    "longer fills its members; after a git clone, gr2 store materialize does")
 STORE_STATUS_NOTES = {
     "layer": "  (the record's layers carry the pin; no remote has it, by design in full mode)",
     "missing": "  (the upstream branch does not contain the pin, and no layer carries it)",
@@ -3804,8 +3836,8 @@ STORE_STATUS_NOTES = {
 
 def _member_inspection(path: Path, upstream: str | None) -> dict[str, object]:
     """What an operator otherwise asks each member with plain git: the branch it is on (null when detached), commits
-    ahead of and behind ``upstream`` (null when no upstream could be measured; the caller passes one only after its
-    fetch succeeded, so this adds no network read), and how many entries its own ``status --porcelain`` lists.
+    ahead of and behind ``upstream`` (null when no upstream could be measured; the caller passes the commit it
+    stands at, read from the remote before, so this adds no network read), and how many entries its own ``status --porcelain`` lists.
 
     The porcelain read runs with GIT_OPTIONAL_LOCKS=0: the member's checkout belongs to the operator, and a plain
     status refreshes stale stat data by REWRITING the member's index, so an inspection would otherwise write."""
@@ -3873,23 +3905,22 @@ def _native_store_status(root: Path) -> tuple[list[dict[str, str | None]], dict[
                          **_member_inspection(path, None)})
             continue
         remote, separator, branch = member["upstream"].partition("/")
-        fetched = _store_git(path, "fetch", "--", remote, check=False) if separator else None
-        measured = bool(separator and remote and branch and fetched is not None and not fetched.returncode)
-        if not measured:
+        tip = gitops.branch_now(path, remote, branch)[0] if separator and remote and branch else None
+        if tip is None:
             state = "cannot-measure"
-        elif gitops.is_ancestor(path, member["pin"], member["upstream"]) is not True:
+        elif gitops.is_ancestor(path, member["pin"], tip) is not True:
             # Full mode records a pin no remote has in LAYERS, so "upstream lacks the pin" is the
             # designed state there, not a loss: `check` calls it `layer`, and status must say the same
             # word for the same member (a healthy layered member used to read `missing`).
             state = "layer" if full and _layers_carry_pin(root, member) else "missing"
         elif head_sha != member["pin"]:
             state = "unpinned"
-        elif _store_git(path, "rev-parse", member["upstream"], check=False).stdout.strip() != member["pin"]:
+        elif tip != member["pin"]:
             state = "stale"
         else:
             state = "upstream"
         rows.append({"name": member["name"], "pin": pin, "gitlink": gitlink, "head": head_sha, "state": state,
-                     **_member_inspection(path, member["upstream"] if measured else None)})
+                     **_member_inspection(path, tip)})
     # The root's status recurses into every member gitlink and the child status would refresh that member's index,
     # so the root read carries GIT_OPTIONAL_LOCKS=0 too (git passes it to the child).
     root_read = gitops.run(root, "status", "--porcelain", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
@@ -4411,6 +4442,14 @@ def grip_init_cmd(
             "(repeatable). The root is created when it does not exist."
         ),
     ),
+    ref_values: list[str] | None = typer.Option(
+        None,
+        "--ref",
+        help=(
+            "With --mode full, the branch a --clone member is brought in on: NAME=BRANCH (repeatable). "
+            "Without it, the remote's HEAD branch."
+        ),
+    ),
     mode: Optional[str] = typer.Option(
         None,
         "--mode",
@@ -4431,11 +4470,15 @@ def grip_init_cmd(
     if mode is not None and mode not in workspace_mode.MODES:
         typer.echo(f'--mode must be "compat" or "full", got {mode!r}', err=True)
         raise typer.Exit(code=2)
+    if ref_values and mode != "full":
+        typer.echo("--ref NAME=BRANCH goes with --mode full; for another store, gr2 store add NAME=URL --ref BRANCH",
+                   err=True)
+        raise typer.Exit(code=2)
     from . import root_verbs
 
     if root_verbs._is_git_root(root) and (root_verbs._has_stook(root) or root_verbs._has_griplink_gitlink(root)):
         # An existing full-mode root: init does not switch a workspace's mode, and a second full init changes nothing.
-        if mode != "full" or member_paths or clone_values:
+        if mode != "full" or member_paths or clone_values or ref_values:
             typer.echo(f"{root} is a full-mode workspace root; init does not switch a workspace's mode, and members "
                        "are added with gr2 add <url>", err=True)
             raise typer.Exit(code=4)
@@ -4446,7 +4489,8 @@ def grip_init_cmd(
     if mode == "full" and not _is_native_workspace(root):
         # A new full-mode root is a griplink root (section 13); an existing store keeps its own engine below, which
         # refuses a mode switch by name.
-        _griplink_init(root, member_paths=member_paths, clone_values=clone_values, json_output=json_output)
+        _griplink_init(root, member_paths=member_paths, clone_values=clone_values, ref_values=ref_values,
+                       json_output=json_output)
         return
     try:
         clones = _parse_clone_values(clone_values) if clone_values else None

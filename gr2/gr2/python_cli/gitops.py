@@ -612,6 +612,27 @@ def ls_remote_oid(listing: str, ref: str) -> str | None:
     return oids[0] if oids else None
 
 
+def branch_now(repo: Path, remote: str, branch: str) -> tuple[str | None, str]:
+    """(the commit `branch` stands at on `remote` now, "") or (None, why it cannot be said). The commit is brought in
+    when the repository lacks it, and no ref is moved and no FETCH_HEAD written: gr2 review pin takes a member's base from
+    its remote-tracking refs, so a look at the status must leave them where they are."""
+    ref, unread = f"refs/heads/{branch}", "its remote could not be read"
+    listed = run(repo, "ls-remote", "--", remote, ref)
+    if listed.returncode:
+        return None, unread
+    try:
+        tip = ls_remote_oid(listed.stdout, ref)
+    except ValueError:
+        return None, unread
+    if tip is None:
+        return None, "its upstream branch is not on the remote"
+    if run(repo, "cat-file", "-e", tip + "^{commit}").returncode:
+        run(repo, "fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--", remote, ref)
+        if run(repo, "cat-file", "-e", tip + "^{commit}").returncode:
+            return None, unread
+    return tip, ""
+
+
 def for_each_ref_rows(listing: str) -> list[str]:
     """The non-empty rows of for-each-ref output, split on "\n" only. A ref name cannot hold "\n" (or any control
     character), but it may hold U+2028 and U+0085, which str.splitlines also cuts at and str.strip/str.split() also

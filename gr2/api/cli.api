@@ -6,6 +6,7 @@ ref   refs/dev.synapt/__overlays__/<member>/...                       reserved
 arg   add paths <str>                                                 stable
 flag  add --include-bytecode                                          stable
 flag  add --lane                                                      stable
+flag  add --ref <str>                                                 stable
 flag  add --repo-path <str>                                           stable
 verb  add                                                             stable
 # apply
@@ -20,10 +21,10 @@ flag  branch --base/--from/--start-point <str>                        stable
 flag  branch --repo-path <str>                                        stable
 verb  branch                                                          stable
 # change
-arg   change branch <str> (hidden)                                    stable
-flag  change --message/-m <str> (hidden)                              stable
-flag  change --repo-path <str> (hidden)                               stable
-verb  change (hidden)                                                 stable
+arg   change branch <str>                                             stable
+flag  change --message/-m <str>                                       stable
+flag  change --repo-path <str>                                        stable
+verb  change                                                          stable
 # check run
 arg   check run command <str>                                         stable
 arg   check run repo <str>                                            stable
@@ -67,6 +68,10 @@ json  check show .status  enum(pass,fail,absent)                      stable
 verb  check show                                                      stable
 # checkout
 verb  checkout (hidden)                                               stable
+# clone
+arg   clone address <str>                                             stable
+arg   clone folder <str>                                              stable
+verb  clone                                                           stable
 # commit
 flag  commit --amend                                                  stable
 flag  commit --lane <str>                                             stable
@@ -174,6 +179,7 @@ flag  grip init --clone <str> (hidden:grip)                           stable
 flag  grip init --json (hidden:grip)                                  stable
 flag  grip init --member <str> (hidden:grip)                          stable
 flag  grip init --mode <str> (hidden:grip)                            stable
+flag  grip init --ref <str> (hidden:grip)                             stable
 flag  grip init --root/-C <str> (hidden:grip)                         stable
 json  grip init .path                                                 stable
 json  grip init .status  enum(initialized)                            stable
@@ -879,6 +885,7 @@ flag  store init --clone <str>                                        stable
 flag  store init --json                                               may-change
 flag  store init --member <str>                                       may-change
 flag  store init --mode <str>                                         stable
+flag  store init --ref <str>                                          stable
 flag  store init --root/-C <str>                                      stable
 json  store init .path                                                stable
 json  store init .status  enum(initialized)                           stable

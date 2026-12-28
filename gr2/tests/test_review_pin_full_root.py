@@ -164,10 +164,13 @@ def test_full_root_checkout_not_descended_from_its_pin(full, monkeypatch):
     git(checkout, "commit", "-q", "-m", "unrelated")
     r = gr2(root, monkeypatch, "review", "pin")
     out = _out(r)
-    _bound(r, out, root)
+    assert r.exit_code == 2 and _reviews(root) == [], out  # api holds a commit of its own: web is not pinned without it
     assert ("api (its remote-tracking tip refs/remotes/origin/main is not an ancestor of its checkout: if the member "
-            "remote moved after a promote, gr2 promote api again onto the moved tip, then pin)") in out, out
-    assert "pin api " not in out, out
+            "remote moved after a promote, gr2 promote api again onto the moved tip, then pin;") in out, out
+    r = gr2(root, monkeypatch, "review", "pin", "--members", "web")
+    out = _out(r)
+    _bound(r, out, root)
+    assert "pin web " in out and "pin api " not in out, out
 
 
 def test_full_root_unborn_head_refuses(full, monkeypatch):

@@ -289,7 +289,8 @@ def _unpushed_pin(path: str, sha: str, remote: str, branch: str | None, grip_tom
         steps = [f"push it: push a branch holding {sha} to {_shown(remote)}, then commit again"]
     if compat:
         steps.append(f'or keep it unpushed: add mode = "full" as the first line of {_shown(grip_toml)} '
-                     "(a full-mode record carries it as a layer), then commit again")
+                     "(a full-mode record carries it as a layer; the root's .gitmodules is then taken out, and a plain "
+                     "git clone --recurse-submodules no longer fills the members), then commit again")
     return "\n".join(steps)
 
 

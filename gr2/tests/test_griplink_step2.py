@@ -81,7 +81,9 @@ def test_status_names_each_members_unstaged_tracked_changes_as_git_status_does(w
     (ws / "web" / "src" / "f2.py").write_text("web edit\n")
     assert griplink.status_lines(griplink.status(ws)) == [
         "status: on main, upstream none; nothing to commit",
-        'web: changes not staged for commit: src/f2.py (use "git add" inside web, or "gr2 commit -a")']
+        'web: changes not staged for commit: src/f2.py (use "git add" inside web, or "gr2 commit -a")',
+        "for a branch in each member, which gr2 review pin takes: gr2 change <branch> -m <message> --repo-path web, "
+        "at the root"]
 
 
 @pytest.mark.parametrize("call, said", [

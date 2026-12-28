@@ -1422,8 +1422,15 @@ def render_status(payload: dict[str, object]) -> str:
         if isinstance(entry, dict):
             lines.append("declared = " + _declared_line(entry))
     if not payload["gr1"] and not payload["gr2"]:
-        lines.append("No workspace detected. " + init_unless_inside_workspace(
-            Path(str(payload["workspace_root"])), f"Run {workspace_init_command()} or `gr2 workspace migrate-gr1`."))
+        from . import root_verbs
+
+        path = Path(str(payload["workspace_root"]))
+        if root_verbs._is_store_root(path) or root_verbs._is_full_mode_shape(path):
+            lines.append("This folder is a workspace whose root is its own git repository; this command looks for "
+                         "the .grip layout of lanes, which it does not have. `gr2 status` shows its members.")
+        else:
+            lines.append("No workspace detected. " + init_unless_inside_workspace(
+                path, f"Run {workspace_init_command()} or `gr2 workspace migrate-gr1`."))
     return "\n".join(lines)
 
 

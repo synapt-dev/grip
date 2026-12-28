@@ -167,6 +167,8 @@ gr2 store init --mode full ~/full --clone api=$API --clone web=$WEB
 cd ~/full
 ```
 
+It says under which name and address its commits are written. For another name, or for a root in a repository you have already (one made at a host with a README, say), go into that repository first, set `git config user.name` and `git config user.email` there, and run `gr2 store init --mode full` in it. It must be on `main` with nothing uncommitted, and it keeps its history.
+
 Edit a file in `api` (say `api/README`), then commit it from the root, give the root its remote, and push:
 
 ```bash
@@ -177,15 +179,14 @@ gr2 push --private-remote
 
 `-a` stages each member's tracked changes, as `git commit -a` does.
 
-On desk B, join by cloning the root and putting each member at what desk A pushed:
+On desk B, join by cloning the workspace. That clones the root and puts each member at what desk A pushed:
 
 ```bash
-git clone $ROOT ~/full-b
+gr2 clone $ROOT ~/full-b
 cd ~/full-b
-gr2 checkout
 ```
 
-A plain `git clone` brings the root's `main` but not the names gr2 keeps beside it. `gr2 checkout` fetches them from `origin` the first time and puts each member at its pin, with desk A's change applied and staged, not committed; `gr2 pull` and `gr2 push` fetch them too. Until a clone has them, `gr2 status` and `gr2 commit` refuse (exit 4) and name `gr2 checkout` as the step.
+It does what `git clone` and then `gr2 checkout` in the new folder do. A plain `git clone` alone brings the root's `main` but not the names gr2 keeps beside it. `gr2 checkout` fetches them from `origin` the first time and puts each member at its pin, with desk A's change applied and staged, not committed; `gr2 pull` and `gr2 push` fetch them too. Until a clone has them, `gr2 status` and `gr2 commit` refuse (exit 4) and name `gr2 checkout` as the step.
 
 Back on desk A, edit a file in `web`, then commit and push:
 
@@ -267,7 +268,7 @@ The everyday commands, what `gr2 --help` shows. `gr2 help <command>` prints any 
 |---|---|
 | `workspace` | init, materialize, status |
 | `exec` | run |
-| (top level) | branch, add, commit, push, status, update, footprint |
+| (top level) | clone, branch, change, add, commit, push, status, update, footprint |
 | `lane` | create, enter, exit, list, push, remove |
 | `store` | init, add, commit, check, push, status, materialize |
 | `review` | open, run, pin, publish, receive, show, stamp, merge, update, close |
@@ -281,7 +282,7 @@ What scripts, CI and other gr2 verbs call. These are hidden from `gr2 --help`, l
 
 | Group | Verbs |
 |---|---|
-| (top level) | change, plan, apply, prune, checkout, pull, follow, pin, promote, record |
+| (top level) | plan, apply, prune, checkout, pull, follow, pin, promote, record |
 | `workspace` | init-from-topology, convert-clone, detect-gr1, migrate-gr1, retire-gr1, migrate-lane-state, bootstrap-gr1, gitinclude |
 | `spec` | show, validate |
 | `lane` | show, resolve, bind, lease |
@@ -389,7 +390,7 @@ install = {venv} -m pip install -e {lane} pytest
 
 ## Transfer a native review
 
-Publish an existing pinned review and receive it in another native workspace:
+Publish an existing pinned review and receive it in another native workspace, a full-mode one included:
 
 ```bash
 gr2 review publish gr:<full-review-id> --remote https://example.org/workspace.git

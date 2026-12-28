@@ -80,7 +80,7 @@ def test_a_second_own_commit_after_gr2_commit_is_still_named(world):
 
 
 def test_the_way_out_of_two_promoted_commits_still_works(world):
-    """pull names it: "merge them in the member, gr2 commit -a, promote, then pull again"."""
+    """pull names promote; a merge by hand in the member goes on working too."""
     ws, peer = world["ws"], _peer(world)
     _write(peer, "api", "src/f3.py", "peer\n")
     griplink.commit(peer, "peer", stage_all=True)
@@ -91,7 +91,7 @@ def test_the_way_out_of_two_promoted_commits_still_works(world):
     griplink.promote(ws, "api")
     with pytest.raises(GriplinkRefusal) as exc:
         griplink.pull(ws)
-    assert "merge them in the member, gr2 commit -a, promote, then pull again" in str(exc.value)
+    assert "next: gr2 promote api, which puts yours on top of theirs, then pull again" in str(exc.value)
     api = griplink.member_dir(ws, "api")
     git(api, "fetch", "-q", "origin")
     git(api, "merge", "-q", "-m", "both", theirs)

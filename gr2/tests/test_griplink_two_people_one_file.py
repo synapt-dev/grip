@@ -105,21 +105,25 @@ def test_the_same_when_this_desk_never_noted_what_it_sent(world):
     assert griplink.pull(ws)["dropped"] == ["api"]
 
 
-def test_work_past_the_published_change_is_kept_and_named(world):
+def test_work_past_the_published_change_is_carried_onto_it_and_published_next(world):
     ws = world["ws"]
     _write(ws, "api", "src/f1.py", "one change\n")
     griplink.commit(ws, "one", stage_all=True)
     griplink.push(ws)
     peer = _peer(world)
-    griplink.promote(peer, "api")
+    published = griplink.promote(peer, "api")["commit"]
     griplink.push(peer, push_members=True)
     _write(ws, "api", "src/f1.py", "one change\nand more\n")
     griplink.commit(ws, "more", stage_all=True)
-    before = _state(ws)
-    with pytest.raises(GriplinkRefusal) as exc:
-        griplink.pull(ws)
-    assert "your chain has commits past" in str(exc.value), str(exc.value)
-    assert _state(ws) == before and _read(ws, "api", "src/f1.py") == "one change\nand more\n"
+    assert griplink.pull(ws)["merged"] == ["api"]
+    assert _read(ws, "api", "src/f1.py") == "one change\nand more\n"
+    mine = griplink.promote(ws, "api")["commit"]
+    griplink.push(ws, push_members=True)
+    api = griplink.member_dir(ws, "api")
+    assert git(api, "rev-parse", f"{mine}^") == published
+    assert git(api, "show", f"{mine}:src/f1.py") == "one change\nand more"
+    griplink.pull(peer)
+    assert _read(peer, "api", "src/f1.py") == _read(ws, "api", "src/f1.py") == "one change\nand more\n"
 
 
 def _bare(at: Path) -> Path:

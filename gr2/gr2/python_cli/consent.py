@@ -77,7 +77,8 @@ def workspace_spec_path(workspace_root: Path) -> Path:
 def _declared_repos(workspace_root: Path) -> list:
     """The spec's [[repos]]: the spec FILE's when the root has one (an unreadable file declares none), else the spec
     derived from a native root's grip.toml (`spec_apply.derived_spec_doc`), so a store init root has the same member
-    keys and sibling boundary a written spec would give it."""
+    keys and sibling boundary a written spec would give it. A grip.toml that cannot be read refuses there (exit 2)
+    rather than declaring no members, which would empty the sibling boundary."""
     spec = workspace_spec_path(workspace_root)
     if spec.exists():
         try:

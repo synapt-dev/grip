@@ -90,14 +90,17 @@ def test_lane_create_on_a_nested_root_of_its_own_keeps_its_own_advice(tmp_path):
     assert f"`gr2 workspace init {member}`" in result.stderr and "inside the workspace" not in result.stderr
 
 
-def test_lane_create_with_unreadable_members_names_init_for_that_root(tmp_path):
-    """app._spec_for_lane_create, grip.toml members unreadable: the command is built by workspace_init_command."""
+def test_lane_create_with_unreadable_members_does_not_advise_init(tmp_path):
+    """app._spec_for_lane_create, grip.toml unreadable: that root already is a workspace, so the way out is the file, not init."""
     root = (tmp_path / "native").resolve()
     root.mkdir()
     (root / "grip.toml").write_text('schema_version = 1\n[[members]\n')  # not TOML
     result = _gr2(tmp_path, "lane", "create", "feat", "u1", "--root", str(root))
-    assert result.returncode != 0
-    assert f"write the spec with `gr2 workspace init {root}`" in " ".join((result.stdout + result.stderr).replace("│", " ").split())
+    said = " ".join((result.stdout + result.stderr).replace("│", " ").split())
+    assert result.returncode == 2, said
+    assert "grip.toml is not valid TOML" in said and "nothing was done" in said
+    assert "workspace init" not in said
+    assert [p.name for p in root.iterdir()] == ["grip.toml"]
 
 
 def test_validate_grip_dir_on_a_member_points_at_the_workspace_root(tmp_path, capsys):

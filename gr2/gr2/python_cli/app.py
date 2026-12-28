@@ -3060,7 +3060,7 @@ def commit_cmd(
         False,
         "-a",
         "--all",
-        help="At a full-mode workspace root: stage each member's tracked changes first, as git commit -a does",
+        help="At a full-mode workspace root: stage each member's and the root's own tracked changes first, as git commit -a does",
     ),
 ) -> None:
     """Create or amend a commit from the staged index.

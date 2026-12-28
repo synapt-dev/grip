@@ -177,7 +177,7 @@ git remote add origin $ROOT
 gr2 push --private-remote
 ```
 
-`-a` stages each member's tracked changes, as `git commit -a` does. To take a change back, put the file back as it was and run `gr2 commit -a` again; the next `gr2 push` and `gr2 pull` take it back for everyone else.
+`-a` stages each member's tracked changes, and the root's own, as `git commit -a` does. To take a change back, put the file back as it was and run `gr2 commit -a` again; the next `gr2 push` and `gr2 pull` take it back for everyone else.
 
 On desk B, join by cloning the workspace. That clones the root and puts each member at what desk A pushed:
 

@@ -138,3 +138,82 @@ def test_add_leaves_an_edit_at_the_root_alone(world, tmp_path):
     readme = _edit(ws)
     griplink.add(ws, "third", str(seed))
     assert readme.read_text() == MINE and griplink.root_changes(ws) == ([], ["README.md"])
+
+
+def _theirs(world, name, text="theirs\n"):
+    """A colleague puts a file at the root and pushes it."""
+    peer = _peer(world)
+    (peer / name).parent.mkdir(exist_ok=True)
+    (peer / name).write_text(text)
+    git(peer, "add", "-f", name)
+    griplink.commit(peer, "a root file")
+    griplink.push(peer)
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("name, mine", [("local.env", "local.env"), ("notes/a.md", "notes")])
+def test_pull_refuses_over_an_ignored_file_and_over_one_where_a_folder_comes(world, merge, name, mine):
+    ws = world["ws"]
+    _theirs(world, name)
+    if merge:
+        _write(ws, "web", "src/f3.py", "w\n")
+        griplink.commit(ws, "w", stage_all=True)
+    (ws / ".git" / "info").mkdir(exist_ok=True)
+    (ws / ".git" / "info" / "exclude").write_text(f"{mine}\n")
+    (ws / mine).write_text("mine\n")
+    before = _state(ws)
+    with pytest.raises(GriplinkRefusal) as exc:
+        griplink.pull(ws)
+    assert exc.value.code == 3 and f"would overwrite {mine} at the root" in str(exc.value)
+    assert _state(ws) == before and (ws / mine).read_text() == "mine\n"
+    (ws / mine).rename(ws / "aside")
+    griplink.pull(ws)
+    assert (ws / name).read_text() == "theirs\n" and (ws / "aside").read_text() == "mine\n"
+
+
+def test_a_file_i_took_out_of_the_workspace_and_kept_here_does_not_stop_a_later_pull(world):
+    ws = world["ws"]
+    (ws / "local.env").write_text("first\n")
+    git(ws, "add", "local.env")
+    griplink.commit(ws, "env")
+    griplink.push(ws)
+    peer = _peer(world)
+    _write(peer, "api", "src/f1.py", "p\n")
+    griplink.commit(peer, "p", stage_all=True)
+    griplink.push(peer)
+    git(ws, "rm", "-q", "--cached", "local.env")
+    griplink.commit(ws, "env goes")
+    (ws / "local.env").write_text("mine\n")
+    griplink.pull(ws)
+    assert (ws / "local.env").read_text() == "mine\n" and _read(ws, "api", "src/f1.py") == "p\n"
+
+
+def test_a_folder_where_a_members_link_was_is_left_alone_and_the_member_stays(world):
+    ws = world["ws"]
+    (ws / "api").unlink()
+    (ws / "api").mkdir()
+    (ws / "api" / "notes").write_text("mine\n")
+    git(ws / "api", "init", "-q")
+    _write(ws, "web", "src/f3.py", "w\n")
+    griplink.commit(ws, "w", stage_all=True)
+    assert (ws / "api" / "notes").read_text() == "mine\n" and not (ws / "api").is_symlink()
+    assert "api" in git(ws, "ls-tree", "--name-only", "HEAD").split()
+
+
+def test_promote_refuses_to_drop_a_commit_made_after_a_pin(world):
+    ws = world["ws"]
+    _write(ws, "api", "src/f1.py", "v1\n")
+    griplink.commit(ws, "one", stage_all=True)
+    griplink.pin(ws, "api")
+    _write(ws, "api", "src/f1.py", "v2\n")
+    griplink.commit(ws, "two", stage_all=True)
+    before = _state(ws)
+    with pytest.raises(GriplinkRefusal) as exc:
+        griplink.promote(ws, "api")
+    assert exc.value.code == 3 and "next: gr2 follow api, gr2 commit, then promote again" in str(exc.value)
+    assert _state(ws) == before and _read(ws, "api", "src/f1.py") == "v2\n"
+    griplink.follow(ws, "api")
+    griplink.commit(ws, "follow")
+    griplink.promote(ws, "api")
+    assert _read(ws, "api", "src/f1.py") == "v2\n"
+    assert git(griplink.member_dir(ws, "api"), "show", "HEAD:src/f1.py") == "v2"

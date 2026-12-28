@@ -315,7 +315,18 @@ def _of_the_root(path: str) -> bool:
 
 
 def root_changes(root: Path) -> tuple[list[str], list[str]]:
-    """The root's own tracked files with a change: (staged, not staged). Members' folders are not looked into."""
+    """The root's own tracked files with a change: (staged, not staged). Members' folders are not looked into, and a
+    member's link is not the person's file: see unlinked()."""
+    staged, loose = _root_diff(root)
+    return staged, [p for p in loose if p not in _links(root, _git(root, "write-tree"))]
+
+
+def unlinked(root: Path) -> list[str]:
+    """Members whose link at the root was removed, or where something else stands now."""
+    return [p for p in _root_diff(root)[1] if p in _links(root, _git(root, "write-tree"))]
+
+
+def _root_diff(root: Path) -> tuple[list[str], list[str]]:
     got = []
     for args in (("diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", "HEAD"),
                  ("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=all")):
@@ -329,7 +340,7 @@ def root_changes(root: Path) -> tuple[list[str], list[str]]:
 def _write_out(root: Path) -> None:
     """Write the root's index to its folder, save the root's own files a person changed or removed and did not stage:
     those are theirs, and no commit takes them unasked."""
-    kept = set(root_changes(root)[1])
+    kept = set(_root_diff(root)[1])
     todo = [p for p in _names(_git(root, "ls-files", "-z")) if p not in kept]
     if todo:
         _git(root, "checkout-index", "-f", "-z", "--stdin", input="\0".join(todo) + "\0")
@@ -759,8 +770,7 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
         for m in _links(root, _git(root, "write-tree")):
             if (member_dir(root, m) / ".git").exists():
                 _git(member_dir(root, m), "add", "-u")
-        # a member's link is gr2's: something else standing there is left alone, and the member stays in the workspace
-        own = [p for p in root_changes(root)[1] if p not in _links(root, _git(root, "write-tree"))]
+        own = root_changes(root)[1]  # without members' links: something else standing there does not take the member out
         if own:
             _git(root, "add", "-u", "--pathspec-from-file=-", "--pathspec-file-nul",
                  input="".join(f":(top,literal){p}\0" for p in own))
@@ -837,7 +847,7 @@ def status(root: Path) -> dict:
     mine = root_changes(root) if _cur(root, "HEAD") else ([], [])
     return {"moved": moved, "unstaged": edits, "staged": [m for m in held if m not in own], "pinless": pinless,
             "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free,
-            "root_staged": mine[0], "root_unstaged": mine[1]}
+            "root_staged": mine[0], "root_unstaged": mine[1], "unlinked": unlinked(root) if _cur(root, "HEAD") else []}
 
 
 def _own_commits(root: Path, m: str) -> tuple[str, str] | None:
@@ -865,6 +875,8 @@ def status_lines(found: dict) -> list[str]:
     if found.get("root_unstaged"):
         lines.append(f"the root's own files: changes not staged for commit: {' '.join(found['root_unstaged'])} "
                      '(use "git add" at the root, or "gr2 commit -a")')
+    lines += [f"{m}: its link at the root is gone, or something else stands there (move that aside; gr2 checkout puts the "
+              "link back)" for m in found.get("unlinked", [])]
     lines += [f'{m}: changes not staged for commit: {" ".join(ps)} (use "git add" inside {m}, or "gr2 commit -a")'
               for m, ps in found["unstaged"].items()]
     if free:
@@ -2003,6 +2015,10 @@ def pull(root: Path, remote: str = "origin") -> dict:
     if mine:
         raise GriplinkRefusal(f"your changes in the root's own files {', '.join(mine)} are not committed and the pull "
                               "could overwrite them; nothing was pulled. next: gr2 commit -a, then pull again", 3)
+    gone = unlinked(root)
+    if gone:
+        raise GriplinkRefusal(f"{', '.join(gone)}: the link at the root is gone, or something else stands there, and the pull "
+                              "would write over it; nothing was pulled. next: move that aside, gr2 checkout, then pull again", 3)
     rg = f"refs/remotes/{remote}/grip"
     _require_remote(root, remote, "pulled", "pull")
     listed = gitops.run(root, "ls-remote", remote, MAIN)
@@ -2247,7 +2263,7 @@ def promote(root: Path, m: str) -> dict:
     chain = _cur(root, member_ref(m))
     if chain and HEADF in e and chain != _git(root, "cat-file", "blob", e[HEADF][2]):  # a head held by `pin`
         raise GriplinkRefusal(f"{m}: it is pinned, and a later commit of its change is not what the workspace holds; "
-                              f"promote would drop that commit, so nothing was promoted. next: gr2 follow {m}, gr2 "
+                              f"promote would drop that commit, so nothing was promoted. next: gr2 follow {shlex.quote(m)}, gr2 "
                               "commit, then promote again", 3)
     overlay, deleted = _change_in(root, "HEAD", m)
     if not overlay and not deleted:

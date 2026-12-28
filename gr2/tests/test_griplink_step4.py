@@ -58,7 +58,7 @@ def test_promote_writes_one_member_commit_moves_the_pin_and_drops_the_chain(worl
     assert git(ws, "for-each-ref", griplink.member_ref("api")) == ""
     assert git(mrepo, "status", "--porcelain") == ""
     assert griplink.status(ws) == {"moved": [], "unstaged": {}, "staged": [], "pinless": {}, "unreadable": [], "branch": "main", "upstream": "none",
-                                   "own": {}, "free": [], "root_staged": [], "root_unstaged": []}
+                                   "own": {}, "free": [], "root_staged": [], "root_unstaged": [], "unlinked": []}
 
 
 def test_promote_leaves_a_record_untouched(world):

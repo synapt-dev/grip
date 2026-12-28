@@ -217,3 +217,27 @@ def test_promote_refuses_to_drop_a_commit_made_after_a_pin(world):
     griplink.promote(ws, "api")
     assert _read(ws, "api", "src/f1.py") == "v2\n"
     assert git(griplink.member_dir(ws, "api"), "show", "HEAD:src/f1.py") == "v2"
+
+
+@pytest.mark.parametrize("stands", ["nothing", "a folder"])
+def test_a_members_link_that_is_gone_has_a_way_back(world, stands):
+    ws, peer = world["ws"], _peer(world)
+    _write(peer, "web", "src/f3.py", "p\n")
+    griplink.commit(peer, "p", stage_all=True)
+    griplink.push(peer)
+    (ws / "api").unlink()
+    if stands == "a folder":
+        (ws / "api").mkdir()
+        (ws / "api" / "notes").write_text("mine\n")
+    said = "\n".join(griplink.status_lines(griplink.status(ws)))
+    assert "api: its link at the root is gone" in said and "the root's own files" not in said, said
+    before = _state(ws)
+    with pytest.raises(GriplinkRefusal) as exc:
+        griplink.pull(ws)
+    assert "next: move that aside, gr2 checkout, then pull again" in str(exc.value) and _state(ws) == before
+    if stands == "a folder":
+        (ws / "api").rename(ws / "aside")
+    griplink.checkout(ws)
+    griplink.pull(ws)
+    assert (ws / "api").is_symlink() and _read(ws, "web", "src/f3.py") == "p\n"
+    assert stands == "nothing" or (ws / "aside" / "notes").read_text() == "mine\n"

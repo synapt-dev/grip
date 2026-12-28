@@ -187,7 +187,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   wrote every root file afresh and took an unstaged edit with them, without a word. `gr2 commit` now leaves it alone,
   `gr2 commit -a` takes it in, `gr2 status` names it, and `gr2 pull` refuses over it, as it does over an untracked
   or an ignored file where the other side adds one, or a folder. Something else standing where a member's link belongs
-  is left alone, and `gr2 commit -a` no longer takes that member out of the workspace.
+  is left alone, `gr2 commit -a` no longer takes that member out of the workspace, and `gr2 status` and `gr2 pull` name
+  the member and the way back.
 - **`gr2 promote` no longer drops a commit made after `gr2 pin`.** It wrote the pinned state over the member and deleted
   the later commit. It now refuses and names the way on: `gr2 follow`, `gr2 commit`, `gr2 promote`.
 

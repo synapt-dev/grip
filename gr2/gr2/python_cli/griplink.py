@@ -521,10 +521,13 @@ HELD_NOTE = "gr2-held"  # in the member's own git dir, so it goes when that clon
 
 def _note_held(root: Path, mrepo: Path, gc: str | None) -> None:
     """Writes down, in the member's git dir, the workspace change its checkout holds now: the change tree of GripCommit
-    `gc`, or nothing for no change. An empty staged change alone cannot tell a change its person took back from one
+    `gc`; no change is no note. An empty staged change alone cannot tell a change its person took back from one
     this checkout never got (a member checked out by plain git); this note can."""
-    tree = _git(root, "rev-parse", f"{gc}:{GC_TREE}") if gc else ""
-    (_git_dir(mrepo) / HELD_NOTE).write_text(tree + "\n", encoding="utf-8", newline="")
+    note = _git_dir(mrepo) / HELD_NOTE
+    if gc:
+        note.write_text(_git(root, "rev-parse", f"{gc}:{GC_TREE}") + "\n", encoding="utf-8", newline="")
+    else:
+        note.unlink(missing_ok=True)
 
 
 def _taken_back(root: Path, m: str) -> bool | None:

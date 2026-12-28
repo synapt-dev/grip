@@ -226,3 +226,123 @@ def test_the_note_is_of_the_change_the_stook_holds_now(ada, gr2):
     git(ada / "app", "reset", "-q", "--hard")
     gr2(ada, "commit", "-a", "-m", "nothing of mine", code=1)
     assert held(ada) != ([], [])
+
+
+def filled_by_git(tmp_path: Path) -> Path:
+    """A root filled with plain git: the workspace's names are there, app is at its pin without Ada's change."""
+    git(tmp_path, "clone", "-q", "R.git", "C")
+    c = tmp_path / "C"
+    git(c, "fetch", "-q", "origin", f"{griplink.NS}/*:{griplink.NS}/*")
+    git(c, "submodule", "update", "-q", "--init")
+    assert (c / "app" / "f.txt").read_text() == "v1\n"
+    return c
+
+
+@pytest.fixture
+def cleo(ada: Path, tmp_path: Path) -> Path:
+    return filled_by_git(tmp_path)
+
+
+def test_a_commit_that_would_drop_a_colleagues_file_refuses_and_its_way_on_works(ada, cleo, gr2):
+    write(cleo / "app" / "g.txt", "cleo\n")
+    before = griplink._cur(cleo, griplink.member_ref("app")), git(cleo, "rev-parse", "HEAD")
+    said = gr2(cleo, "commit", "-a", "-m", "mine", code=3)
+    assert "app: the workspace's change to it also has f.txt," in said and "nothing was committed" in said
+    assert before == (griplink._cur(cleo, griplink.member_ref("app")), git(cleo, "rev-parse", "HEAD"))
+    assert "in app, git stash; at the root, gr2 checkout; in app, git stash pop; then gr2 commit -a" in said
+    git(cleo / "app", "stash")
+    gr2(cleo, "checkout")
+    git(cleo / "app", "stash", "pop")
+    gr2(cleo, "commit", "-a", "-m", "mine")
+    assert [p for p, _, _ in held(cleo)[0]] == ["f.txt", "g.txt"]
+    gr2(cleo, "push")
+    gr2(ada, "pull")
+    assert (ada / "app" / "f.txt").read_text() == "v2\n" and (ada / "app" / "g.txt").read_text() == "cleo\n"
+
+
+def test_the_way_on_works_with_a_second_member_edited(ada, tmp_path, gr2):
+    """gr2 checkout refuses over work in ANY member, so the way on has to put every one of them aside."""
+    gr2(ada, "add", str(tmp_path / "app.git"), "web")
+    gr2(ada, "push")
+    root = filled_by_git(tmp_path)
+    for m in ("app", "web"):
+        write(root / m / "g.txt", f"cleo {m}\n")
+    said = gr2(root, "commit", "-a", "-m", "mine", code=3)
+    assert "in app and in web, git stash; at the root, gr2 checkout; in app and in web, git stash pop; then" in said
+    for m in ("app", "web"):
+        git(root / m, "stash")
+    gr2(root, "checkout")
+    for m in ("app", "web"):
+        git(root / m, "stash", "pop")
+    gr2(root, "commit", "-a", "-m", "mine")
+    gr2(root, "push")
+    gr2(ada, "pull")
+    assert (ada / "app" / "f.txt").read_text() == "v2\n"
+    assert [(ada / m / "g.txt").read_text() for m in ("app", "web")] == ["cleo app\n", "cleo web\n"]
+
+
+def test_a_colleagues_deletion_is_not_dropped_either(ada, tmp_path, gr2, cleo):
+    (ada / "app" / "g.txt").unlink()
+    gr2(ada, "commit", "-a", "-m", "g goes")
+    gr2(ada, "push")
+    git(cleo, "fetch", "-q", "origin", f"+{griplink.NS}/*:{griplink.NS}/*")
+    write(cleo / "app" / "f.txt", "cleo\n")
+    assert "also has g.txt," in gr2(cleo, "commit", "-a", "-m", "mine", code=3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows takes no control character in a file name")
+def test_a_colleagues_file_name_cannot_colour_the_refusal(ada, cleo, gr2):
+    write(ada / "app" / "\x1b[31mred", "a\n")
+    git(ada / "app", "add", "-A")
+    gr2(ada, "commit", "-m", "a name")
+    gr2(ada, "push")
+    git(cleo, "fetch", "-q", "origin", f"+{griplink.NS}/*:{griplink.NS}/*")
+    write(cleo / "app" / "g.txt", "cleo\n")
+    said = gr2(cleo, "commit", "-a", "-m", "mine", code=3)
+    assert "[31mred" in said and "\x1b" not in said
+
+
+def test_the_refusal_comes_before_another_members_change_is_taken(ada, tmp_path, gr2):
+    """aaa sorts before app; its change must not be recorded by a commit that then refuses."""
+    gr2(ada, "add", str(tmp_path / "app.git"), "aaa")
+    write(ada / "aaa" / "f.txt", "mine\n")
+    griplink._note_held(ada, griplink.member_dir(ada, "app"), None)
+    git(ada / "app", "reset", "-q", "--hard")
+    write(ada / "app" / "g.txt", "mine\n")
+    before = griplink._cur(ada, griplink.member_ref("aaa"))
+    gr2(ada, "commit", "-a", "-m", "both", code=3)
+    assert griplink._cur(ada, griplink.member_ref("aaa")) == before
+
+
+def test_one_who_held_the_change_may_leave_a_file_of_it_out(ada, gr2):
+    write(ada / "app" / "g.txt", "three\n")
+    gr2(ada, "commit", "-a", "-m", "two files")
+    take_back(ada)
+    gr2(ada, "commit", "-a", "-m", "only g")
+    assert [p for p, _, _ in held(ada)[0]] == ["g.txt"]
+
+
+def test_a_root_of_an_older_gr2_with_no_note_goes_on_working(ada, gr2):
+    (griplink._git_dir(griplink.member_dir(ada, "app")) / griplink.HELD_NOTE).unlink()
+    write(ada / "app" / "f.txt", "v3\n")
+    gr2(ada, "commit", "-a", "-m", "v3")
+    assert [p for p, _, _ in held(ada)[0]] == ["f.txt"]
+
+
+def test_a_commit_with_nothing_new_learns_that_this_checkout_holds_the_change(ada, gr2):
+    """An older gr2 left no note; once commit has seen the very change staged here, it can be taken back."""
+    (griplink._git_dir(griplink.member_dir(ada, "app")) / griplink.HELD_NOTE).unlink()
+    gr2(ada, "commit", "-a", "-m", "again", code=1)
+    take_back(ada)
+    gr2(ada, "commit", "-a", "-m", "back")
+    assert held(ada) == ([], [])
+
+
+def test_commit_says_in_words_that_a_change_is_taken_back(ada, tmp_path, gr2):
+    take_back(ada)
+    said = gr2(ada, "commit", "-a", "-m", "back")
+    assert "app: its change is taken back; the workspace holds none for it now" in said and "stays staged" not in said
+    gr2(ada, "add", str(tmp_path / "app.git"), "two")
+    write(ada / "two" / "f.txt", "v2\n")
+    said = gr2(ada, "commit", "-a", "-m", "two")
+    assert "taken back" not in said and "stays staged" in said

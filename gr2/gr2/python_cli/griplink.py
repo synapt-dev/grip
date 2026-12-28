@@ -531,15 +531,45 @@ def _taken_back(root: Path, m: str) -> bool | None:
     """For a member whose staged change is empty: True when its STOOK still holds a change and this checkout held that
     very change (_note_held), so its person took it back; False when the STOOK holds none; None when the STOOK holds
     one this checkout is not known to have held."""
-    tip = _cur(root, member_ref(m))
-    tree = _git(root, "rev-parse", f"{tip}:{GC_TREE}") if tip else None
-    if tree is None or not {FT_OVERLAY, FT_DELETED} & set(_ls_tree(root, tree)):
+    tree, paths = _stook_change(root, m)
+    if not paths:
         return False
+    return True if _held(root, m) == tree else None
+
+
+def _held(root: Path, m: str) -> str:
+    """The note _note_held left in member m's git dir: a change tree, or "" for none."""
     try:
-        held = (_git_dir(member_dir(root, m)) / HELD_NOTE).read_text(encoding="utf-8").strip()
+        return (_git_dir(member_dir(root, m)) / HELD_NOTE).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
-        held = ""
-    return True if held == tree else None
+        return ""
+
+
+def _stook_change(root: Path, m: str) -> tuple[str | None, set[str]]:
+    """The change the STOOK holds for member m: (its change tree, the paths in it), or (None, no paths)."""
+    tip = _cur(root, member_ref(m))
+    if not tip:
+        return None, set()
+    tree = _git(root, "rev-parse", f"{tip}:{GC_TREE}")
+    ft = _ls_tree(root, tree)
+    return tree, {p for f in (FT_OVERLAY, FT_DELETED) if f in ft for p in _ls_tree(root, ft[f][2], recursive=True)}
+
+
+def _keep_theirs(root: Path, m: str, paths: set[str]) -> None:
+    """Refuses a commit of member m's staged `paths` that would drop files of the change its STOOK holds, when this
+    checkout is not known to have held that change (_note_held): the person here never saw them. A checkout that did
+    hold it may leave any of them out, and one with no note that has every path goes through (made by an older gr2)."""
+    tree, theirs = _stook_change(root, m)
+    lost = sorted(theirs - paths)
+    if not lost or _held(root, m) == tree:
+        return
+    names = ", ".join(map(next_steps._shown, lost))  # a colleague chose them
+    # gr2 checkout refuses over work in any member, so each one with work is stashed, not only this one
+    where = " and in ".join(sorted({m, *unstaged(root), *staged(root)[0]}))
+    raise GriplinkRefusal(
+        f"{m}: the workspace's change to it also has {names}, and this checkout is not known to hold that change, so a "
+        f"commit here would drop it; nothing was committed. next: in {where}, git stash; at the root, gr2 checkout; in "
+        f"{where}, git stash pop; then gr2 commit -a", 3)
 
 
 def absent_line(m: str) -> str:
@@ -688,26 +718,32 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
     """Each member's STAGED change becomes the next GripCommit on its STOOK (the member's git untouched); then the
     STOOK and the SHADOW are cut together. `all` first stages each member's tracked changes, as git commit -a does.
     A change its person took back whole is a new GripCommit that holds no change; a member that never held the change
-    its STOOK names is left as it is, and named. Nothing new refuses with git's own words and exit 1. Never pushes."""
+    its STOOK names is left as it is, and named, and one whose staged change would drop files of such a change refuses
+    before any name moves (_keep_theirs). Nothing new refuses with git's own words and exit 1. Never pushes."""
     _one_branch(root, "commit")
     _pins_held(root, "committed", "commit")
     if stage_all:
         for m in _links(root, _git(root, "write-tree")):
             if (member_dir(root, m) / ".git").exists():
                 _git(member_dir(root, m), "add", "-u")
-    moved, skipped, absent = [], [], []
-    for m, s in _links(root, _git(root, "write-tree")).items():
+    moved, skipped, absent, taken_back, changes = [], [], [], [], []
+    for m, s in _links(root, _git(root, "write-tree")).items():  # every member is read before any name moves
         if not (member_dir(root, m) / ".git").exists():
             skipped.append(m)
             continue
         pin = _ls_tree(root, s)[PIN][2]
         overlay, deleted = _staged_change(root, m, pin)
-        if not overlay and not deleted:
+        if overlay or deleted:
+            _keep_theirs(root, m, set(overlay) | set(deleted))
+        else:
             back = _taken_back(root, m)
             if back is None:
                 absent.append(m)
             if not back:
                 continue
+            taken_back.append(m)
+        changes.append((m, pin, overlay, deleted))
+    for m, pin, overlay, deleted in changes:
         gt = _gripcommit_tree(root, pin, overlay, deleted, message)
         old = _cur(root, member_ref(m))
         if old and _git(root, "rev-parse", f"{old}:{GC_TREE}") == _ls_tree(root, gt)[GC_TREE][2]:
@@ -728,7 +764,7 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
             lines += [absent_line(m) for m in absent]
             raise GriplinkRefusal("\n".join(lines), 1)
     stook, shadow = _cut(root, message, [_git(root, "rev-parse", "HEAD")])
-    return {"moved": moved, "skipped": skipped, "absent": absent, "stook": stook, "shadow": shadow}
+    return {"moved": moved, "skipped": skipped, "absent": absent, "taken_back": taken_back, "stook": stook, "shadow": shadow}
 
 
 def status(root: Path) -> dict:

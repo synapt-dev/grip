@@ -312,6 +312,10 @@ class NativeStoreRefusal(RuntimeError):
         self.code = code
 
 
+class GripTomlUnreadable(NativeStoreRefusal):
+    """grip.toml does not parse (exit 2). Its own type so a reader that takes a refusal as "no members" lets it through."""
+
+
 class PinRewindRefusal(NativeStoreRefusal):
     """A pin that would move backwards (exit 3). Its own type because full mode reads a coverage exit 3 as "carry a
     layer": a rewind is never a layer, so callers that catch coverage refusals must let this one through."""
@@ -366,8 +370,7 @@ BETA_GRIP_KEYS = ("staged", "overlay", "nested", "files", "hooks", "target", "de
 def _grip_document(root: Path) -> dict:
     path = root / "grip.toml"
     if path.exists():
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
+        return _parsed_grip_toml(_grip_toml_bytes(path), next_steps._shown(str(path)))
     # A root remote need not carry member objects.  Read the canonical spec
     # directly so materialize can populate those members before checkout.
     # ⚠ AND A ROOT WITH NEITHER IS A REFUSAL, NOT AN EXIT 1 (measured 2026-09-28). Asking
@@ -378,7 +381,33 @@ def _grip_document(root: Path) -> dict:
     spec = _store_git(root, "show", "HEAD:grip.toml", check=False)
     if spec.returncode:
         raise NativeStoreRefusal(_no_spec_message(root), 5)
-    return tomllib.loads(spec.stdout)
+    return _parsed_grip_toml(spec.stdout, "grip.toml at HEAD")
+
+
+def _grip_toml_bytes(path: Path) -> bytes:
+    """The bytes of a grip.toml the shared reader then reads. A file this user may not read (mode 000) refuses at exit 2
+    with its reason, as a broken one does, rather than as a traceback."""
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise GripTomlUnreadable(f"{next_steps._shown(str(path))} cannot be read ({exc.strerror}); nothing was done",
+                                 2) from exc
+
+
+def _parsed_grip_toml(text: str | bytes, where: str) -> dict:
+    """A grip.toml TEXT (or the file's BYTES) read. A hand edit that does not parse (a quote left open) refuses at exit 2
+    with the place, the reader's words and its line, before the verb writes anything, never as a traceback. So does a
+    file saved in another encoding (UTF-16, Latin-1): TOML is UTF-8, and the decode is part of the read."""
+    try:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GripTomlUnreadable(f"{where} is not UTF-8 text ({exc.reason} at byte {exc.start}); save it as UTF-8; "
+                                 f"nothing was done", 2) from exc
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise GripTomlUnreadable(f"{where} is not valid TOML: {exc}; nothing was done", 2) from exc
 
 
 def _no_spec_message(root: Path) -> str:
@@ -721,12 +750,8 @@ def _register_submodules(root: Path, paths: list[str]) -> None:
 
 
 def _existing_sets(root: Path) -> list[dict]:
-    """The `[[sets]]` tables of the grip.toml on disk, verbatim; none when there is no readable document."""
-    try:
-        document = tomllib.loads((root / "grip.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return []
-    sets = document.get("sets", [])
+    """The `[[sets]]` tables of the grip.toml on disk, verbatim; none when there is no document."""
+    sets = _existing_document(root).get("sets", [])
     # Every table, malformed ones included: carrying a bad entry through lets the reader refuse it by name, where
     # dropping it would turn a hand-edit mistake into a deleted declaration with no word.
     return [dict(s) for s in sets if isinstance(s, dict)] if isinstance(sets, list) else []
@@ -781,11 +806,13 @@ _WRITER_OWNS = frozenset({"schema_version", "workspace_name", "mode", "members",
 
 
 def _existing_document(root: Path) -> dict:
-    """The grip.toml on disk as a document; empty when there is none or it cannot be read."""
-    try:
-        return tomllib.loads((root / "grip.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    """The grip.toml on disk as a document; empty when there is none. One that cannot be read is refused through the
+    shared reader: the writer fills its new file from this one, and an empty answer there wrote a grip.toml without the
+    owner's mode, sets and tables."""
+    path = root / "grip.toml"
+    if not path.is_file():
         return {}
+    return _parsed_grip_toml(_grip_toml_bytes(path), next_steps._shown(str(path)))
 
 
 def _is_table_array(value: object) -> bool:
@@ -793,11 +820,8 @@ def _is_table_array(value: object) -> bool:
 
 
 def _existing_mode(root: Path) -> str:
-    """The workspace `mode` of the grip.toml on disk; compat when there is no readable document or it says nothing."""
-    try:
-        return _workspace_mode(tomllib.loads((root / "grip.toml").read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return "compat"
+    """The workspace `mode` of the grip.toml on disk; compat when there is no document or it says nothing."""
+    return _workspace_mode(_existing_document(root))
 
 
 def _write_native_members(root: Path, members: list[dict[str, str]], mode: str | None = None) -> None:
@@ -1633,6 +1657,9 @@ def _native_store_init(root: Path, member_paths: list[str] | None = None,
     `.git` and a grip.toml) in another mode, where no mode line means compat. A grip.toml alone with no mode line
     declares nothing, so it takes the mode asked for.
     """
+    # A grip.toml the owner wrote before init and left unreadable is refused here, before the clones and `git init`:
+    # the writer below would otherwise replace it with one that has lost its mode, sets and tables.
+    _existing_document(root)
     current = _init_current_mode(root) if mode is not None else None
     if current is not None and current != mode:
         raise NativeStoreRefusal(
@@ -3422,13 +3449,18 @@ def _native_store_push(root: Path, to: str | None = None, atomic: bool = False, 
                                     judged_elsewhere=[*judged, *([to] if to else [])])
     else:
         made = False
+    # HEAD's grip.toml is read here on every road, shadow or none: without a shadow the pre-push hook was its first
+    # reader, and the hook's traceback came back inside the push's refusal.
+    if not _store_git(root, "cat-file", "-e", "HEAD:grip.toml", check=False).returncode:
+        _parsed_grip_toml(_store_git(root, "show", "HEAD:grip.toml").stdout, "grip.toml at HEAD")
     shadow = _shadow_value(root)
     if shadow and shadow != _store_git(root, "rev-parse", "HEAD").stdout.strip():
         # THE FENCE first, so a hand-edited pin gets its own name and not a later reader's: a hand commit whose
         # recorded pins equal the shadow's pushes, and the shadow advances to it in the same atomic push (the implicit
         # --snapshot); one that edits a pin is refused before anything moves.
         # The fence checks the derived copy (HEAD's lines) against the gitlinks, so it reads the lines themselves.
-        pins = _recorded_pins(_recorded_text_at(root, "HEAD"), root)
+        recorded_text = _recorded_text_at(root, "HEAD")
+        pins = _recorded_pins(recorded_text, root)
         mode = _workspace_mode(tomllib.loads(_store_git(root, "show", "HEAD:grip.toml").stdout))
         _refuse_unrecorded_pins(root, pins, shadow, mode, _gitlinks_at(root, "HEAD", pins))
     recursed: list[dict[str, str]] = []

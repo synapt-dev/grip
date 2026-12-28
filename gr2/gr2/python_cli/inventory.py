@@ -101,6 +101,8 @@ def footprint(root: Path) -> list[Row]:
     _path_row(rows, root / layout.MOVED_MARKER, REMOVE, "store move", "layout.MOVED_MARKER")
     try:
         members = grip_cli._native_members(root) if grip._is_native_workspace(root) else []
+    except grip_cli.GripTomlUnreadable:
+        raise
     except grip_cli.NativeStoreRefusal:
         members = []
     for member in members:

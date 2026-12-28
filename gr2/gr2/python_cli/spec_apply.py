@@ -91,18 +91,39 @@ def repo_cache_path(workspace_root: Path, repo_name: str) -> Path:
     return workspace_cache_root(workspace_root) / f"{repo_name}.git"
 
 
+class GripTomlRefused(SystemExit):
+    """The refusal of `derived_spec_doc`: it ends the command at its exit code, and its text is the refusal line. A bare
+    SystemExit(2) reads as "2" to a caller that catches it and keeps str(exc) as the reason (project review does)."""
+
+    def __init__(self, code: int, line: str) -> None:
+        super().__init__(code)
+        self.line = line
+
+    def __str__(self) -> str:
+        return self.line
+
+
 def derived_spec_doc(workspace_root: Path) -> dict[str, object] | None:
     """The workspace spec of a native root with no spec FILE, built from `grip.toml` in memory on every read: one repo
     per member (name, path, the `origin` remote as url, ref, pin) and one default unit over them. Nothing is written,
     so `grip.toml` stays the one record of each member and a later edit there (a remote, a pin) is what the next read
-    sees. None when the root has no `grip.toml`, an unreadable one, no members, or a member with no `origin` remote: a
+    sees. None when the root has no `grip.toml`, no members, or a member with no `origin` remote: a
     spec repo needs a url, and inventing an empty one would declare a repo nothing can clone. Callers ask for it only when the
-    root has no spec FILE: an existing spec file wins (see `load_workspace_spec_doc`)."""
+    root has no spec FILE: an existing spec file wins (see `load_workspace_spec_doc`).
+    A `grip.toml` that is there but cannot be read (a quote left open, Latin-1, mode 000) is not "no workspace": it
+    refuses at exit 2 in the shared reader's one line, before any caller writes a byte, so nobody is told to init a root
+    that is already one, and consent never reads it as a workspace with no members."""
+    from .grip_cli import GripTomlUnreadable, _grip_toml_bytes, _parsed_grip_toml
+    from . import next_steps
+
     grip_toml = workspace_root / "grip.toml"
-    try:
-        members = tomllib.loads(grip_toml.read_text(encoding="utf-8")).get("members", [])
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    if not grip_toml.exists():
         return None
+    try:
+        members = _parsed_grip_toml(_grip_toml_bytes(grip_toml), next_steps._shown(str(grip_toml))).get("members", [])
+    except GripTomlUnreadable as exc:
+        print(exc, file=sys.stderr)
+        raise GripTomlRefused(exc.code, str(exc)) from None
     repos: list[dict[str, object]] = []
     for m in members if isinstance(members, list) else []:
         if not (isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]):

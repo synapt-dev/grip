@@ -6,6 +6,8 @@ when a workspace + owner unit are supplied (impedance B).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -214,6 +216,16 @@ def entered_member_roots(workspace_root: Path) -> dict[str, Path]:
     return dict(_lane_repo_targets(workspace_root, unit, lane_name, doc))
 
 
+def _asked_quietly(ask, *args) -> dict:
+    """What `ask` answers, or {} when it refuses, and then without its line. The lane commit asks for the spec only to
+    say where else work is staged; it has already run, so a line that ends "nothing was done" would be false here."""
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return ask(*args)
+        except SystemExit:
+            return {}
+
+
 @lane_proto.lane_read_scope()
 def commit_lane(
     workspace_root: Path,
@@ -278,10 +290,7 @@ def commit_lane(
         lane_targets = dict(
             _lane_repo_targets(workspace_root, owner_unit, lane_name, doc)
         )
-        try:
-            unit = lane_proto.find_unit_spec(workspace_root, owner_unit)
-        except SystemExit:
-            unit = {}
+        unit = _asked_quietly(lane_proto.find_unit_spec, workspace_root, owner_unit)
         # Was `Path(str(unit.get("path","")))`, joined to the root only `if not
         # unit_home.is_absolute()` — which ACCEPTED an absolute unit path and
         # used it as given. The same three-form grammar as everywhere else now
@@ -301,16 +310,11 @@ def commit_lane(
                 raise SystemExit(f"the workspace spec is refused: {exc}") from None
         else:
             unit_home = workspace_root
-        spec_repo_paths: dict[str, Path] = {}
-        spec: dict = {}
-        try:
-            spec = lane_proto.load_workspace_spec(workspace_root)
-            spec_repo_paths = {
-                str(repo.get("name")): Path(str(repo.get("path", "")))
-                for repo in spec.get("repos", [])
-            }
-        except SystemExit:
-            pass
+        spec = _asked_quietly(lane_proto.load_workspace_spec, workspace_root)
+        spec_repo_paths = {
+            str(repo.get("name")): Path(str(repo.get("path", "")))
+            for repo in spec.get("repos", [])
+        }
         for row in results:
             candidates: list[Path] = []
             # The member's SPEC PATH inside the unit home (section 6c item 3),

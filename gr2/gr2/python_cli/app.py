@@ -3873,7 +3873,7 @@ def _spec_for_lane_create(workspace_root: Path, default_unit: str) -> bool:
         try:
             raw = lane_downstream._read_toml(grip_toml).get("members", [])
         except lane_downstream.MembersUnreadable as exc:
-            raise typer.BadParameter(f"{exc}; fix the file, or write the spec with {workspace_init_command(workspace_root)}")
+            raise typer.BadParameter(f"{exc}; fix the file")
         for m in raw:
             if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]:
                 remotes = m.get("remotes") if isinstance(m.get("remotes"), dict) else {}

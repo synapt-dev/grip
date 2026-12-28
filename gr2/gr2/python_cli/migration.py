@@ -1249,6 +1249,10 @@ def workspace_status(workspace_root: Path) -> dict[str, object]:
     has_gr1 = gr1_manifest_path(workspace_root).exists()
     gr2_spec_path = workspace_root / ".grip" / "workspace_spec.toml"
     has_gr2 = gr2_spec_path.exists()
+    if not has_gr2:
+        from .spec_apply import derived_spec_doc
+
+        derived_spec_doc(workspace_root)  # a grip.toml that cannot be read refuses here, not as "No workspace detected"
     migration_dir = workspace_root / ".grip" / "migrations" / "gr1"
     has_migration = migration_dir.exists() and (migration_dir / "migration-summary.json").exists()
 

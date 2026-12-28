@@ -126,3 +126,29 @@ def test_a_second_init_with_a_branch_is_refused_and_changes_nothing(here):  # no
     out = gr2("store", "init", "--mode", "full", str(root), "--ref", "api=dev")
     assert out.exit_code == 4 and "members are added with gr2 add" in out.output + out.stderr, out.output + out.stderr
     assert git(root, "rev-parse", "HEAD") == before and git(root, "status", "--porcelain") == ""
+
+
+def test_status_measures_a_cloned_member_against_the_branch_the_root_names(here, monkeypatch):  # noqa: F811
+    api, root, bare = _remote(here, "api"), here / "W", here / "team.git"
+    git(here, "init", "-q", "--bare", "-b", "main", str(bare))
+    assert gr2("store", "init", "--mode", "full", str(root), "--clone", f"api={api}", "--ref", "api=dev").exit_code == 0
+    monkeypatch.chdir(root)
+    git(root, "remote", "add", "origin", str(bare))
+    out = gr2("push")
+    assert out.exit_code == 0, out.output
+    monkeypatch.chdir(here)
+    out = gr2("clone", str(bare), "mine")
+    assert out.exit_code == 0, out.output
+    mine = here / "mine"
+    monkeypatch.chdir(mine)
+
+    def line() -> str:
+        said = gr2("status")
+        assert said.exit_code == 0, said.output
+        return next(ln for ln in said.stdout.splitlines() if ln.startswith("api "))
+
+    assert line().startswith("api upstream ") and "ahead=0 behind=0 dirty=0" in line(), line()
+    git(mine, "config", "-f", ".gitmodules", "submodule.api.branch", "a b")
+    git(mine, "commit", "-qm", "a bad line", ".gitmodules")
+    assert line().startswith("api cannot-measure ") and "fix submodule.api.branch" in line(), line()
+

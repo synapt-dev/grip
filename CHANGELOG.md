@@ -70,6 +70,14 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 
 ### Fixed
 
+- **`gr2` commit in a full-mode workspace records a change you took back, and promote no longer writes it into your file
+  again.** When the last changed file of a member went back to what its pin holds, `gr2 commit` said "nothing to commit"
+  and `gr2 status` said the same, but the workspace kept the change: a colleague's checkout still got it, and `gr2
+  promote` committed it in the member and wrote it over your file. Now commit records that the member has no change any
+  more, status names the member until then, promote and pull ask for the commit first, and a colleague's next pull takes
+  the change back there too, keeping what they committed themself in other files. A member checked out by plain git,
+  which never held the change, is not read as taking it back: commit leaves the change in place and names `gr2
+  checkout`, after which it can be taken back. So is a change committed by an older gr2.
 - **`gr2` store status, check, push, materialize, init and footprint refuse a grip.toml they cannot read in one line.** A hand edit that leaves a quote open, or a file saved in another encoding than UTF-8 (Latin-1, UTF-16), used to end in a Python traceback; each verb now names the file (or `grip.toml at HEAD`), says what is wrong with it, says nothing was done, and exits 2 before it writes anything. `gr2 store status` and `gr2 store init` do the same for a grip.toml you may not read, and `gr2 status` for one saved in Latin-1. `gr2 store init` in a folder with such a grip.toml used to write a new one in its place, without your mode, sets and tables, and said nothing; it now leaves your file as it is.
 - **`gr2 workspace status` and `gr2 sync status` no longer call a root with an unreadable grip.toml "no workspace".** On a root with no spec file, a grip.toml with a quote left open, saved in Latin-1, or one you may not read was taken for none: `workspace status` said "No workspace detected. Run `gr2 workspace init`" at exit 0, `sync status` asked for the same init, and doing as told wrote a spec file that, once the quote was closed, won over grip.toml from then on. Both now say what is wrong with the file in one line and exit 2, writing nothing, as do `gr2 lane create` and the consent checks, which used to read the workspace as declaring no members. A root with no grip.toml, or with a spec file, reads as before.
 - **`gr2` status on a root with a commit lists its shared rows from the members in grip.toml there, at their paths.**

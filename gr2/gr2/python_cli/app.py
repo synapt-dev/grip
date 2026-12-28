@@ -2934,6 +2934,8 @@ def _root_commit(root, message: str, *, stage_all: bool, amend: bool) -> None:
     done = _griplink_call(root, "commit", griplink_mod().commit, message, stage_all=stage_all)
     for m in done["skipped"]:
         typer.echo(f"{m}: no checkout here; skipped")
+    for m in done["absent"]:
+        typer.echo(griplink_mod().absent_line(m), err=True)
     moved = ", ".join(done["moved"]) or "names only"
     if done["moved"]:
         typer.echo(f"committed {done['shadow']} at the root ({moved}); each member's change stays staged in "

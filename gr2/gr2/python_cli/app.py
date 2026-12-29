@@ -2817,6 +2817,8 @@ def root_pull_cmd(remote: str = typer.Option("origin", "--remote", help="The roo
     root = _griplink_root_or_refuse("pull", "git pull")
     done = _griplink_call(root, "pull", griplink_mod().pull, remote=remote, fetch_from=remote)
     typer.echo(f"pull: {done['how']}; shadow {done['shadow']}")
+    for m in done.get("taken_out", ()):
+        typer.echo(f"{m}: no longer in the workspace; its folder stays on your disk")
     if done.get("note"):
         typer.echo(done["note"])
 
@@ -2984,6 +2986,8 @@ def _root_push(root, *, root_push: bool, remote: str | None, allow_rewind: bool,
         typer.echo(f"{', '.join(done['taken_back'])}: the change was taken back")
     if done["member_remotes"]:
         typer.echo(f"{', '.join(done['member_remotes'])}: pushed to the member's own repository")
+    for m in done["taken_out"]:
+        typer.echo(f"{m}: no longer in the workspace")
 
 
 @app.command("add")

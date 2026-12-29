@@ -352,7 +352,9 @@ def _cut(root: Path, msg: str, parents: list[str], names: dict[str, str] | None 
     parents) from the index, which is staged against the shadow. A pull's merge passes the merged names and the
     remote STOOK as a second parent of ours."""
     base = _git(root, "write-tree")
-    stook_tree = _with_fields(root, base, dict(_stook_fields(root) if names is None else names))
+    here = _links(root, base)  # a member taken out of the root goes with its names: half of it would stop every verb
+    names = {f: v for f, v in (_stook_fields(root) if names is None else names).items() if f.split(".griplink/")[0] in here}
+    stook_tree = _with_fields(root, base, names)
     args = ["commit-tree", stook_tree]
     for p in dict.fromkeys(x for x in [_cur(root, STOOK), *extra_stook_parents] if x):
         args += ["-p", p]
@@ -1740,7 +1742,9 @@ def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_me
             "members": [r.split("/")[-2] for r in send if r.startswith(NS + "/__members__/") and _holds_change(root, r)],
             "taken_back": [r.split("/")[-2] for r in send if r.startswith(NS + "/__members__/")
                            and not _holds_change(root, r)],
-            "records": [r.split("/")[-1] for r in send if r.startswith(NS + "/__records__/")]}
+            "records": [r.split("/")[-1] for r in send if r.startswith(NS + "/__records__/")],
+            "taken_out": sorted(set(_links(root, _tree_of(root, theirs))) - set(_links(root, _tree_of(root, mine)))) if theirs
+            else []}
 
 
 # ---- pull (step 3) -----------------------------------------------------------------------------------------------
@@ -2161,6 +2165,34 @@ def _root_in_the_way(root: Path, base: str, mine: str, theirs: str) -> None:
                               "there); nothing was pulled. next: move them aside, then pull again", 3)
 
 
+def _change_at(root: Path, rev: str, m: str) -> str | None:
+    """The tree of the change member m carries in the shadow `rev`, None when it carries none."""
+    tip = _fields(root, _tree_of(root, rev)).get(f"{m}.griplink/{HEADF}")
+    return _git(root, "rev-parse", f"{tip.strip()}:{GC_TREE}") if tip and _holds_change(root, tip.strip()) else None
+
+
+def _taken_out(root: Path, mine: str, theirs: str, their_links: dict) -> list[str]:
+    """The members the other side took out of the root since the merge base, which go with the pull. One this desk has work
+    in is refused: merged, the root would name a change of a member it no longer has, and every later pull and promote
+    would stop on it. A member only this side added is not in the base, so it is not one of these."""
+    base = _try(root, "merge-base", mine, theirs)
+    if not base:
+        return []
+    was, ours = _links(root, _tree_of(root, base)), _links(root, _tree_of(root, mine))
+    out = sorted(set(was) & set(ours) - set(their_links))
+    for m in out if base != mine else ():
+        moved = _ls_tree(root, ours[m])[PIN] != _ls_tree(root, was[m])[PIN]
+        if not moved and _change_at(root, mine, m) in (None, _change_at(root, base, m)):
+            continue  # no change of mine there, or only what they had when they took it out
+        here = _git(root, "log", "--format=%h", f"{base}..{mine}", "--", f"{m}.griplink").split()
+        go = "" if moved else (f". If {m} should go: save a copy of what you changed there, put the files back as they were, "
+                               f"gr2 commit -a, then gr2 pull; the folder {m} stays on your disk")
+        raise GriplinkRefusal(f"{m}: the other side took {m} out of this workspace, and your work in it is not in theirs "
+                              f"(commits {', '.join(here)}); nothing was pulled. next: if {m} should stay, ask them to put it "
+                              "back, then gr2 pull again" + go, 3)
+    return out
+
+
 def pull(root: Path, remote: str = "origin") -> dict:
     """Fetch the remote root, then fast-forward or merge, as git pull does. Refused, with nothing changed: work not in
     a commit (a checkout would overwrite it); a record moved on both sides (a record merge is not built); a member
@@ -2214,8 +2246,12 @@ def pull(root: Path, remote: str = "origin") -> dict:
     # dropped here only if this desk added nothing past what the remote carried, else refused by member
     drops, sent = [], {}
     their_links, my_links = _links(root, _tree_of(root, theirs)), _links(root, _tree_of(root, mine))
+    out = _taken_out(root, mine, theirs, their_links)
     for local in gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{NS}/__members__/")):
         r = rg + local[len(NS):]
+        if local.split("/")[-2] in out:  # nothing is left in it here (_taken_out)
+            drops.append(local)
+            continue
         if _cur(root, r):
             continue
         was, here, m = carried.get(r), _git(root, "rev-parse", local), local.split("/")[-2]
@@ -2228,9 +2264,9 @@ def pull(root: Path, remote: str = "origin") -> dict:
         elif both and _pins(root, theirs).get(m) != _gc_pin(root, both):
             sent[local] = both  # what came after it is carried onto the published commit
         elif was:
-            raise GriplinkRefusal(f"{m}: the incoming side promoted {m}'s chain, and your chain has commits past "
-                                  f"{was[:12]}, which the remote carried; nothing was pulled. next: gr2 promote {shlex.quote(m)} to "
-                                  "keep your work, then pull again", 3)
+            raise GriplinkRefusal(f"{m}: {remote} no longer has the change of {m} it had at {was[:12]}, and yours goes on "
+                                  f"after it; nothing was pulled. next: gr2 promote {shlex.quote(m)} to keep your work, then pull "
+                                  "again", 3)
     updates, merged = [], []
     for r in gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{rg}/__members__/",
                                            f"{rg}/__records__/")):
@@ -2238,6 +2274,8 @@ def pull(root: Path, remote: str = "origin") -> dict:
         parts = local[len(NS) + 1:].split("/")
         name = parts[1]
         _check_name(name)
+        if parts[0] == "__members__" and name not in their_links and (name in out or name not in my_links):
+            continue  # a change of a member they took out, now or before an earlier pull: the server holds it still
         here = _cur(root, local)
         if not here or _anc(root, here, their) is True:
             if here != their:
@@ -2324,6 +2362,11 @@ def pull(root: Path, remote: str = "origin") -> dict:
         except BaseException as exc:
             _drop_scratch(root, scratched, exc)
             raise
+        for m in out:  # git keeps a field only my side added, with no conflict, and lists a conflicted one: both go
+            for p in set((gitops.run(root, "ls-files", "-z", "--", f":(top,literal){m}.griplink").stdout or "").split("\0")) - {""}:
+                _git(root, "update-index", "--force-remove", "--", p)
+                if _is_field(p):
+                    (root / p).unlink(missing_ok=True)
         for p in un:
             if _is_field(p):  # a head both sides moved, or one side dropped: the cut writes every head again
                 _git(root, "update-index", "--force-remove", "--", p)
@@ -2339,7 +2382,7 @@ def pull(root: Path, remote: str = "origin") -> dict:
         how = "merged"
     checkout(root, committed_from=mine)
     return {"how": how, "shadow": _git(root, "rev-parse", "HEAD"), "merged": merged, "updated": [u[0] for u in updates],
-            "dropped": [d.split("/")[-2] for d in drops]}
+            "dropped": [d.split("/")[-2] for d in drops if d.split("/")[-2] not in out], "taken_out": out}
 
 
 # ---- promote (step 4) ------------------------------------------------------------------------------------------------

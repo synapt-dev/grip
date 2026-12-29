@@ -218,6 +218,11 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   nobody was told. The released 2.0.0a13, 2.0.0a14 and 2.0.0a15 do this. Now nothing moves, and the refusal names the
   three commits, who went back, and the steps to take either one. The same when both of you went back and one of you
   went further.
+- **`gr2 pull` and `gr2 push` say when a member is no longer in the workspace.** When the other side took a member out,
+  the pull now takes it out here too and leaves its folder on your disk. If you have work in it that they do not have,
+  the pull stops and says what you can do.
+- **After you took a member with a change in it out of the workspace, the next `gr2 commit` no longer brings half of it
+  back.** After that commit, `gr2 push`, `gr2 pull` and `gr2 status` ended in a Python error.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

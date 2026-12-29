@@ -96,6 +96,62 @@ def test_i_promoted_here_while_the_other_person_sent_a_change_on_the_old_commit(
     assert _has(peer, FIRST, LAST), _read(peer, "api", N)
 
 
+@pytest.mark.parametrize("going_on", [("2\n", "two\n"), ("one\n", "uno\n"), ("one\n", "1\n")],
+                         ids=["the next line", "the same line again", "taken back"])
+def test_i_publish_what_i_read_while_the_other_person_goes_on_from_it(world, going_on):
+    """I change nothing of my own, so there is nothing to conflict: only what they added after it is still to come."""
+    ws, peer = _nine_lines_in_api(world)
+    _commit(peer, "theirs", FIRST)
+    griplink.push(peer)
+    griplink.pull(ws)
+    _commit(peer, "their next", going_on)
+    griplink.push(peer)
+    griplink.promote(ws, "api")
+    griplink.pull(ws)
+    assert _read(ws, "api", N) == _read(peer, "api", N) and going_on[1] in _read(ws, "api", N)
+    griplink.push(ws, push_members=True)
+    api = griplink.member_dir(ws, "api")
+    assert "one\n" in git(api, "show", f"HEAD:{N}") + "\n" and git(api, "log", "-1", "--format=%s") == "theirs"
+    _publish(ws)
+    griplink.pull(peer)
+    assert _read(peer, "api", N) == _read(ws, "api", N) and going_on[1] in _read(peer, "api", N)
+    said = git(griplink.member_dir(peer, "api"), "log", "--format=%s").splitlines()
+    assert said.count("theirs") == 1 and said.count("their next") == 1, said
+
+
+@pytest.mark.parametrize("fetched", [False, True], ids=["not fetched", "fetched"])
+@pytest.mark.parametrize("going_on", [("2\n", "two\n"), ("one\n", "uno\n"), ("one\n", "1\n")],
+                         ids=["the next line", "the same line again", "taken back"])
+def test_i_publish_what_i_read_and_a_third_person_committed_to_the_member_itself(world, going_on, fetched):
+    """As above, and api's own main moved too: a line taken back stays taken back, and the third person's line stays."""
+    ws, peer = _nine_lines_in_api(world)
+    _commit(peer, "theirs", FIRST)
+    griplink.push(peer)
+    griplink.pull(ws)
+    _commit(peer, "their next", going_on)
+    griplink.push(peer)
+    third = world["tmp"] / "third"
+    git(world["tmp"], "clone", "-q", str(world["tmp"] / "remote-api.git"), str(third))
+    (third / N).write_text((third / N).read_text().replace("7\n", "seven\n"))
+    git(third, "commit", "-q", "-am", "third")
+    git(third, "push", "-q", "origin", "HEAD:main")
+    if fetched:
+        git(griplink.member_dir(ws, "api"), "fetch", "-q", "origin")
+    griplink.promote(ws, "api")
+    griplink.pull(ws)
+    if not fetched:
+        with pytest.raises(GriplinkRefusal, match="gr2 promote"):
+            griplink.push(ws, push_members=True)
+        griplink.promote(ws, "api")
+    griplink.push(ws, push_members=True)
+    griplink.pull(peer)
+    _publish(peer)
+    griplink.pull(ws)
+    want = "".join(f"{n}\n" for n in range(1, 10)).replace(*FIRST).replace(*going_on).replace("7\n", "seven\n")
+    lib = git(world["tmp"] / "remote-api.git", "show", f"main:{N}") + "\n"
+    assert (_read(ws, "api", N), _read(peer, "api", N), lib) == (want, want, want)
+
+
 def test_both_have_a_change_and_the_other_person_published_one_before(world):
     ws, peer = _nine_lines_in_api(world)
     _commit(ws, "mine", LAST)

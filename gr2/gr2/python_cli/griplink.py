@@ -2188,7 +2188,7 @@ def pull(root: Path, remote: str = "origin") -> dict:
     # 13.8 q4, the pull half: a chain the remote carried and no longer does was promoted by the incoming side; it is
     # dropped here only if this desk added nothing past what the remote carried, else refused by member
     drops, sent = [], {}
-    their_links = _links(root, _tree_of(root, theirs))
+    their_links, my_links = _links(root, _tree_of(root, theirs)), _links(root, _tree_of(root, mine))
     for local in gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{NS}/__members__/")):
         r = rg + local[len(NS):]
         if _cur(root, r):
@@ -2217,6 +2217,11 @@ def pull(root: Path, remote: str = "origin") -> dict:
         if not here or _anc(root, here, their) is True:
             if here != their:
                 updates.append((local, their))
+            if not here and name in my_links and parts[0] == "__members__" and HEADF not in _ls_tree(root, my_links[name]):
+                # promoted on this desk, and the other person went on from there: what I published is what both had
+                both = _try(root, "merge-base", their, mine)
+                if both and _pins(root, mine).get(name) != _gc_pin(root, both):
+                    sent[local] = both
             continue
         back = _anc(root, their, here)
         if back is True:

@@ -206,7 +206,8 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   is kept as whole files, and the pull laid them on the member's new commit as they were: the published lines were gone
   from your file, and your next `gr2 promote` took them out for everyone. The released 2.0.0a13, 2.0.0a14 and 2.0.0a15
   do this. The change is now merged onto the new commit, with your name and message. A pull goes through too after the
-  other person published your change, whether they or you went on since. The same lines still refuse, and nothing moves;
+  other person published your change, whether they or you went on since, and after you published theirs while they went
+  on. The same lines still refuse, and nothing moves;
   the refusal now names a way on, as does the one for two commits published side by side (`gr2 promote`, then pull again).
 - **A workspace made with plain `git clone` and then `gr2 pull` takes the names each member follows.** The pull found it
   up to date and left without them. The root then did not name your first commit there, and the next pull could refuse

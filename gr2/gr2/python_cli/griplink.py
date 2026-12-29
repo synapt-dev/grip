@@ -2018,7 +2018,9 @@ def _pins_readable(root: Path, pins: dict[str, tuple], mine: str | None = None, 
 def _decide_pins(root: Path, base: str | None, mine: str, theirs: str) -> dict[str, str]:
     """{member: pin} where both sides moved the pin to different shas: the one that contains the other, read in the
     member's own git. A plain-git merge of the gitlink never stands in: what it does depends on what the checkout has
-    fetched. Neither contains the other: refused by member."""
+    fetched. Neither contains the other: refused by member. So is a side that moved the member back from the pin both
+    came from (_moved_back), whether the other went on or went back less far: the newer commit holds the older one, and
+    taking it would undo the step back without a word."""
     b, o, t = _pins(root, base), _pins(root, mine), _pins(root, theirs)
     out = {}
     for m in sorted(set(o) & set(t)):
@@ -2026,12 +2028,35 @@ def _decide_pins(root: Path, base: str | None, mine: str, theirs: str) -> dict[s
             continue
         mrepo = _member_has(root, m, o[m], t[m], mine=(o[m],))
         if _anc(mrepo, o[m], t[m]) is True:
-            out[m] = t[m]
+            out[m], older = t[m], o[m]
         elif _anc(mrepo, t[m], o[m]) is True:
-            out[m] = o[m]
+            out[m], older = o[m], t[m]
         else:
             raise _side_by_side(root, m, mrepo, o[m], t[m])
+        # older than the pin both came from is a step back. A pin that is no ancestor of it moved aside (a change that
+        # landed upstream as a squash), and the commit that holds both undoes nothing.
+        if m in b and _anc(mrepo, older, b[m]) is True:
+            on = _anc(mrepo, b[m], out[m]) is True
+            raise _moved_back(root, m, b[m], o[m], t[m], mine=older == o[m], on=on)
     return out
+
+
+def _moved_back(root: Path, m: str, was: str, ours: str, theirs: str, mine: bool, on: bool) -> GriplinkRefusal:
+    """The refusal of a pull where one side moved member m back from `was` and the other went on from it (`on`), or
+    stands on another commit newer than the first one's. Plain git stops at this too. The way on takes the other
+    side's commit first, so that the choice between the two is then one person's own step, which the next push carries
+    to everybody. git does not switch the member over a file my change has edited, so a change past my commit is put
+    back first and made again at the end."""
+    who = (f"you moved it back from {was[:12]} to {ours[:12]}, and the other side {'went on to' if on else 'is at'} "
+           f"{theirs[:12]}" if mine else
+           f"the other side moved it back from {was[:12]} to {theirs[:12]}, and you "
+           f"{'went on to' if on else 'are at'} {ours[:12]}")
+    q = shlex.quote(m)
+    first = ("put back there what your change changed, gr2 commit -a (make the change again at the end); then "
+             if _holds_change(root, member_ref(m)) else "")
+    return GriplinkRefusal(f"{m}: {who}; nothing was pulled. next: {first}to take theirs, git -C {q} checkout "
+                           f"--detach {theirs[:12]}, git add {q}.griplink/{PIN}, git commit, then gr2 pull. to "
+                           f"have yours after that, the three git steps again with {ours[:12]}, then gr2 push", 3)
 
 
 def _side_by_side(root: Path, m: str, mrepo: Path, mine: str, theirs: str) -> GriplinkRefusal:

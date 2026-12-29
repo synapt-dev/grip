@@ -213,6 +213,11 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   up to date and left without them. The root then did not name your first commit there, and the next pull could refuse
   over a pin that nobody had made. In a workspace where you committed before this fix, `gr2 pull` can still refuse that
   way; the `gr2 follow` and `gr2 commit` it names put it right.
+- **`gr2 pull` stops when one of you moved a member back to an older commit and the other published on the newer one.**
+  The newer commit holds the older, so the pull took it: what the first person had taken out came back for both, and
+  nobody was told. The released 2.0.0a13, 2.0.0a14 and 2.0.0a15 do this. Now nothing moves, and the refusal names the
+  three commits, who went back, and the steps to take either one. The same when both of you went back and one of you
+  went further.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

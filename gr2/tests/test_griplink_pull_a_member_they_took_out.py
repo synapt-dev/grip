@@ -17,11 +17,11 @@ from tests.test_griplink_step3 import _read, _state, _write
 from tests.test_griplink_two_people_one_file import _nine_lines_in_api
 
 
-def _take_api_out(peer: Path, push: bool = True) -> None:
-    git(peer, "rm", "-r", "-q", "--cached", "api.griplink")
-    git(peer, "config", "-f", ".gitmodules", "--remove-section", "submodule.api")
+def _take_api_out(peer: Path, push: bool = True, m: str = "api") -> None:
+    git(peer, "rm", "-r", "-q", "--cached", f"{m}.griplink")
+    git(peer, "config", "-f", ".gitmodules", "--remove-section", f"submodule.{m}")
     git(peer, "add", ".gitmodules")
-    git(peer, "commit", "-q", "-m", "api taken out by hand")
+    git(peer, "commit", "-q", "-m", f"{m} taken out by hand")
     if push:
         git(peer, "push", "-q", "origin", "HEAD:refs/heads/main")
 
@@ -120,6 +120,20 @@ def test_a_change_the_server_still_holds_of_a_member_they_took_out_is_not_left_h
     for _ in range(2):  # the second pull has no member to take out, and the server has the change still
         griplink.pull(ws)
         assert griplink._cur(ws, griplink.member_ref("api")) is None
+
+
+def test_a_member_they_added_and_changed_and_took_out_between_two_of_my_pulls_leaves_nothing_here(world):
+    ws, peer = _nine_lines_in_api(world)
+    griplink.add(peer, "extra", str(world["tmp"] / "remote-web.git"))
+    _write(peer, "extra", "src/f1.py", "theirs\n")
+    griplink.commit(peer, "extra, changed", stage_all=True)
+    griplink.push(peer)
+    _take_api_out(peer, m="extra")
+    ref = griplink.member_ref("extra")
+    assert griplink._cur(world["remote"], ref)  # the server has the change still
+    for _ in range(2):
+        griplink.pull(ws)
+        assert griplink._cur(ws, ref) is None and "extra" not in griplink._links(ws, griplink._tree_of(ws, "HEAD"))
 
 
 @pytest.mark.parametrize("change", ["none", "sent", "not sent", "from the other side"])

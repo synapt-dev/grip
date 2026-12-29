@@ -223,6 +223,10 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   the pull stops and says what you can do.
 - **After you took a member with a change in it out of the workspace, the next `gr2 commit` no longer brings half of it
   back.** After that commit, `gr2 push`, `gr2 pull` and `gr2 status` ended in a Python error.
+- **`gr2 pull` after your own `gr2 promote` no longer brings the promoted change back.** Until your next push the
+  remote still holds the change you promoted, and the pull took it for a new one: `gr2 status` showed a change nobody had
+  made, and a later pull could stop with "your changes are not committed". A pull now leaves a change alone that is in
+  the history of your own workspace and no longer open there.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

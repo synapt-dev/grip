@@ -2171,6 +2171,14 @@ def _change_at(root: Path, rev: str, m: str) -> str | None:
     return _git(root, "rev-parse", f"{tip.strip()}:{GC_TREE}") if tip and _holds_change(root, tip.strip()) else None
 
 
+def _open_tip(root: Path, link: str | None) -> str | None:
+    """The commit of the change a root's member entry (`link`, from _links) carries, None when it carries none. Closed is
+    read here and not from the history: a folder made with plain git clone has an open change in its history too, and no
+    name for it yet."""
+    head = _ls_tree(root, link).get(HEADF) if link else None
+    return _git(root, "cat-file", "blob", head[2]) if head else None
+
+
 def _taken_out(root: Path, mine: str, theirs: str, their_links: dict) -> list[str]:
     """The members the other side took out of the root since the merge base, which go with the pull. One this desk has work
     in is refused: merged, the root would name a change of a member it no longer has, and every later pull and promote
@@ -2276,6 +2284,9 @@ def pull(root: Path, remote: str = "origin") -> dict:
         _check_name(name)
         if parts[0] == "__members__" and name not in their_links and (name in out or name not in my_links):
             continue  # a change of a member they took out, now or before an earlier pull: the server holds it still
+        if (parts[0] == "__members__" and _anc(root, their, mine) is True
+                and _open_tip(root, my_links.get(name)) != their):
+            continue  # in my history and closed there, as after my promote: the server holds it until my next push
         here = _cur(root, local)
         if not here or _anc(root, here, their) is True:
             if here != their:

@@ -180,6 +180,17 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   regardless of branch, and `--repo manifest` now selects the manifest. A
   manifest with uncommitted changes but no commits ahead is no longer PR
   content.
+- **`gr2 checkout` no longer leaves behind a commit made with plain git inside a member.** In a full-mode workspace a
+  member stands on no branch, so the commit was dropped without a word. It now refuses, names the member and the
+  commit, and says how to keep the work.
+- **An edit to a file of the workspace root itself, its README say, is no longer dropped.** `gr2 commit` and `gr2 pull`
+  wrote every root file afresh and took an unstaged edit with them, without a word. `gr2 commit` now leaves it alone,
+  `gr2 commit -a` takes it in, `gr2 status` names it, and `gr2 pull` refuses over it, as it does over an untracked
+  or an ignored file where the other side adds one, or a folder. Something else standing where a member's link belongs
+  is left alone, `gr2 commit -a` no longer takes that member out of the workspace, and `gr2 status` and `gr2 pull` name
+  the member and the way back.
+- **`gr2 promote` no longer drops a commit made after `gr2 pin`.** It wrote the pinned state over the member and deleted
+  the later commit. It now refuses and names the way on: `gr2 follow`, `gr2 commit`, `gr2 promote`.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

@@ -184,7 +184,7 @@ Create or amend a commit from the staged index.
 - `--workspace-root`: Lane-aware: commit each repo of a lane in this workspace (requires --owner-unit)
 - `--owner-unit`: Lane-aware: the unit whose lane to commit across
 - `--lane`: Lane-aware: lane name (defaults to the unit's current lane)
-- `-a/--all`: At a full-mode workspace root: stage each member's tracked changes first, as git commit -a does
+- `-a/--all`: At a full-mode workspace root: stage each member's and the root's own tracked changes first, as git commit -a does
 
 ### gr2 store init
 

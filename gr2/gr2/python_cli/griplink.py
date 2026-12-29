@@ -1437,7 +1437,8 @@ def remote_address(address: str) -> str:
 
 def refuse_another_origin(root: Path, address: str) -> bool:
     """True when the root already has this origin, False when it has none; another one is refused, never replaced."""
-    has = gitops.run(root, "remote", "get-url", "origin") if (root / ".git").exists() else None
+    # the address as it was given: get-url answers it rewritten by a person's url.<x>.insteadOf
+    has = gitops.run(root, "config", "--get", "remote.origin.url") if (root / ".git").exists() else None
     if has is None or has.returncode:
         return False
     if has.stdout.strip() != address:

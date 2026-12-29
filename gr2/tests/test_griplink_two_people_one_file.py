@@ -160,6 +160,23 @@ def test_push_to_names_the_remote_once_and_never_replaces_it(tmp_path, monkeypat
     assert git(tmp_path / "team", "remote", "get-url", "origin") == str(one.resolve())
 
 
+def test_push_to_knows_its_remote_when_git_settings_rewrite_the_address(tmp_path, monkeypatch):
+    """url.<x>.insteadOf: `git remote get-url` answers the rewritten address, never the one that was typed."""
+    typed, one = "https://made-up.invalid/one.git", _bare(tmp_path / "one.git")
+    settings = tmp_path / "gitconfig"
+    settings.write_text(f'[user]\n\tname = A\n\temail = a@example.invalid\n[url "{one.as_posix()}"]\n\tinsteadOf = {typed}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["store", "init", "team", "--mode", "full"]).exit_code == 0
+    monkeypatch.chdir(tmp_path / "team")
+    for _ in range(2):
+        sent = runner.invoke(app, ["push", "--to", typed])
+        assert sent.exit_code == 0, sent.stderr
+    assert git(tmp_path / "team", "remote", "get-url", "origin") == one.as_posix()  # the settings do rewrite it
+    other = runner.invoke(app, ["push", "--to", "https://made-up.invalid/two.git"])
+    assert other.exit_code == 4 and f"already {typed};" in other.stderr, other.stderr
+
+
 @pytest.mark.parametrize("where", ["init", "push"])
 def test_an_address_with_a_login_is_refused_and_not_shown(tmp_path, monkeypatch, where):
     monkeypatch.chdir(tmp_path)

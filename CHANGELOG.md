@@ -54,6 +54,12 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
 - **`gr2 change` is listed in `gr2 --help`.** It puts the edits of several members on one branch name, a commit in each.
 - **A member can be brought in on a branch you name:** `gr2 store init --mode full --clone NAME=URL --ref NAME=BRANCH`,
   and `gr2 add <url> [<name>] --ref BRANCH` in the root. Without it a member comes in on its remote's HEAD branch.
+- **`gr2 store init --mode full --remote ADDRESS` and `gr2 push --to ADDRESS` name the root's remote,** with no
+  `git remote add`. Another origin is refused and never replaced. An address with a login in it is refused and not
+  printed.
+- **`gr2 push` says in words what went up:** the root, the members whose change travels with it, the members whose
+  change was taken back, and the members whose own repositories moved. `--json` prints the result as JSON, which was
+  the only form before. `gr2 status` names a committed change that is not in the member's own repository yet.
 
 ### Changed
 
@@ -191,6 +197,22 @@ Entries marked `gr2` are for the next gr2 release; the rest are gr1 changes, for
   the member and the way back.
 - **`gr2 promote` no longer drops a commit made after `gr2 pin`.** It wrote the pinned state over the member and deleted
   the later commit. It now refuses and names the way on: `gr2 follow`, `gr2 commit`, `gr2 promote`.
+- **Two people who change one file on different lines both keep their change on `gr2 pull`.** Any file that both had
+  touched was refused as a conflict. The same lines, or a file deleted on one side and changed on the other, still
+  refuse, and nothing moves.
+- **`gr2 pull` lets go of a change that the other side has published.** It stayed behind as "changes to commit", and a
+  second `gr2 promote` made an empty commit.
+- **`gr2 pull` no longer undoes what the other person published in a file you have changed too.** Your unpublished change
+  is kept as whole files, and the pull laid them on the member's new commit as they were: the published lines were gone
+  from your file, and your next `gr2 promote` took them out for everyone. The released 2.0.0a13, 2.0.0a14 and 2.0.0a15
+  do this. The change is now merged onto the new commit, with your name and message. A pull goes through too after the
+  other person published your change, whether they or you went on since, and after you published theirs while they went
+  on. The same lines still refuse, and nothing moves;
+  the refusal now names a way on, as does the one for two commits published side by side (`gr2 promote`, then pull again).
+- **A workspace made with plain `git clone` and then `gr2 pull` takes the names each member follows.** The pull found it
+  up to date and left without them. The root then did not name your first commit there, and the next pull could refuse
+  over a pin that nobody had made. In a workspace where you committed before this fix, `gr2 pull` can still refuse that
+  way; the `gr2 follow` and `gr2 commit` it names put it right.
 
 ## [gr2 2.0.0a15] - 2026-12-24
 

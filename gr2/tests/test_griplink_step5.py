@@ -234,7 +234,7 @@ def test_p5_push_deletes_the_promoted_chain_and_the_other_desks_pull_drops_it(wo
     assert _pin(ws2, "api") == _pin(ws, "api")
 
 
-def test_p5b_a_chain_with_this_desks_commits_past_the_carried_tip_refuses_by_member(world):
+def test_p5b_a_chain_with_this_desks_commits_past_the_carried_tip_is_carried_onto_the_published_commit(world):
     ws = world["ws"]
     _write(ws, "api", "src/f1.py", "api change 1\n")
     griplink.commit(ws, "api f1", stage_all=True)
@@ -242,14 +242,41 @@ def test_p5b_a_chain_with_this_desks_commits_past_the_carried_tip_refuses_by_mem
     ws2 = _second_desk(world)
     _write(ws2, "api", "src/f2.py", "desk two's f2\n")
     griplink.commit(ws2, "api f2 on desk two", stage_all=True)
-    mine_chain, mine_head = git(ws2, "rev-parse", griplink.member_ref("api")), git(ws2, "rev-parse", "HEAD")
+    # nobody pinned api here: the commit just made is the one the root names
+    assert git(ws2, "rev-parse", griplink.member_ref("api")) in git(ws2, "rev-list", "--parents", "-1", "HEAD").split()
+    published = griplink.promote(ws, "api")["commit"]
+    griplink.push(ws, push_members=True)
+    assert griplink.pull(ws2)["merged"] == ["api"]
+    api = griplink.member_dir(ws2, "api")
+
+    def both() -> tuple[str, str]:
+        return (api / "src/f1.py").read_text(), (api / "src/f2.py").read_text()
+
+    assert _pin(ws2, "api") == published and both() == ("api change 1\n", "desk two's f2\n")
+    mine = griplink.promote(ws2, "api")["commit"]
+    griplink.push(ws2, push_members=True)
+    assert git(api, "rev-parse", f"{mine}^") == published and both() == ("api change 1\n", "desk two's f2\n")
+    assert git(api, "diff", "--name-only", published, mine) == "src/f2.py"  # f1 is published once, not twice
+
+
+def test_a_plain_git_clone_that_pulls_takes_the_names_and_a_pin_made_there_stays(world):
+    ws = world["ws"]
+    _write(ws, "api", "src/f1.py", "api change 1\n")
+    griplink.commit(ws, "api f1", stage_all=True)
+    griplink.push(ws)
+    ws2 = _second_desk(world)
+    assert git(ws2, "rev-parse", griplink.STOOK) == git(ws, "rev-parse", griplink.STOOK)
+    pinned = griplink.pin(ws2, "api")
+    griplink.commit(ws2, "api pinned", stage_all=True)
+    names = git(ws2, "rev-parse", griplink.STOOK)
+    griplink.pull(ws2)  # up to date again: the names this desk wrote are its own
+    assert git(ws2, "rev-parse", griplink.STOOK) == names
     griplink.promote(ws, "api")
     griplink.push(ws, push_members=True)
-    with pytest.raises(GriplinkRefusal) as e:
+    _write(ws2, "api", "src/f2.py", "desk two's f2\n")
+    griplink.commit(ws2, "f2", stage_all=True)
+    with pytest.raises(GriplinkRefusal, match=f"api: its change is pinned at {pinned[:12]}"):
         griplink.pull(ws2)
-    assert e.value.args[0].startswith("api: the incoming side promoted api's chain, and your chain has commits past ")
-    assert "nothing was pulled. next: gr2 promote api to keep your work, then pull again" in e.value.args[0]
-    assert (git(ws2, "rev-parse", griplink.member_ref("api")), git(ws2, "rev-parse", "HEAD")) == (mine_chain, mine_head)
 
 
 def test_p6_pull_fetches_the_promoted_pin_from_the_member_remote_before_any_ref_moves(world):

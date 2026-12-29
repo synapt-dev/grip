@@ -96,7 +96,7 @@ def test_status_reads_a_members_own_commit_as_a_commit_never_as_staged_work(root
     _edit(root, *MEMBERS)
     assert _change(*MEMBERS).exit_code == 0
     said, heads = gr2("status").stdout.splitlines(), _heads(root)
-    assert said[0] == "status: on main, upstream none; nothing to commit", said
+    assert said[0] == "status: on main, upstream origin/main; nothing to commit", said
     for m in MEMBERS:
         assert f"{m}: its own commit {heads[m][:12]} on topic is past the pin (gr2 review pin takes it into a review)" in said
     assert "gr2 commit" not in "\n".join(said), said

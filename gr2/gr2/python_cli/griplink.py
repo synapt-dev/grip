@@ -542,7 +542,12 @@ def _set_lines(root: Path, m: str, name: str | None) -> None:
 
 def _staged_change(root: Path, m: str, pin: str) -> tuple[dict, dict]:
     mrepo = member_dir(root, m)
-    raw = gitops.out_bytes(mrepo, "diff-index", "--cached", "-z", "--no-renames", pin).decode(errors="replace")
+    return _change_of(root, mrepo, gitops.out_bytes(mrepo, "diff-index", "--cached", "-z", "--no-renames", pin))
+
+
+def _change_of(root: Path, mrepo: Path, raw_diff: bytes) -> tuple[dict, dict]:
+    """(changed, deleted) of a raw -z diff in the member's checkout, each changed blob copied into the root."""
+    raw = raw_diff.decode(errors="replace")
     toks, overlay, deleted, i = raw.split("\0"), {}, {}, 0
     while i + 1 < len(toks) and toks[i]:
         f = toks[i][1:].split(" ")
@@ -820,13 +825,24 @@ def commit(root: Path, message: str, stage_all: bool = False) -> dict:
             "root": own}
 
 
+def _holds_change(root: Path, ref: str) -> bool:
+    """True when the member chain at `ref` ends in a change; a chain whose change was taken back ends in none."""
+    tip = _cur(root, ref)
+    return bool(tip and {FT_OVERLAY, FT_DELETED} & set(_ls_tree(root, _git(root, "rev-parse", f"{tip}:{GC_TREE}"))))
+
+
+def travelling(root: Path) -> list[str]:
+    """The members whose committed change is in the workspace and in no repository of their own yet."""
+    return [m for m in _links(root, _git(root, "write-tree")) if _holds_change(root, member_ref(m))]
+
+
 def status(root: Path) -> dict:
     """What a commit would cut, and what it would not take. {"moved": entries whose name now resolves to another sha
     than the shadow holds ("api", or "api/r1" for a record), "unstaged": {member: tracked paths not staged},
     "staged": [members with a staged change no GripCommit holds], "pinless": {member: pin it lacks, 12 chars},
     "unreadable": [members git could not be read for], "branch": the root branch, "upstream": its upstream
     ("origin/main"), or "none" when it has none, "own": {member: (branch, commit)} for a member whose own commits are
-    past its pin with nothing else staged, "free": [members `gr2 change` can take: edits, nothing staged, on a branch]}.
+    past its pin with nothing else staged, "travelling": as travelling() says, "free": [members `gr2 change` can take: edits, nothing staged, on a branch]}.
     A checkout that did not finish or is not its own refuses (_refuse_unfinished): its staged deletions are no change
     of the person's."""
     for m in _links(root, _git(root, "write-tree")):
@@ -847,7 +863,8 @@ def status(root: Path) -> dict:
     mine = root_changes(root) if _cur(root, "HEAD") else ([], [])
     return {"moved": moved, "unstaged": edits, "staged": [m for m in held if m not in own], "pinless": pinless,
             "unreadable": unreadable, "branch": branch, "upstream": upstream, "own": own, "free": free,
-            "root_staged": mine[0], "root_unstaged": mine[1], "unlinked": unlinked(root) if _cur(root, "HEAD") else []}
+            "root_staged": mine[0], "root_unstaged": mine[1], "unlinked": unlinked(root) if _cur(root, "HEAD") else [],
+            "travelling": travelling(root)}
 
 
 def _own_commits(root: Path, m: str) -> tuple[str, str] | None:
@@ -885,6 +902,8 @@ def status_lines(found: dict) -> list[str]:
     lines += [f'{m}: changes staged for gr2 commit (use "gr2 commit")' for m in found.get("staged", [])]
     lines += [f"{m}: its own commit {sha[:12]} on {branch} is past the pin (gr2 review pin takes it into a review)"
               for m, (branch, sha) in own.items()]
+    if found.get("travelling"):
+        lines.append(f"{', '.join(found['travelling'])}: a committed change that is not in the member's own repository yet")
     lines += [f"{m}: its checkout does not hold its recorded pin {pin}" for m, pin in found.get("pinless", {}).items()]
     lines += [f"{m}: git could not be read for its staged change (unreadable, not clean)" for m in found.get("unreadable", [])]
     return lines
@@ -1397,9 +1416,43 @@ def _require_remote(root: Path, remote: str, done: str, verb: str) -> None:
     """Refuse at exit 5, naming the step that adds it, when the root has no remote of that name."""
     if gitops.run(root, "remote", "get-url", remote).returncode:
         from .read_review import _redact
-        remote = _redact(remote)  # an address may be typed where a name belongs
-        raise GriplinkRefusal(f"{remote} is not a remote of this root; nothing was {done}. next: git remote add "
-                              f"{shlex.quote(remote)} <url> at the root, then gr2 {shlex.quote(verb)} again", 5)
+        step = "gr2 push --to <address>" if (remote, verb) == ("origin", "push") else (
+            f"git remote add {shlex.quote(_redact(remote))} <url> at the root, then gr2 {shlex.quote(verb)} again")
+        raise GriplinkRefusal(f"{_redact(remote)} is not a remote of this root; nothing was {done}. next: {step}", 5)
+
+
+def remote_address(address: str) -> str:
+    """An address for the root's remote, checked before anything is made: one git takes as an address, with no login in
+    it (never printed). A folder that is there is written with its whole path, since git reads a remote's relative
+    path from the root and a person types it from where they stand."""
+    from .grip import url_has_credentials
+    if not address or address.startswith("-") or gitops.unsafe_in_identifier(address):
+        raise GriplinkRefusal("that is not an address gr2 passes to git; nothing was changed", 2)
+    if url_has_credentials(address):
+        raise GriplinkRefusal("the address holds a login or cannot be parsed; nothing was changed. next: give it "
+                              "without the login and let git's credential helper sign in", 4)
+    there = Path(address).expanduser()
+    return str(there.resolve()) if "://" not in address and there.is_dir() else address
+
+
+def refuse_another_origin(root: Path, address: str) -> bool:
+    """True when the root already has this origin, False when it has none; another one is refused, never replaced."""
+    # the address as it was given: get-url answers it rewritten by a person's url.<x>.insteadOf
+    has = gitops.run(root, "config", "--get", "remote.origin.url") if (root / ".git").exists() else None
+    if has is None or has.returncode:
+        return False
+    if has.stdout.strip() != address:
+        from .read_review import _redact
+        raise GriplinkRefusal(f"origin of this root is already {_redact(has.stdout.strip())}; nothing was changed. next: "
+                              "gr2 push, which goes there", 4)
+    return True
+
+
+def set_remote(root: Path, address: str) -> None:
+    """Name the root's origin; the same address again changes nothing."""
+    address = remote_address(address)
+    if not refuse_another_origin(root, address):
+        _git(root, "remote", "add", "--", "origin", address)
 
 
 def _unread(mrepo: Path) -> str | None:
@@ -1650,7 +1703,8 @@ def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_me
     # here: the root push deletes it, by lease on that tip, so a chain another desk moved since is never deleted
     gone = [(r, there) for r, there in sorted(rem.items()) if push_members and r.startswith(NS + "/__members__/")
             and not _cur(root, r) and _anc(root, there, mine) is True]  # behind the same switch as the member push
-    specs = [f"{MAIN}:{MAIN}", f"{SHADOW}:{SHADOW}", f"{STOOK}:{STOOK}"] + \
+    own = [r for r in (SHADOW, STOOK) if _cur(root, r)]  # a root without a member yet has cut no shadow
+    specs = [f"{r}:{r}" for r in (MAIN, *own)] + \
         [f"{'+' if allow_rewind else ''}{r}:{r}" for r in send] + [f":{r}" for r, _ in gone]
     if rewound:
         # The recorded exception (10-12 design sec 5, today's push lease 2): one commit at rewound/<tip>, parent and
@@ -1671,13 +1725,21 @@ def push(root: Path, remote: str = "origin", allow_rewind: bool = False, push_me
         sent = f"sent to their remotes: {', '.join(members_sent)}\n" if members_sent else ""  # as _push_members says
         raise GriplinkRefusal(sent + (size_sentence(found) + "\n" if found else "") + said, 5)
     _git(root, "update-ref", f"refs/remotes/{remote}/main", _git(root, "rev-parse", MAIN))
+    for r in (*own, *send):  # what the remote carries now, as git push notes it: the next pull reads it
+        _git(root, "update-ref", f"refs/remotes/{remote}/grip" + r[len(NS):], _git(root, "rev-parse", r))
+    if not _try(root, "config", "--get", "branch.main.remote"):  # the first push: main follows it from here
+        _git(root, "config", "branch.main.remote", remote)
+        _git(root, "config", "branch.main.merge", MAIN)
     for r, _ in gone:
         gitops.run(root, "update-ref", "-d", f"refs/remotes/{remote}/grip" + r[len(NS):])
     return {"shadow": _git(root, "rev-parse", MAIN),
+            "new": theirs != mine or bool(send or gone),
             "chains_deleted": [r.split("/")[-2] for r, _ in gone],
             "member_remotes": members_sent,
             "member_preflight": preflight,
-            "members": [r.split("/")[-2] for r in send if r.startswith(NS + "/__members__/")],
+            "members": [r.split("/")[-2] for r in send if r.startswith(NS + "/__members__/") and _holds_change(root, r)],
+            "taken_back": [r.split("/")[-2] for r in send if r.startswith(NS + "/__members__/")
+                           and not _holds_change(root, r)],
             "records": [r.split("/")[-1] for r in send if r.startswith(NS + "/__records__/")]}
 
 
@@ -1720,45 +1782,110 @@ def _gc_pin(root: Path, c: str) -> str:
     return _ls_tree(root, _git(root, "rev-parse", f"{c}:{GC_PARENTS}"))["0000001"][2]
 
 
+def _whole_tree(root: Path, m: str, mrepo: Path, pin: str, c: str | None) -> str:
+    """The member's whole tree with GripCommit c's change on it (c None: the pin's own tree), written in the member's
+    objects. Its index and its files are not touched: a throwaway index is used."""
+    if not c:
+        return _git(mrepo, "rev-parse", f"{pin}^{{tree}}")
+    changed, gone = (_ls_tree(root, _overlay_of(root, c, sub), recursive=True) for sub in (FT_OVERLAY, FT_DELETED))
+    rows = [f"0 {'0' * len(pin)}\t{p}" for p in gone]
+    for p, (mode, _, sha) in changed.items():
+        _copy_blob(root, mrepo, sha)
+        rows.append(f"{mode} {sha}\t{p}")
+    for p in (*gone, *changed):
+        _check_path(m, p)
+    with tempfile.TemporaryDirectory(prefix="gr2-merge-") as d:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(d) / "index"))
+        _git(mrepo, "read-tree", pin, env=env)
+        gitops.out_bytes(mrepo, "update-index", "-z", "--add", "--index-info",
+                         input="".join(r + "\0" for r in rows).encode("utf-8", "surrogateescape"), env=env)
+        return _git(mrepo, "write-tree", env=env)
+
+
 def _merge_member(root: Path, m: str, mine: str, theirs: str) -> str:
-    """Both sides moved one member's chain: a 3-way merge of the two changes, the way git merges two branches. The base
-    is the chains' merge base, else the pin (an empty change). A real conflict is refused by path, never guessed. The
-    result is a GripCommit with both tips as parents; the caller moves the ref only once the whole pull is decided."""
-    if _gc_pin(root, mine) != _gc_pin(root, theirs):
-        raise GriplinkRefusal(f"{m}: both sides changed it on different pins ({_gc_pin(root, mine)[:12]}, "
-                              f"{_gc_pin(root, theirs)[:12]}); nothing was pulled. next: promote one side, then pull "
-                              "again", 3)
-    mb = _try(root, "merge-base", mine, theirs)
-    side = lambda t: _git(root, "commit-tree", t, input="side\n")  # noqa: E731
-    merged = {}
-    for sub in (FT_OVERLAY, FT_DELETED):
-        b, o, t = _overlay_of(root, mb, sub), _overlay_of(root, mine, sub), _overlay_of(root, theirs, sub)
-        if o == t or t == b:
-            merged[sub] = o
-            continue
-        if o == b:
-            merged[sub] = t
-            continue
-        r = gitops.run(root, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
-                       f"--merge-base={side(b)}", side(o), side(t))
-        if r.returncode == 1:
-            paths = sorted({p for p in (r.stdout or "").split("\0")[1:] if p})
-            raise GriplinkRefusal(f"{m}: a real conflict in {', '.join(repr(p) for p in paths)}: both sides changed the "
-                                  "same lines; nothing was pulled", 3)
-        if r.returncode:
-            raise GriplinkRefusal(f"{m}: git could not merge the two changes: {(r.stderr or '').strip()}; nothing was "
-                                  "pulled", 5)
-        merged[sub] = (r.stdout or "").split("\0")[0]
-    ft = dict(_ls_tree(root, _git(root, "rev-parse", f"{mine}:{GC_TREE}")))
-    for sub, tr in merged.items():
-        if tr == EMPTY_TREE:
-            ft.pop(sub, None)
+    """Both sides moved one member's chain: a 3-way merge of the member's files, the way git merges two branches. The
+    base is the chains' merge base, else the pin: the two changes are laid on the pin's own files first, so two people
+    on different lines of one file merge. A real conflict is refused by path, never guessed. The result is a
+    GripCommit with both tips as parents; the caller moves the ref only once the whole pull is decided."""
+    pin, other = _gc_pin(root, mine), _gc_pin(root, theirs)
+    mrepo, base = _member_has(root, m, pin, other), _try(root, "merge-base", mine, theirs)
+    if pin != other:  # one side stands on a later commit of the member: the other's change is carried there first
+        if _anc(mrepo, pin, other) is True:
+            pin, mine = other, _carried(root, m, mrepo, mine, other) or mine
+        elif _anc(mrepo, other, pin) is True:
+            theirs = _carried(root, m, mrepo, theirs, pin) or theirs
         else:
-            ft[sub] = ("040000", "tree", tr)
+            raise _side_by_side(root, m, mrepo, pin, other)
+        try:  # what both sides had already is the base there too, or a line one side changed again reads as a conflict
+            base = _carried(root, m, mrepo, base, pin) if base else None
+        except GriplinkRefusal:
+            base = None
+    changed, gone = _merged_change(root, m, mrepo, pin, *(_whole_tree(root, m, mrepo, pin, c) for c in (base, mine, theirs)))
     msg = f"merge {m}: {mine[:12]} and {theirs[:12]}"
-    field = _mktree(root, [(x, y, z, n) for n, (x, y, z) in ft.items()])
-    return _git(root, "commit-tree", _gripcommit_from_field(root, _gc_pin(root, mine), field, msg),
-                "-p", mine, "-p", theirs, input=msg + "\n")
+    return _git(root, "commit-tree", _gripcommit_tree(root, pin, changed, gone, msg), "-p", mine, "-p", theirs,
+                input=msg + "\n")
+
+
+def _merged_change(root: Path, m: str, mrepo: Path, pin: str, *trees: str) -> tuple[dict, dict]:
+    """(changed, deleted) against `pin` of git's 3-way merge of three whole trees of the member: base, ours, theirs."""
+    who = dict(os.environ) | {f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "gr2"), ("EMAIL", "gr2@localhost"))}
+    base, ours, their = (_git(mrepo, "commit-tree", tree, input="side\n", env=who) for tree in trees)
+    r = gitops.run(mrepo, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", f"--merge-base={base}",
+                   ours, their)
+    if r.returncode == 1:
+        paths = sorted({p for p in (r.stdout or "").split("\0")[1:] if p})
+        raise GriplinkRefusal(f"{m}: a real conflict in {', '.join(repr(p) for p in paths)}: both sides changed the "
+                              "same lines, or one side deleted what the other changed; nothing was pulled. next: put "
+                              "back there what your change changed, gr2 commit -a, gr2 pull; then make your change "
+                              "again on theirs", 3)
+    if r.returncode:
+        raise GriplinkRefusal(f"{m}: git could not merge the two changes: {(r.stderr or '').strip()}; nothing was "
+                              "pulled", 5)
+    tree = (r.stdout or "").split("\0")[0]
+    return _change_of(root, mrepo, gitops.out_bytes(mrepo, "diff-tree", "-r", "-z", "--no-renames", pin, tree))
+
+
+def _carried(root: Path, m: str, mrepo: Path, tip: str, new: str, sent: str | None = None) -> str | None:
+    """A GripCommit after `tip` with its change merged onto the member's commit `new`. Laid there as it was, its whole
+    files would undo what `new` holds in them. It keeps the author, the dates and the message, which promote publishes.
+    `sent`: the commit of the chain that `new` holds already, so only what came after it is carried. None when nothing is
+    left to carry; a real conflict refuses by path."""
+    old, was = _gc_pin(root, tip), _gc_pin(root, sent or tip)
+    base = _whole_tree(root, m, _member_has(root, m, was), was, sent)
+    ours = _whole_tree(root, m, mrepo, old, tip)
+    if ours == base:
+        return None
+    changed, gone = _merged_change(root, m, mrepo, new, base, ours, _whole_tree(root, m, mrepo, new, None))
+    kept = _ls_tree(root, _git(root, "rev-parse", f"{tip}^{{tree}}"))
+    kept[GC_TREE] = ("040000", "tree", _field_tree(root, changed, gone))
+    kept[GC_PARENTS] = ("040000", "tree", _mktree(root, [("160000", "commit", new, "0000001")]))
+    return _git(root, "commit-tree", _mktree(root, [(*e, name) for name, e in kept.items()]), "-p", tip,
+                input=f"carry {m}'s change from {old[:12]} to {new[:12]}\n")
+
+
+def _onto_new_pins(root: Path, pins: dict[str, tuple], updates: list, drops: list[str], sent: dict[str, str]) -> list[str]:
+    """Each change that stands on a member's old pin while the pull records another is carried there (_carried). `sent`
+    names the part of a chain the incoming side published; a chain with nothing past it goes. `updates` takes the new
+    tips; the members are returned."""
+    tips, carried, heads = dict(updates), [], _stook_fields(root)
+    local = gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{NS}/__members__/"))
+    for r in sorted({*local, *(t for t in tips if t.startswith(NS + "/__members__/"))} - set(drops)):
+        m, tip = r.split("/")[-2], tips.get(r) or _git(root, "rev-parse", r)
+        old, new = _gc_pin(root, tip), pins[m][0] if m in pins else None
+        if new in (None, old):
+            continue
+        head = heads.get(f"{m}.griplink/{HEADF}", REFP)
+        if not head.startswith(REFP):
+            raise GriplinkRefusal(f"{m}: its change is pinned at {head[:12]}, and the pull moves {m} to {new[:12]}; nothing "
+                                  f"was pulled. next: gr2 follow {shlex.quote(m)}, gr2 commit, then pull again", 3)
+        moved = _carried(root, m, _member_has(root, m, old, new), tip, new, sent.get(r))
+        if moved:
+            tips[r] = moved
+            carried.append(m)
+        elif r in sent:
+            drops.append(r)
+    updates[:] = tips.items()
+    return carried
 
 
 def _pins(root: Path, rev: str | None) -> dict[str, str]:
@@ -1903,10 +2030,24 @@ def _decide_pins(root: Path, base: str | None, mine: str, theirs: str) -> dict[s
         elif _anc(mrepo, t[m], o[m]) is True:
             out[m] = o[m]
         else:
-            raise GriplinkRefusal(f"{m}: both sides moved its pin and neither contains the other ({o[m][:12]}, "
-                                  f"{t[m][:12]}); nothing was pulled. next: merge them in the member, gr2 commit -a, promote, then pull "
-                                  "again", 3)
+            raise _side_by_side(root, m, mrepo, o[m], t[m])
     return out
+
+
+def _side_by_side(root: Path, m: str, mrepo: Path, mine: str, theirs: str) -> GriplinkRefusal:
+    """The refusal of a pull where each side published a commit of member m and neither holds the other. The member's
+    branch is fetched first, as push does: promote lands on what was last fetched, so without it the step named here
+    would do nothing. Theirs may stand on no branch of the member's remote; then only a merge in the member is left."""
+    branch, url = member_branch(root, m, "pulled"), _git(root, "config", "--blob", "HEAD:.gitmodules", f"submodule.{m}.url")
+    _check_url(m, url)
+    track = f"refs/remotes/origin/{branch}"
+    gitops.run(mrepo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", url, f"+refs/heads/{branch}:{track}")
+    tip = _cur(mrepo, track)
+    way = (f"gr2 promote {shlex.quote(m)}, which puts yours on top of theirs, then pull again"
+           if tip and _anc(mrepo, theirs, tip) is True else
+           "merge them in the member, gr2 commit -a, promote, then pull again")
+    return GriplinkRefusal(f"{m}: both sides moved its pin and neither contains the other ({mine[:12]}, {theirs[:12]}); "
+                           f"nothing was pulled. next: {way}", 3)
 
 
 def _merged_names(root: Path, their_stook: str | None) -> dict[str, str]:
@@ -2046,20 +2187,25 @@ def pull(root: Path, remote: str = "origin") -> dict:
     their_stook = _cur(root, f"{rg}/STOOK")
     # 13.8 q4, the pull half: a chain the remote carried and no longer does was promoted by the incoming side; it is
     # dropped here only if this desk added nothing past what the remote carried, else refused by member
-    drops = []
-    for r, was in sorted(carried.items()):
+    drops, sent = [], {}
+    their_links, my_links = _links(root, _tree_of(root, theirs)), _links(root, _tree_of(root, mine))
+    for local in gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{NS}/__members__/")):
+        r = rg + local[len(NS):]
         if _cur(root, r):
             continue
-        local = NS + r[len(rg):]
-        here = _cur(root, local)
-        if not here:
-            continue
-        if here != was:
-            m = local.split("/")[-2]
+        was, here, m = carried.get(r), _git(root, "rev-parse", local), local.split("/")[-2]
+        # the incoming history holds this very tip and its member no longer names a chain: it was promoted there,
+        # whether or not this desk ever fetched the chain it sent
+        published = m in their_links and HEADF not in _ls_tree(root, their_links[m])
+        both = _try(root, "merge-base", here, theirs) if published else None
+        if here == was or here == both:
+            drops.append(local)
+        elif both and _pins(root, theirs).get(m) != _gc_pin(root, both):
+            sent[local] = both  # what came after it is carried onto the published commit
+        elif was:
             raise GriplinkRefusal(f"{m}: the incoming side promoted {m}'s chain, and your chain has commits past "
                                   f"{was[:12]}, which the remote carried; nothing was pulled. next: gr2 promote {shlex.quote(m)} to "
                                   "keep your work, then pull again", 3)
-        drops.append(local)
     updates, merged = [], []
     for r in gitops.for_each_ref_rows(_git(root, "for-each-ref", "--format=%(refname)", f"{rg}/__members__/",
                                            f"{rg}/__records__/")):
@@ -2071,12 +2217,20 @@ def pull(root: Path, remote: str = "origin") -> dict:
         if not here or _anc(root, here, their) is True:
             if here != their:
                 updates.append((local, their))
+            if not here and name in my_links and parts[0] == "__members__" and HEADF not in _ls_tree(root, my_links[name]):
+                # promoted on this desk, and the other person went on from there: what I published is what both had
+                both = _try(root, "merge-base", their, mine)
+                if both and _pins(root, mine).get(name) != _gc_pin(root, both):
+                    sent[local] = both
             continue
         back = _anc(root, their, here)
         if back is True:
             continue
         if back is None:
             raise GriplinkRefusal(f"{name}: cannot tell how {here[:12]} and {their[:12]} relate; nothing was pulled", 5)
+        if parts[0] == "__members__" and _anc(root, here, theirs) is True:
+            updates.append((local, their))  # the incoming side published ours and began another: ours is in its history
+            continue
         if parts[0] == "__records__":
             raise GriplinkRefusal(f"record {name}: both sides moved it, and a record merge is not built yet; nothing was "
                                   "pulled", 3)
@@ -2091,6 +2245,10 @@ def pull(root: Path, remote: str = "origin") -> dict:
             _git(root, "update-ref", local, sha)
         for local in drops:
             _git(root, "update-ref", "-d", local)
+        if their_stook and mine == theirs and not _cur(root, STOOK):
+            # a folder made with plain git clone holds the root and no names: without them its first commit would keep
+            # each head at the sha it came with, and that reads as a pin nobody made
+            _git(root, "update-ref", STOOK, their_stook)
         return {"how": "up to date", "shadow": mine, "merged": merged, "updated": [u[0] for u in updates],
                 "dropped": [d.split("/")[-2] for d in drops]}
     if ff:
@@ -2110,6 +2268,9 @@ def pull(root: Path, remote: str = "origin") -> dict:
         if their_stook:
             _git(root, "update-ref", STOOK, their_stook)
         _git(root, "reset", "-q", "--soft", theirs)
+        for p in set(_ls_tree(root, _tree_of(root, mine), recursive=True)) - set(_ls_tree(root, _tree_of(root, theirs), recursive=True)):
+            if _is_field(p):  # a field the incoming root no longer has: left behind it would read as a change of ours
+                (root / p).unlink(missing_ok=True)
         _git(root, "read-tree", theirs)
         _git(root, "checkout-index", "-a", "-f")
         how = "fast-forward"
@@ -2117,11 +2278,15 @@ def pull(root: Path, remote: str = "origin") -> dict:
         base = _try(root, "merge-base", mine, theirs)
         pins = _decide_pins(root, base, mine, theirs)
         # the pins the merge records, mine where only my side moved one, each read before any ref moves
-        scratched = _pins_readable(root, _merged_pins(root, base, mine, theirs, pins), mine, theirs)
+        recorded = _merged_pins(root, base, mine, theirs, pins)
+        scratched = _pins_readable(root, recorded, mine, theirs)
         try:
+            merged += [m for m in _onto_new_pins(root, recorded, updates, drops, sent) if m not in merged]
             _plan(root, theirs, committed_from=mine)  # the remote's content, checked before any ref moves
             _root_in_the_way(root, base or mine, mine, theirs)
             names = _merged_names(root, their_stook)
+            for local in set(sent) - set(drops):  # they dropped the head of what they published; this change goes on
+                names[f"{local.split('/')[-2]}.griplink/{HEADF}"] = REFP + local
             r = gitops.run(root, "merge", "-q", "--no-commit", "--no-ff", "--no-verify", theirs)
             un = [p for p in (gitops.run(root, "diff", "--name-only", "-z", "--diff-filter=U").stdout or "").split("\0")
                   if p]
@@ -2135,9 +2300,8 @@ def pull(root: Path, remote: str = "origin") -> dict:
             _drop_scratch(root, scratched, exc)
             raise
         for p in un:
-            if _is_field(p):  # a head both sides named: the cut writes every head again from the merged names
-                _git(root, "checkout", "--ours", "--", p)
-                _git(root, "add", "--", p)
+            if _is_field(p):  # a head both sides moved, or one side dropped: the cut writes every head again
+                _git(root, "update-index", "--force-remove", "--", p)
         for p, pin in pin_paths.items():  # gr2's answer, whatever git did with the gitlink
             _git(root, "update-index", "--add", "--cacheinfo", f"160000,{pin},{p}")
         for local, sha in updates:

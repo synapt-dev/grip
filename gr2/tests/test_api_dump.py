@@ -88,8 +88,10 @@ MIN_ARGS = 95
 # group's, so this top-level verb joins the residual.
 # 58 -> 59: `review lanes --json` prints one row per allocation record, `[{record, age_seconds, status, ...}]`. The
 # shape table is the store group's, so this review verb joins the residual as `review list` did.
+# 59 -> 60: `gr2 push --json` at a full-mode root prints what the push did, which was its only output before. It is not
+# in the store group, so it joins the residual as `review lanes` did.
 
-JSON_VERBS_PENDING = 59
+JSON_VERBS_PENDING = 60
 
 # The kinds a stranger BUILDS ON INDEPENDENTLY: a verb, a flag, a positional
 # and an exit code are each actionable on their own -- a caller writes

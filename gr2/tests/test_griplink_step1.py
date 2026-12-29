@@ -458,7 +458,7 @@ def test_push_at_a_root_with_no_remote_names_the_remote_to_add(world):
     assert git(ws, "for-each-ref") == refs
     msg = str(exc.value)
     assert exc.value.code == 5 and msg.startswith("origin is not a remote of this root; nothing was pushed"), msg
-    assert "next: git remote add origin <url> at the root, then gr2 push again" in msg, msg
+    assert "next: gr2 push --to <address>" in msg, msg
 
 
 def test_pull_at_a_root_with_no_remote_names_the_remote_to_add(world):

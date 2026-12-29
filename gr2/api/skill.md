@@ -195,6 +195,7 @@ Initialize a native store at cwd or the supplied root.
 - `--clone`: Declare a member from a url: NAME=URL clones it at <root>/NAME and records it (repeatable). The root is created when it does not exist.
 - `--ref`: With --mode full, the branch a --clone member is brought in on: NAME=BRANCH (repeatable). Without it, the remote's HEAD branch.
 - `--mode`: The workspace mode of a new store: "compat" (the default) or "full". Full makes the root a git repository on branch main with no grip.toml. Inside it, each member is checked out under <member>.griplink, holding the member's own commit as the gitlink, and <member> links to that checkout. A pin need not be on a remote. A grip.toml that declares another mode, or an existing store in another mode (no mode line is compat), is refused.
+- `--remote`: With --mode full: the address of the root's own repository, named origin; gr2 push sends the root there
 - `--root/-C`: The workspace root to act on (default: the current directory).
 - `--json`: Emit machine-readable JSON
 
@@ -272,6 +273,8 @@ Push one branch and verify its immutable remote commit.
 - `--root`: Push the full-mode workspace root (the default)
 - `--allow-rewind`: At a full-mode workspace root: let a member move back from what the remote recorded, recorded
 - `--private-remote`: At a full-mode workspace root: say that the root's remote is private. The root holds its members' files, so gr2 push refuses a remote on another host until this clone has said it once
+- `--to`: At a full-mode workspace root that has no origin: name it, then push there
+- `--json`: At a full-mode workspace root: print the result as JSON
 
 ### gr2 review publish
 

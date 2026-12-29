@@ -160,24 +160,23 @@ In full mode the workspace is one git repository, the root, that records each me
 
 The root holds its members' files and their addresses, so it belongs on a private remote, one that only people who may read every member can read. `gr2 push` refuses a remote on another host until you have said once, in each clone, that it is private: `--private-remote` says it. gr2 does not ask the host. A plain `git push` of the root does not make this check.
 
-On desk A, make the root; it clones each member into it:
+On desk A, make the root, say where it is pushed to, and let it clone each member:
 
 ```bash
-gr2 store init --mode full ~/full --clone api=$API --clone web=$WEB
+gr2 store init --mode full ~/full --remote $ROOT --clone api=$API --clone web=$WEB
 cd ~/full
 ```
 
 It says under which name and address its commits are written. For another name, or for a root in a repository you have already (one made at a host with a README, say), go into that repository first, set `git config user.name` and `git config user.email` there, and run `gr2 store init --mode full` in it. It must be on `main` with nothing uncommitted, and it keeps its history.
 
-Edit a file in `api` (say `api/README`), then commit it from the root, give the root its remote, and push:
+Edit a file in `api` (say `api/README`), then commit it from the root and push:
 
 ```bash
 gr2 commit -a -m "api: first change"
-git remote add origin $ROOT
 gr2 push --private-remote
 ```
 
-`-a` stages each member's tracked changes, and the root's own, as `git commit -a` does. To take a change back, put the file back as it was and run `gr2 commit -a` again; the next `gr2 push` and `gr2 pull` take it back for everyone else.
+`-a` stages each member's tracked changes, and the root's own, as `git commit -a` does. To take a change back, put the file back as it was and run `gr2 commit -a` again; the next `gr2 push` and `gr2 pull` take it back for everyone else. The push says which members' changes travelled with the root; their own repositories have not moved. A root made without `--remote` gets it at the first push: `gr2 push --to $ROOT`.
 
 On desk B, join by cloning the workspace. That clones the root and puts each member at what desk A pushed:
 
@@ -212,7 +211,7 @@ cd ~/full
 gr2 pull
 ```
 
-`gr2 push` refuses when the root's remote has moved since your last pull, and pushes nothing; pull, then push again. `gr2 pull` refuses while any member holds work not yet in a commit, and pulls nothing; commit it with `gr2 commit -a` first. `gr2 checkout` and `gr2 pull` are listed by `gr2 help -a`.
+`gr2 push` refuses when the root's remote has moved since your last pull, and pushes nothing; pull, then push again. When both desks changed one file on different lines, the pull keeps both; on the same lines it stops, names the member and the file, and changes nothing. `gr2 pull` refuses while any member holds work not yet in a commit, and pulls nothing; commit it with `gr2 commit -a` first. `gr2 checkout` and `gr2 pull` are listed by `gr2 help -a`.
 
 ## What works today, and what is not there yet
 

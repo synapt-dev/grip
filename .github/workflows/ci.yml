@@ -18,46 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Prove the lint catches a planted marker
+        run: bash scripts/boundary-lint.sh --self-test
+
       - name: Block forbidden identity markers in OSS surfaces
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SEARCH_PATHS=(
-            src
-            tests
-            .github
-            benches
-          )
-
-          PATTERNS=(
-            'workspace\.toml'
-            'agent\.toml'
-            'repo\.toml'
-            'g2_'
-          )
-
-          failed=0
-          for pattern in "${PATTERNS[@]}"; do
-            if rg -n --hidden \
-              --glob '!*.md' \
-              --glob '!*.json' \
-              --glob '!CHANGELOG*' \
-              --glob '!.github/workflows/ci.yml' \
-              "$pattern" "${SEARCH_PATHS[@]}"; then
-              echo
-              echo "Boundary lint violation: found forbidden marker pattern '$pattern' in OSS surfaces."
-              failed=1
-            fi
-          done
-
-          if [[ "$failed" -ne 0 ]]; then
-            echo
-            echo "Boundary violation detected. Move identity or workspace-resolution behavior out of OSS."
-            exit 1
-          fi
-
-          echo "Boundary lint passed."
+        run: bash scripts/boundary-lint.sh
 
   check:
     name: Check

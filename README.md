@@ -14,6 +14,8 @@
 
 ---
 
+> **Two tools live here.** gr1 (the `gr` command) is the finished 1.0 tool, written in Rust; gr2 (the `gr2` command) is its successor, written in Python and still an alpha. Pick gr1 for a stable tool today, or gr2 to try what comes next.
+
 > **gr1 has reached 1.0 and is now in maintenance mode.** [gr2](gr2/docs/GR2-MVP.md) is the active development target, bringing declarative workspace specs, lane-aware execution, and a migration path from gr1. See the [migration playbook](gr2/docs/GR1-GR2-MIGRATION-PLAYBOOK.md) for details. gr1 will receive critical bug fixes only.
 
 > The Rust gr2 prototype is frozen as reference material; active gr2 work is Python-first and governed by the [core-engine seam](gr2/docs/CORE-ENGINE-SEAM.md).
@@ -164,6 +166,7 @@ repos:
 
 settings:
   pr_prefix: "[cross-repo]"
+  # Stops at an unexpected merge error. Never undoes a merge: see "Merge Strategies" below.
   merge_strategy: all-or-nothing
 ```
 

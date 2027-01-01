@@ -211,6 +211,14 @@ cd ~/full
 gr2 pull
 ```
 
+So far the changes travel with the root; they are not yet on `main` in the members' own repositories. To put them there, promote each member, then push once more:
+
+```bash
+gr2 promote api
+gr2 promote web
+gr2 push
+```
+
 `gr2 push` refuses when the root's remote has moved since your last pull, and pushes nothing; pull, then push again. `gr2 pull` refuses while any member holds work not yet in a commit, and pulls nothing; commit it with `gr2 commit -a` first. `gr2 checkout` and `gr2 pull` are listed by `gr2 help -a`.
 
 ## What works today, and what is not there yet
